@@ -5,22 +5,30 @@
   <title>AI Life Coach</title>
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="mobile-web-app-capable" content="yes" />
+  <!-- iOS/PWA extras -->
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#0b1f3a" />
   <link rel="icon" href="/static/favicon.ico" />
   <link rel="stylesheet" href="/static/style.css?v=ios-audio-1" />
-<script type="importmap">
-{
-  "imports": {
-    "three": "https://unpkg.com/three@0.152.2/build/three.module.js",
-    "three/addons/": "https://unpkg.com/three@0.152.2/examples/jsm/"
+  <!-- Preconnect for faster module fetch -->
+  <link rel="preconnect" href="https://unpkg.com" crossorigin>
+  <link rel="dns-prefetch" href="https://unpkg.com">
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.152.2/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.152.2/examples/jsm/"
+    }
   }
-}
-</script>
+  </script>
 </head>
 <body>
   <div class="wrap">
     <!-- 3D avatar (fills screen) -->
     <section id="avatarWrap">
-      <canvas id="avatarCanvas"></canvas>
+      <canvas id="avatarCanvas" style="width:100%; height:100%; display:block;"></canvas>
       <!-- Legacy hook for CSS .talking -->
       <div id="avatar"></div>
     </section>
@@ -29,13 +37,15 @@
     <aside id="controlPanel" style="padding: 12px;">
 
       <!-- Auth Status & Model Info -->
-      <div id="authStatus" style="font-size:13px; opacity:.7; margin-bottom:6px;"></div>
-      <div id="log"></div>
-      <p id="model"></p>
+      <div id="authStatus" style="font-size:13px; opacity:.7; margin-bottom:6px;" aria-live="polite"></div>
+      <div id="log" aria-live="polite"></div>
+      <p id="model" aria-live="polite"></p>
 
       <!-- Chat Input (leave exactly as-is) -->
       <div class="row" style="margin-bottom: 12px; gap: 8px;">
-        <input id="text" type="text" placeholder="Type a message…" style="flex:1" />
+        <input id="text" type="text" placeholder="Type a message…" style="flex:1"
+               autocomplete="off" autocorrect="on" autocapitalize="sentences"
+               spellcheck="true" enterkeyhint="send" inputmode="text" />
         <button id="send">Send</button>
       </div>
 
@@ -48,14 +58,15 @@
         <button id="tutorBtn" class="btn action-pill" aria-pressed="false">Tutor</button>
       </div>
 
-      <input id="fileInput" type="file" accept="image/*,.pdf" hidden>
+      <input id="fileInput" type="file" accept="image/*,.pdf" hidden capture="environment">
 
       <!-- SigninBtn signupBnt logoutBtn -->
       <div class="row" style="gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
-  <button id="loginBtn">Login</button>
-  <button id="signupBtn">Sign Up</button>
-  <button id="logoutBtn" style="display:none;">Logout</button>
-</div>
+        <button id="loginBtn">Login</button>
+        <button id="signupBtn">Sign Up</button>
+        <button id="logoutBtn" style="display:none;">Logout</button>
+      </div>
+
       <!-- Login Form -->
       <form id="login-form" class="row" style="gap:8px;flex-wrap:wrap;display:none;">
         <input id="email" type="email" placeholder="Email" required />
@@ -83,7 +94,7 @@
       </div>
 
       <!-- Status message -->
-      <div id="status" style="margin: 8px 0;">Idle</div>
+      <div id="status" style="margin: 8px 0;" role="status" aria-live="polite">Idle</div>
     </aside>
 
     <!-- Camera Modal (used by cameraBtn) -->
@@ -109,7 +120,7 @@
     </div>
 
     <!-- TTS audio (also used for lip-sync) -->
-  <audio id="ttsAudio" preload="auto" playsinline></audio>
+    <audio id="ttsAudio" preload="auto" playsinline></audio>
   </div>
 
   <!-- Three.js avatar viewer + lip-sync (kept stable) -->
@@ -248,7 +259,7 @@
       const a = target>mouth ? 0.45 : 0.25;
       mouth += (target-mouth)*a;
 
-      headMesh.morphTargetInfluences[mouthIndex]=mouth;
+      if (headMesh.morphTargetInfluences) headMesh.morphTargetInfluences[mouthIndex]=mouth;
       if (jawBone){ jawBone.rotation.x = mouth*0.20; }
     }
     function updateGaze(dt){

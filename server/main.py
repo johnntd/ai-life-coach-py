@@ -11,6 +11,7 @@ import mimetypes
 from io import BytesIO
 from pathlib import Path
 
+
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -33,6 +34,7 @@ except Exception:
     HAVE_PIL = False
 
 from openai import OpenAI
+import asyncio
 
 # =========================
 # Bootstrap / Config
@@ -69,7 +71,7 @@ app.add_middleware(
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-oai = OpenAI()
+oai = OpenAI(timeout=30.0)  # add a reasonable default timeout
 
 # =========================
 # Health / Diagnostics
@@ -303,18 +305,28 @@ async def tts(request: Request):
     if not text:
         raise HTTPException(status_code=400, detail="No text provided")
 
-    try:
-        with oai.audio.speech.with_streaming_response.create(
-            model=TTS_MODEL,
-            voice=TTS_VOICE,
-            input=text
-        ) as resp:
-            audio_bytes = resp.read()
-        return StreamingResponse(BytesIO(audio_bytes), media_type="audio/mpeg")
-    except Exception as e:
-        print("TTS error:", repr(e))
-        return PlainTextResponse(f"TTS failed: {e}", status_code=500)
+    # simple exponential backoff for transient network hiccups
+    last_exc = None
+    for attempt in range(3):  # 1 try + 2 retries
+        try:
+            with oai.audio.speech.with_streaming_response.create(
+                model=TTS_MODEL,
+                voice=TTS_VOICE,
+                input=text,
+            ) as resp:
+                audio_bytes = resp.read()
+            return StreamingResponse(BytesIO(audio_bytes), media_type="audio/mpeg")
+        except Exception as e:
+            last_exc = e
+            msg = str(e).lower()
+            transient = any(k in msg for k in ("timeout", "connection", "temporar"))
+            if attempt < 2 and transient:
+                await asyncio.sleep(0.5 * (2 ** attempt))
+                continue
+            break
 
+    print("TTS error:", repr(last_exc))
+    return PlainTextResponse(f"TTS failed: {type(last_exc).__name__}: {last_exc}", status_code=500)
 # =========================
 # /chat – main conversation
 # =========================

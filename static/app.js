@@ -693,13 +693,20 @@ audioEl?.addEventListener("play", () => {
   talking = true;
   stopSR();
 });
+// ==== PATCH[WEB_SPEECH_LIFECYCLE_PARITY] START ====
+// CHANGE: After audio ends, don't double-delay SR restart.
+// WHY: setTimeout already waited COOLDOWN_TTS; ensureSRStart should use a small constant.
 audioEl?.addEventListener("ended", () => {
   talking = false;
   try { if (ttsUrl) { URL.revokeObjectURL(ttsUrl); ttsUrl = null; } } catch {}
   cooldown = true;
   const cd = CONFIG.COOLDOWN_TTS || 650;
-  setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
+  setTimeout(() => { 
+    cooldown = false; 
+    ensureSRStart(20);      // was: ensureSRStart(cd + 20)
+  }, cd);
 });
+// ==== PATCH[WEB_SPEECH_LIFECYCLE_PARITY] END ====
 
 // ---------- Start/Stop flow ----------
 async function startFlow(){

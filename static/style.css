@@ -73,7 +73,8 @@ body{
 #model{opacity:.7}
 
 /* Scrollable chat log: momentum scrolling on iOS */
-#log{
+#log,
+#messages{
   flex:1; min-height:140px; max-height:28vh; overflow:auto;
   background:#0b1231; border:1px solid #283056; border-radius:12px; padding:10px;
   -webkit-overflow-scrolling:touch;   /* iOS smooth scroll */
@@ -81,7 +82,8 @@ body{
 }
 /* prefer svh where supported */
 @supports (height: 100svh){
-  #log{ max-height:32svh; }
+  #log,
+  #messages{ max-height:32svh; }
 }
 
 /* Bubbles */
@@ -142,7 +144,10 @@ body{
   border-radius:10px;
   padding:9px 12px;
   cursor:pointer;
+  transition:transform .12s ease, box-shadow .2s ease, filter .2s ease;
 }
+.row button:hover,
+.btn:hover{ transform: translateY(-1px); filter:saturate(1.03); }
 .btn[disabled]{ opacity:.5; cursor:not-allowed; }
 
 /* ===== Unified pill buttons: Camera / Upload / Study / Interpreter / Tutor ===== */
@@ -170,6 +175,14 @@ body{
   transform: translateZ(0);
   transition: transform .15s ease, box-shadow .2s ease, background .2s ease, filter .2s ease;
   -webkit-tap-highlight-color: transparent; /* nicer iOS tap */
+}
+
+/* Pressed/ON state reflects aria-pressed */
+.action-pill[aria-pressed="true"]{
+  background: linear-gradient(180deg, #12c2e9, #00b4d8) !important;
+  box-shadow: 0 8px 22px rgba(0,180,216,.42), inset 0 1px 0 rgba(255,255,255,.35) !important;
+  outline: 2px solid #90e0ef;
+  outline-offset: 2px;
 }
 
 /* Little emoji glyphs */
