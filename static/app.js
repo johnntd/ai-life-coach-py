@@ -51,12 +51,21 @@ const sendSnapshotBtn = document.getElementById("sendSnapshotBtn");
 const closeCameraBtn  = document.getElementById("closeCamera");
 
 // ==== PATCH[ADD_MODE_BUTTON_REFS] START ====
-// CHANGE: Only wire Study / Interpreter / Tutor (no Stop button anymore).
-// WHY: App now auto-starts on login and auto-stops on logout.
+// CHANGE: Only wire Study / Interpreter / Tutor, plus global Voice toggle.
 const studyBtn       = document.getElementById("studyBtn");
 const interpreterBtn = document.getElementById("interpreterBtn");
 const tutorBtn       = document.getElementById("tutorBtn");
+const voiceBtn       = document.getElementById("voiceBtn");          // NEW
 // ==== PATCH[ADD_MODE_BUTTON_REFS] END ====
+
+// ==== PATCH[BOARD_DOM_REFS] START ====
+// CHANGE: references for Study Board & preview
+const studyBoard       = document.getElementById("studyBoard");      // overlay board
+const boardContent     = document.getElementById("boardContent");
+const boardPreviewWrap = document.getElementById("boardPreviewWrap");
+const boardPreview     = document.getElementById("boardPreview");
+const avatarCanvas     = document.getElementById("avatarCanvas");
+// ==== PATCH[BOARD_DOM_REFS] END ====
 
 // ---------- Elements ----------
 const $           = (s) => document.querySelector(s);
@@ -107,6 +116,13 @@ let lastCoach   = "";
 let running     = false;
 let currentLang = (langEl?.value || "en-US");
 
+// ==== PATCH[MODE_STATE] START ====
+// CHANGE: mode-aware UI + voice toggle defaults
+let currentAge = Number(ageEl?.value || 18);
+let voiceEnabled = true;          // global voice state (all modes)
+let userToggledVoice = false;     // track manual override to not clobber later
+// ==== PATCH[MODE_STATE] END ====
+
 const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1); // iPadOS on Mac UA
 
@@ -123,19 +139,21 @@ function clearSilenceTimer() {
 
 async function startSilenceTimer() {
   clearSilenceTimer();
+  if (!voiceEnabled) return; // no nudges in text-only mode
   silenceTimer = setTimeout(async () => {
     try {
-      // Only nudge if we’re actively listening and not currently speaking
       if (!listening || talking) return;
-
       const data = await callChat({ user_text: "", include_seed: false, no_reply: true });
       const reply = (data.reply ?? data.text ?? "").trim();
       if (reply) {
         appendBubble("coach", reply);
         history.push({ sender: "coach", text: reply });
         lastCoach = reply;
-        await speakInChunks(reply);
-        ensureSRStart(40);
+
+        if (voiceEnabled) {
+          await speakInChunks(reply);
+          ensureSRStart(40);
+        }
         startSilenceTimer(); // re-arm
       }
     } catch (err) {
@@ -148,25 +166,17 @@ async function startSilenceTimer() {
 let iosAudioPrimed = false;
 async function warmupIOSAudio() {
   if (iosAudioPrimed) return;
-
   try {
-    // Keep iOS from trying to present it as a video
     audioEl?.setAttribute?.("playsinline", "");
-
-    // Create/reuse one shared AudioContext and resume it
     const AC = window.__SUNNY_AC__ || new (window.AudioContext || window.webkitAudioContext)();
     window.__SUNNY_AC__ = AC;
     try { await AC.resume?.(); } catch {}
-
-    // Play ~200ms of silence to unlock audio output
     const frames = Math.max(1, Math.floor(AC.sampleRate * 0.2));
     const buf = AC.createBuffer(1, frames, AC.sampleRate);
     const src = AC.createBufferSource();
     src.buffer = buf;
     src.connect(AC.destination);
     src.start(0);
-
-    // Also tick the <audio> element once (belt & suspenders for iOS)
     if (audioEl) {
       const SILENCE_MP3 = "data:audio/mpeg;base64,//uQZAAAAAAAAAAAAAAAAAAAAAAAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCABkAGQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGgAAAA";
       const prev = audioEl.src;
@@ -178,9 +188,7 @@ async function warmupIOSAudio() {
       audioEl.src = prev || "";
       audioEl.muted = false;
     }
-
-    iosAudioPrimed = true; // mark success only after we actually primed
-    // tiny tick for Safari
+    iosAudioPrimed = true;
     setTimeout(() => {}, 0);
   } catch (e) {
     console.warn("[iOS] warmup failed (will still try to speak later):", e);
@@ -202,8 +210,7 @@ function escapeHtml(s) {
 }
 
 // ==== PATCH[APPEND_BUBBLE_NAME] START ====
-// CHANGE: Display “Sunny” (not “Miss Sunny”) for coach bubbles.
-// WHY: Persona update to gender-neutral name.
+// CHANGE: Display “Sunny” for coach bubbles.
 function appendBubble(sender, text) {
   const container = document.getElementById("messages") || logEl;
   const div = document.createElement("div");
@@ -226,6 +233,8 @@ function toggleBtn(btn, onLabel, offLabel, flag) {
 
 studyBtn?.addEventListener("click", () => {
   studyMode = toggleBtn(studyBtn, "Study: ON", "Study", studyMode);
+  // For kids, Study toggles the board visibility; for teen/adult board stays on
+  if (isChild()) showBoard(studyMode);
 });
 
 interpreterBtn?.addEventListener("click", () => {
@@ -235,11 +244,107 @@ interpreterBtn?.addEventListener("click", () => {
 tutorBtn?.addEventListener("click", () => {
   tutorMode = toggleBtn(tutorBtn, "Tutor: ON", "Tutor", tutorMode);
 });
+
+voiceBtn?.addEventListener("click", () => {
+  userToggledVoice = true;
+  setVoiceEnabled(!voiceEnabled);
+});
 // ==== PATCH[MODE_TOGGLE_HANDLERS] END ====
 
 
 function setStatus(s) { if (statusEl) statusEl.textContent = s; }
 function sleep(ms){ return new Promise(r=>setTimeout(r, ms)); }
+
+// ==== PATCH[BOARD_HELPERS] START ====
+function showBoard(on){
+  if (!studyBoard) return;
+  studyBoard.hidden = !on;
+}
+
+function showAvatar(on){
+  if (!avatarCanvas) return;
+  avatarCanvas.style.display = on ? "block" : "none";
+}
+
+function renderBoardFromText(text){
+  if (!boardContent) return;
+  const s = (text || "").trim();
+  if (!s) return;
+  const bits = s.split(/(?<=[.!?])\s+/).filter(Boolean).slice(0, 8);
+  const ol = document.createElement("ol");
+  ol.style.margin = "0";
+  ol.style.paddingLeft = "18px";
+  bits.forEach(b=>{
+    const li = document.createElement("li");
+    li.textContent = b;
+    ol.appendChild(li);
+  });
+  boardContent.innerHTML = "";
+  boardContent.appendChild(ol);
+}
+
+function setBoardPreviewFromFile(file){
+  if (!boardPreview || !boardPreviewWrap) return;
+  if (file && file.type.startsWith("image/")){
+    const url = URL.createObjectURL(file);
+    boardPreview.onload = () => { try{ URL.revokeObjectURL(url); } catch{} };
+    boardPreview.src = url;
+    boardPreviewWrap.style.display = "block";
+  } else {
+    boardPreviewWrap.style.display = "none";
+    boardPreview.removeAttribute("src");
+  }
+}
+// ==== PATCH[BOARD_HELPERS] END ====
+
+// ==== PATCH[MODE_APPLY] START ====
+// Helpers to classify mode by age
+function isChild(){ return (currentAge|0) < 13; }
+function isTeen(){ return (currentAge|0) >= 13 && (currentAge|0) < 18; }
+function isAdult(){ return (currentAge|0) >= 18; }
+
+// Set voice button UI + state transitions
+function setVoiceEnabled(flag){
+  voiceEnabled = !!flag;
+  if (voiceBtn){
+    voiceBtn.setAttribute("aria-pressed", voiceEnabled ? "true" : "false");
+    voiceBtn.textContent = voiceEnabled ? "Voice: ON" : "Voice";
+  }
+  if (!voiceEnabled){
+    cancelSpeech();
+    stopSR();
+    setStatus("Voice off");
+  } else {
+    setStatus(`Listening… (${currentLang})`);
+    ensureSRStart(20);
+  }
+}
+
+// Initialize defaults based on age (respect manual voice toggle)
+function initDefaultsForAge(ageVal){
+  currentAge = Number(ageVal || 18);
+  if (!userToggledVoice){
+    if (isChild()) setVoiceEnabled(true);
+    else if (isTeen()) setVoiceEnabled(false);
+    else setVoiceEnabled(true); // adult default ON
+  }
+  // Visibility: Kids avatar ON / board OFF; Teens: avatar OFF / board ON; Adults: avatar OFF / board ON
+  if (isChild()){
+    showAvatar(true);
+    showBoard(studyMode); // only when Study toggled
+  } else if (isTeen()){
+    showAvatar(false);
+    showBoard(true);
+  } else {
+    showAvatar(false);
+    showBoard(true);      // ADULT board ON by default (requested)
+  }
+}
+
+function applyModeUI(){
+  initDefaultsForAge(currentAge);
+}
+// ==== PATCH[MODE_APPLY] END ====
 
 // ---------- File/Camera helpers ----------
 let camStream = null;
@@ -256,7 +361,7 @@ function openCameraModal() {
       cameraVideo.srcObject = stream;
       captureBtn.style.display = "inline-block";
       retakeBtn.style.display = "none";
-      sendSnapshotBtn.style.display = "none";
+      sendSnapshotBtn.style.display = "inline-block";
     })
     .catch(err => {
       console.error(err);
@@ -312,6 +417,8 @@ async function sendFileToAnalyze(file, userPrompt = "Please help me with this.")
   form.append("prompt", userPrompt);
   form.append("lang", currentLang);
 
+  setBoardPreviewFromFile(file);  // NEW: preview on board
+
   setStatus("Analyzing…");
   try {
     const res = await fetch("/analyze", { method: "POST", body: form });
@@ -321,9 +428,17 @@ async function sendFileToAnalyze(file, userPrompt = "Please help me with this.")
     appendBubble("coach", reply);
     history.push({ sender: "coach", text: reply });
     lastCoach = reply;
-    await speakInChunks(reply);
-    setStatus("Listening…");
-    startSilenceTimer();
+
+    // Update Study Board with steps
+    renderBoardFromText(reply);
+
+    if (voiceEnabled){
+      await speakInChunks(reply);
+      setStatus("Listening…");
+      startSilenceTimer();
+    } else {
+      setStatus("Voice off");
+    }
   } catch (e) {
     console.error(e);
     appendBubble("coach", "I couldn't analyze that file right now.");
@@ -331,6 +446,38 @@ async function sendFileToAnalyze(file, userPrompt = "Please help me with this.")
   }
 }
 
+// ==== PATCH[BOARD_HEURISTICS] START ====
+// Only update the Study Board when we are likely teaching/structuring steps
+function looksLikeTeachingText(s){
+  if (!s) return false;
+  const t = s.toLowerCase();
+
+  // Don’t treat short greetings as “teaching”
+  if (t.length < 120 && /\b(hi|hello|hey)\b/.test(t)) return false;
+
+  // Numbered / bulleted patterns or step keywords
+  const numbered = /(^|\s)(\d+[\.\)]|•|-)\s/.test(s);
+  const stepWords = /\b(step|steps|first,|next,|then,|finally|plan|checkpoints|practice|homework|exercise|solve|how to|study)\b/i.test(s);
+
+  // Multiple sentences/lines usually implies structure
+  const multi = (s.match(/[\.\?\!]\s/g)||[]).length >= 2 || s.includes('\n');
+
+  return numbered || stepWords || multi;
+}
+
+function shouldUpdateBoard(userText, reply){
+  // Always if the user explicitly wants tutoring/study
+  if (studyMode || tutorMode) return true;
+
+  // For teens/adults we keep the board visible, but only fill it when it looks like teaching
+  if (isTeen() || isAdult()) return looksLikeTeachingText(userText) || looksLikeTeachingText(reply);
+
+  // For kids, only when Study is toggled (handled above) or when it clearly looks like steps
+  if (isChild()) return looksLikeTeachingText(userText) || looksLikeTeachingText(reply);
+
+  return false;
+}
+// ==== PATCH[BOARD_HEURISTICS] END ====
 // ---------- Backend calls ----------
 async function callChat({ user_text = "", include_seed = false, no_reply = false }) {
   const user = auth.currentUser;
@@ -409,6 +556,7 @@ function speakWeb(text) {
 }
 
 async function speak(text) {
+  if (!voiceEnabled) return; // respect global voice toggle
   const t = (text ?? "").trim();
   if (!t) return;
 
@@ -436,7 +584,7 @@ async function speak(text) {
     if (audioNode) {
       audioNode.setAttribute?.("playsinline",""); // iOS/Safari
       audioNode.src = url;
-      audioNode.load?.();                         // Safari likes this
+      audioNode.load?.();
       await audioNode.play().catch(async (e) => {
         console.warn("Audio play failed; fallback to Web Speech:", e);
         try { URL.revokeObjectURL(ttsUrl); } catch {}
@@ -499,6 +647,7 @@ function chunkTextForTTS(text, maxChars = 220) {
 }
 
 async function speakInChunks(text) {
+  if (!voiceEnabled) return;
   const pieces = chunkTextForTTS(text);
   for (const piece of pieces) {
     await speak(piece);
@@ -517,18 +666,25 @@ async function chatTurn(userText){
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
+
+      // Only show structured/teaching content on the board
+      if (shouldUpdateBoard(userText, reply)) {
+        renderBoardFromText(reply);
+      }
       cancelSpeech();
-      await speakInChunks(reply);
-      startSilenceTimer();
+      if (voiceEnabled){
+        await speakInChunks(reply);
+        startSilenceTimer();
+      }
     } else {
       appendBubble("coach", "Sorry, I didn’t get a reply.");
     }
-    setStatus(`Listening… (${currentLang})`);
+    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
   } catch(err){
     console.error(err);
     appendBubble("coach", "Network hiccup. Let's try again?");
-    setStatus(`Listening… (${currentLang})`);
-    ensureSRStart(140);
+    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+    if (voiceEnabled) ensureSRStart(140);
   }
 }
 
@@ -557,6 +713,7 @@ function looksLikeEcho(txt, coach){
 function ensureSRStart(delay = 100){
   if (!SRCls) return;
   if (!listening) return;
+  if (!voiceEnabled) return; // SR disabled in text-only mode
   if (talking || cooldown) {
     if (!srStartTimer) srStartTimer = setTimeout(()=>{ srStartTimer=null; ensureSRStart(60); }, 120);
     return;
@@ -573,6 +730,7 @@ function ensureSRStart(delay = 100){
 function cycleSRSoon(ms = 50){
   if (!recognizer) return;
   if (!listening) return;
+  if (!voiceEnabled) return;
   if (talking || cooldown) return;
   setTimeout(() => {
     try { recognizer.stop(); } catch {}
@@ -581,7 +739,7 @@ function cycleSRSoon(ms = 50){
 }
 
 function realStartSR(){
-  if (!SRCls || !listening) return;
+  if (!SRCls || !listening || !voiceEnabled) return;
   if (srRunning || srStarting) return;
 
   try { recognizer && recognizer.abort(); } catch {}
@@ -655,7 +813,7 @@ function realStartSR(){
   recognizer.onend = () => {
     srRunning = false;
     srStarting = false;
-    if (!listening) return;
+    if (!listening || !voiceEnabled) return;
     ensureSRStart(120);
   };
 
@@ -669,7 +827,7 @@ function realStartSR(){
 
   clearInterval(srKeepAlive);
   srKeepAlive = setInterval(() => {
-    if (!recognizer || !listening) return;
+    if (!recognizer || !listening || !voiceEnabled) return;
     if (talking || cooldown || !srRunning) return;
     const idle = performance.now() - srLastHeardAt;
     if (idle > 10000) {
@@ -693,26 +851,22 @@ audioEl?.addEventListener("play", () => {
   talking = true;
   stopSR();
 });
-// ==== PATCH[WEB_SPEECH_LIFECYCLE_PARITY] START ====
-// CHANGE: After audio ends, don't double-delay SR restart.
-// WHY: setTimeout already waited COOLDOWN_TTS; ensureSRStart should use a small constant.
 audioEl?.addEventListener("ended", () => {
   talking = false;
   try { if (ttsUrl) { URL.revokeObjectURL(ttsUrl); ttsUrl = null; } } catch {}
   cooldown = true;
   const cd = CONFIG.COOLDOWN_TTS || 650;
-  setTimeout(() => { 
-    cooldown = false; 
-    ensureSRStart(20);      // was: ensureSRStart(cd + 20)
-  }, cd);
+  setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
 });
-// ==== PATCH[WEB_SPEECH_LIFECYCLE_PARITY] END ====
 
 // ---------- Start/Stop flow ----------
 async function startFlow(){
   if (listening) return;
   listening = true;
   running   = true;
+
+  // Apply mode UI now that we’re starting
+  applyModeUI();
 
   setStatus("Starting…");
 
@@ -725,15 +879,18 @@ async function startFlow(){
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
+
       cancelSpeech();
-      await speakInChunks(reply);
-      startSilenceTimer();
+      if (voiceEnabled){
+        await speakInChunks(reply);
+        startSilenceTimer();
+      }
     } else {
       appendBubble("coach", "I had trouble starting. Try again?");
     }
 
-    setStatus(`Listening… (${currentLang})`);
-    ensureSRStart(20);
+    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+    if (voiceEnabled) ensureSRStart(20);
   }catch(e){
     console.error(e);
     setStatus("Idle");
@@ -816,7 +973,12 @@ onAuthStateChanged(auth, async (user) => {
     sexEl       && (sexEl.value       = profile.sex       || "");
     if (langEl) langEl.value = profile.lang || langEl.value || "en-US";
 
-    statusEl && (statusEl.textContent = "Ready");
+    // NEW: initialize mode defaults by age (adult board ON by default)
+    userToggledVoice = false;
+    currentAge = Number(profile.age ?? ageEl?.value ?? 18);
+    applyModeUI();
+
+    statusEl && (statusEl.textContent = voiceEnabled ? "Ready" : "Voice off");
     authStatusEl && (authStatusEl.textContent = `Signed in as ${profile.firstName || user.email}`);
 
     // Auto-start the session when signed in (with iOS gesture warmup if needed)
@@ -885,7 +1047,7 @@ window.addEventListener("DOMContentLoaded", () => {
     b.textContent = "Logout";
     b.style.display = "none";
     loginBtn.parentElement.appendChild(b);
-    logoutBtn = b; // update the ref so later code works
+    logoutBtn = b; // update the ref
   }
 
   cameraBtn?.addEventListener("click", openCameraModal);
@@ -895,7 +1057,7 @@ window.addEventListener("DOMContentLoaded", () => {
   retakeBtn?.addEventListener("click", () => {
     captureBtn.style.display = "inline-block";
     retakeBtn.style.display = "none";
-    sendSnapshotBtn.style.display = "none";
+    sendSnapshotBtn.style.display = "inline-block";
   });
   sendSnapshotBtn?.addEventListener("click", async () => {
     cameraCanvas.toBlob(async (blob) => {
@@ -909,6 +1071,7 @@ window.addEventListener("DOMContentLoaded", () => {
   fileInput?.addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setBoardPreviewFromFile(file);
     await sendFileToAnalyze(file, "Please help me with this file.");
     fileInput.value = "";
   });
@@ -929,7 +1092,7 @@ window.addEventListener("DOMContentLoaded", () => {
   langSel?.addEventListener("change", () => {
     currentLang = langSel.value || "en-US";
     try { recognizer?.abort?.(); } catch {}
-    setStatus(`Listening… (${currentLang})`);
+    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
   });
 
   sendBtn?.addEventListener("click", (e) => {
@@ -996,7 +1159,7 @@ window.addEventListener("DOMContentLoaded", () => {
     hide(loginBtn);
     hide(signupBtn);
 
-    setText(statusEl, "Ready");
+    setText(statusEl, voiceEnabled ? "Ready" : "Voice off");
     setText(authStatusEl, `Signed in as ${profileName || user?.email || "your account"}`);
   }
 
@@ -1023,7 +1186,7 @@ window.addEventListener("DOMContentLoaded", () => {
     const savedLang = localStorage.getItem("lastPreferredLang");
     if (savedLang) {
       currentLang = savedLang;
-      setStatus(`Listening… (${currentLang})`);
+      setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
     }
   } catch {}
   // Persist language once on first change (existing behavior)
@@ -1193,6 +1356,9 @@ window.addEventListener("DOMContentLoaded", () => {
 
   if (!auth.currentUser) {
     updateUIForSignedOut();
+    // Apply defaults for whatever age is in the form (adult board ON by default if >=18)
+    currentAge = Number(ageEl?.value || 18);
+    applyModeUI();
   }
 });
 

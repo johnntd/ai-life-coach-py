@@ -11,7 +11,6 @@ import mimetypes
 from io import BytesIO
 from pathlib import Path
 
-
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -71,7 +70,8 @@ app.add_middleware(
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-oai = OpenAI(timeout=30.0)  # add a reasonable default timeout
+# OpenAI client (env-based)
+oai = OpenAI(timeout=30.0)
 
 # =========================
 # Health / Diagnostics
@@ -221,15 +221,11 @@ def default_seed_line(name: str, age: int, mode: str, lang: str, sex: str = "unk
     if lang == "vi-vn":
         you = _vn_addr(age or 0, sex)
         if (age or 0) < 13:
-            # Tutor vibe
             return f"Chào {you} {first}! Mình cùng làm một trò học nhanh nhé? Em đang học gì để Sunny giúp."
         if (age or 0) < 18:
-            # Tutor vibe
             return f"Chào {you} {first}! Mình kiểm tra nhanh rồi lập kế hoạch học ngắn nhé? Em muốn bắt đầu môn nào trước?"
-        # Adult → coach vibe
         return f"Chào {you} {first}, mình là Sunny. Bạn muốn cải thiện điều gì nhất lúc này?"
     else:
-        # en-US
         if (age or 0) < 13:
             return f"Hi, {first}! Want to try a quick learning game together? Tell me what you’re working on and I’ll help."
         if (age or 0) < 18:
@@ -256,8 +252,6 @@ def compose_messages(payload: dict) -> list:
     no_reply     = bool(payload.get("no_reply") or False)
 
     if include_seed:
-        # One or two short sentences, greet by first name, no age mention for adults.
-        # Tutor stance if <18; coach stance if >=18. Reply in session language.
         name_full = (payload.get("name") or "Friend").strip()
         first     = _first_name(name_full)
         age       = int(payload.get("age") or 18)
@@ -292,6 +286,26 @@ def compose_messages(payload: dict) -> list:
     return messages
 
 # =========================
+# Chat param router (fix GPT-5 token param)
+# =========================
+# ==== PATCH[CHAT_PARAM_ROUTER] START ====
+def _is_gpt5(model: str) -> bool:
+    return "gpt-5" in (model or "").lower()
+
+def _chat_create(*, model: str, messages: list, clamp: int | None = None, temperature: float = 1.0):
+    """
+    Wrapper that uses max_completion_tokens for GPT-5 and max_tokens for others.
+    """
+    kwargs = dict(model=model, messages=messages, temperature=temperature)
+    if clamp is not None:
+        if _is_gpt5(model):
+            kwargs["max_completion_tokens"] = clamp
+        else:
+            kwargs["max_tokens"] = clamp
+    return oai.chat.completions.create(**kwargs)
+# ==== PATCH[CHAT_PARAM_ROUTER] END ====
+
+# =========================
 # TTS – text-to-speech
 # =========================
 @app.post("/tts")
@@ -305,13 +319,16 @@ async def tts(request: Request):
     if not text:
         raise HTTPException(status_code=400, detail="No text provided")
 
+    # allow per-call voice override; default to env
+    voice = (data.get("voice") or TTS_VOICE or "alloy").strip() or "alloy"
+
     # simple exponential backoff for transient network hiccups
     last_exc = None
     for attempt in range(3):  # 1 try + 2 retries
         try:
             with oai.audio.speech.with_streaming_response.create(
                 model=TTS_MODEL,
-                voice=TTS_VOICE,
+                voice=voice,
                 input=text,
             ) as resp:
                 audio_bytes = resp.read()
@@ -327,6 +344,7 @@ async def tts(request: Request):
 
     print("TTS error:", repr(last_exc))
     return PlainTextResponse(f"TTS failed: {type(last_exc).__name__}: {last_exc}", status_code=500)
+
 # =========================
 # /chat – main conversation
 # =========================
@@ -361,26 +379,29 @@ async def chat(request: Request):
     text = ""
     model_used = PRIMARY_MODEL
 
+    # ==== PATCH[CHAT_PRIMARY_GPT5] START ====
+    # Use wrapper to route the correct token param.
     try:
-        resp = oai.chat.completions.create(
-            model=PRIMARY_MODEL,
-            messages=messages
-        )
-        text = (resp.choices[0].message.content or "").strip()
+        resp = _chat_create(model=PRIMARY_MODEL, messages=messages, clamp=220, temperature=1.0)
+        choice = resp.choices[0]
+        text = (choice.message.content or "").strip()
+        finish_reason = getattr(choice, "finish_reason", None)
+
+        # If GPT-5 hit a length stop and produced empty text, try once more with no cap.
+        if _is_gpt5(PRIMARY_MODEL) and (not text) and (str(finish_reason) == "length"):
+            resp2 = _chat_create(model=PRIMARY_MODEL, messages=messages, clamp=None, temperature=1.0)
+            text = (resp2.choices[0].message.content or "").strip()
+
     except Exception as e:
         print("[chat] primary failed; falling back:", repr(e))
         model_used = FALLBACK_MODEL
         try:
-            resp = oai.chat.completions.create(
-                model=FALLBACK_MODEL,
-                messages=messages,
-                max_tokens=220,
-                temperature=0.6
-            )
+            resp = _chat_create(model=FALLBACK_MODEL, messages=messages, clamp=220, temperature=0.6)
             text = (resp.choices[0].message.content or "").strip()
         except Exception as e2:
             print("[chat] fallback failed:", repr(e2))
             text = ""
+    # ==== PATCH[CHAT_PRIMARY_GPT5] END ====
 
     if not text:
         text = default_seed_line(name=name, age=age, mode=mode, lang=session_lang, sex=sex)
@@ -431,10 +452,10 @@ async def analyze_file(
                     {"type": "image_url", "image_url": {"url": data_url}},
                 ]},
             ]
-            resp = oai.chat.completions.create(
+            resp = _chat_create(
                 model=FALLBACK_MODEL,
                 messages=messages,
-                max_tokens=200,
+                clamp=200,
                 temperature=0.5,
             )
             text = (resp.choices[0].message.content or "").strip()
@@ -457,10 +478,10 @@ async def analyze_file(
                 {"role": "system", "content": sys_prompt("document tutoring")},
                 {"role": "user", "content": f"{prompt}\n\nDocument excerpt:\n{excerpt}"},
             ]
-            resp = oai.chat.completions.create(
+            resp = _chat_create(
                 model=FALLBACK_MODEL,
                 messages=messages,
-                max_tokens=220,
+                clamp=220,
                 temperature=0.5,
             )
             text = (resp.choices[0].message.content or "").strip()

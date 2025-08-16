@@ -73,8 +73,7 @@ body{
 #model{opacity:.7}
 
 /* Scrollable chat log: momentum scrolling on iOS */
-#log,
-#messages{
+#log{
   flex:1; min-height:140px; max-height:28vh; overflow:auto;
   background:#0b1231; border:1px solid #283056; border-radius:12px; padding:10px;
   -webkit-overflow-scrolling:touch;   /* iOS smooth scroll */
@@ -82,8 +81,7 @@ body{
 }
 /* prefer svh where supported */
 @supports (height: 100svh){
-  #log,
-  #messages{ max-height:32svh; }
+  #log{ max-height:32svh; }
 }
 
 /* Bubbles */
@@ -144,13 +142,10 @@ body{
   border-radius:10px;
   padding:9px 12px;
   cursor:pointer;
-  transition:transform .12s ease, box-shadow .2s ease, filter .2s ease;
 }
-.row button:hover,
-.btn:hover{ transform: translateY(-1px); filter:saturate(1.03); }
 .btn[disabled]{ opacity:.5; cursor:not-allowed; }
 
-/* ===== Unified pill buttons: Camera / Upload / Study / Interpreter / Tutor ===== */
+/* ===== Unified pill buttons: Camera / Upload / Study / Interpreter / Tutor / Voice ===== */
 #cameraUploadRow{
   display:flex;
   justify-content:center;
@@ -159,7 +154,6 @@ body{
   margin:6px 0 10px;
 }
 
-/* Use the .action-pill class for all five (your HTML already has it) */
 .action-pill{
   display:inline-flex !important;
   align-items:center; justify-content:center;
@@ -177,20 +171,13 @@ body{
   -webkit-tap-highlight-color: transparent; /* nicer iOS tap */
 }
 
-/* Pressed/ON state reflects aria-pressed */
-.action-pill[aria-pressed="true"]{
-  background: linear-gradient(180deg, #12c2e9, #00b4d8) !important;
-  box-shadow: 0 8px 22px rgba(0,180,216,.42), inset 0 1px 0 rgba(255,255,255,.35) !important;
-  outline: 2px solid #90e0ef;
-  outline-offset: 2px;
-}
-
 /* Little emoji glyphs */
 #cameraBtn::before      { content:"📷"; font-size:16px; }
 #uploadBtn::before      { content:"📎"; font-size:16px; }
 #studyBtn::before       { content:"🎓"; font-size:16px; }
 #interpreterBtn::before { content:"🌐"; font-size:16px; }
 #tutorBtn::before       { content:"📘"; font-size:16px; }
+#voiceBtn::before       { content:"🔊"; font-size:16px; } /* NEW */
 
 .action-pill:hover{
   transform: translateY(-1px);
@@ -199,7 +186,7 @@ body{
 }
 .action-pill:active{
   transform: translateY(0);
-  box-shadow: 0 4px 12px rgba(0,180,216,.25), inset 0 2px 6px rgba(0,0,0,.25);
+  box-shadow: 0 4px 12px rgba(0,0,0,.25), inset 0 2px 6px rgba(0,0,0,.25);
 }
 .action-pill:focus-visible{
   outline: 2px solid #90e0ef; outline-offset: 2px;
@@ -224,6 +211,25 @@ body{
 /* Auth status color (readable) */
 #authStatus{ color:#0b1f3a; }
 
+/* ===== Study Board (legacy sizing; overridden below) ===== */
+#studyBoard{
+  position:absolute !important;
+  left: var(--gutter); right: var(--gutter);
+  top: var(--gutter);  bottom: var(--gutter);  /* align with chat box edges */
+  width:min(420px, 90vw);
+  max-height:70%;
+  overflow:auto;
+  background:rgba(11,31,58,.92);
+  border:1px solid #283056;
+  border-radius:12px;
+  padding:12px;
+  box-shadow:0 10px 24px rgba(0,0,0,.35);
+  backdrop-filter:saturate(1.1) blur(2px);
+}
+#boardContent{ font-size:14px; line-height:1.35; color:#e0f7fa; }
+#boardPreviewWrap{ display:none; margin-bottom:8px; }
+#boardPreview{ max-width:100%; border-radius:8px; border:1px solid #283056; }
+
 /* ===== Camera modal: respect safe area on iPhone ===== */
 #cameraModal{ padding: env(safe-area-inset-top) env(safe-area-inset-right) calc(env(safe-area-inset-bottom)) env(safe-area-inset-left); }
 #cameraModal > div{ padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
@@ -243,3 +249,71 @@ button, .btn{ touch-action:manipulation; }
   #cameraUploadRow { flex-direction: column; width: 100%; }
   #cameraUploadRow > * { width: 100% !important; }
 }
+
+/* ==== PATCH[STUDY_BOARD_FULL_AREA] START ====
+   Make Study Board fill the avatar area (where the 3D canvas lives)  */
+#avatarWrap{
+  position: relative;            /* already set, but safe to keep */
+  display: block;
+}
+
+/* Fill the whole avatar area with a margin; override inline width */
+#studyBoard{
+  position: absolute !important;
+  inset: 14px !important;        /* top/right/bottom/left margins inside avatar area */
+  width: auto !important;        /* beat inline width:min(420px,90vw) */
+  max-width: none !important;
+  height: auto !important;
+  max-height: none !important;
+
+  display: flex;
+  flex-direction: column;
+  background: rgba(11,31,58,.92);
+  border: 1px solid #283056;
+  border-radius: 12px;
+  padding: 14px;
+  box-shadow: 0 10px 24px rgba(0,0,0,.35);
+  backdrop-filter: saturate(1.1) blur(2px);
+}
+
+/* Title + scrollable content fill */
+#studyBoard h3{
+  margin: 0 0 8px 0;
+}
+#boardContent{
+  flex: 1 1 auto;
+  overflow: auto;
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+/* Optional preview image area at the top of the board */
+#boardPreviewWrap{
+  display: none;                  /* JS will set block when there’s an image */
+  margin-bottom: 10px;
+}
+#boardPreview{
+  max-width: 100%;
+  border-radius: 8px;
+  border: 1px solid #283056;
+}
+
+/* Responsive: keep a little breathing room on small phones */
+@media (max-width: 520px){
+  #studyBoard{ inset: 10px !important; }
+}
+/* ==== PATCH[STUDY_BOARD_FULL_AREA] END ==== */
+
+/* ==== PATCH[BOARD_VISIBILITY_FIX] START ====
+   Ensure the board truly hides when JS sets the hidden attribute,
+   and allow a future body.kid-mode hook to force-hide it. */
+#studyBoard[hidden],
+[hidden]{
+  display: none !important;
+}
+
+/* Optional: if you add body.kid-mode in JS, this guarantees no board for kids */
+body.kid-mode #studyBoard{
+  display: none !important;
+}
+/* ==== PATCH[BOARD_VISIBILITY_FIX] END ==== */
