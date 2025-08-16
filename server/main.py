@@ -147,48 +147,6 @@ def load_system_prompt() -> str:
         print(f"[prompt] Loaded: {path}")
     return _prompt_cache["text"]
 
-def build_session_prompt(payload: dict) -> str:
-    """Master prompt + per-session context."""
-    base = load_system_prompt()
-    bits = []
-    if payload.get("name"): bits.append(f"User: {payload['name']}")
-    if payload.get("age") is not None: bits.append(f"Age: {payload['age']}")
-    if payload.get("mode"): bits.append(f"Mode: {payload['mode']}")
-    if payload.get("objective"): bits.append(f"Objective: {payload['objective']}")
-    if payload.get("lang"): bits.append(f"Preferred language: {payload['lang']}")
-    if payload.get("sex"): bits.append(f"Sex: {payload['sex']}")  # m/f/unknown
-    if payload.get("study"): bits.append("StudyMode: ON")
-    if payload.get("interpreter"): bits.append("InterpreterMode: ON")
-    if payload.get("tutor"): bits.append("TutorMode: ON")
-
-    # Enforce first-name addressing explicitly
-    first = _first_name(payload.get("name") or "Friend")
-    bits.append(f"GreetingName: {first}")
-    bits.append("Always greet and address the user by first name only, not the full name.")
-
-    return f"{base}\n\n---\nSESSION CONTEXT\n" + "\n".join(bits) if bits else base
-
-# =========================
-# Utilities
-# =========================
-def clamp_two_sentences(text: str) -> str:
-    import re
-    s = (text or "").strip()
-    if not s:
-        return s
-    parts = re.split(r'(?<=[.!?])\s+', s)
-    return " ".join(parts[:2]).strip()
-
-_VI_DIAC = "ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽềểễệọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ"
-def detect_lang_from_text(text: str, session_lang: str = "en-US") -> str:
-    t = (text or "").lower()
-    if any(ch in t for ch in _VI_DIAC):
-        return "vi-VN"
-    for kw in ("chào", "em", "anh", "chị", "cảm ơn", "vui lòng"):
-        if kw in t:
-            return "vi-VN"
-    return session_lang if session_lang in ("vi-VN", "en-US") else "en-US"
-
 def _first_name(name: str) -> str:
     """Return first token of a name, handling 'Last, First' too."""
     s = (name or "").strip()
@@ -202,7 +160,21 @@ def _first_name(name: str) -> str:
             s = parts[0]
     return s.split()[0]
 
-# --- Seed greeting helpers (en/vi) ---
+# --- VI helpers ---
+_VI_DIAC = "ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽềểễệọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ"
+
+def detect_lang_from_text(text: str, session_lang: str = "en-US") -> str:
+    t = (text or "").lower()
+    if any(ch in t for ch in _VI_DIAC):
+        return "vi-VN"
+    for kw in ("chào", "em", "anh", "chị", "cảm ơn", "vui lòng"):
+        if kw in t:
+            return "vi-VN"
+    return session_lang if session_lang in ("vi-VN", "en-US") else "en-US"
+
+# =========================
+# Seed greeting helpers (en/vi)
+# =========================
 def _vn_addr(age: int, sex: str) -> str:
     sex = (sex or "").lower().strip()
     if age is not None and age < 18:
@@ -231,6 +203,53 @@ def default_seed_line(name: str, age: int, mode: str, lang: str, sex: str = "unk
         if (age or 0) < 18:
             return f"Hey {first}, ready for a fast check-in and a mini study plan? Which class or topic first?"
         return f"Hi {first}, I’m Sunny. What’s one area you’d like to improve or feel stuck in right now?"
+
+# =========================
+# Prompt builder (with memory)
+# =========================
+def build_session_prompt(payload: dict) -> str:
+    """Master prompt + per-session context."""
+    base = load_system_prompt()
+    bits = []
+    if payload.get("name"): bits.append(f"User: {payload['name']}")
+    if payload.get("age") is not None: bits.append(f"Age: {payload['age']}")
+    if payload.get("mode"): bits.append(f"Mode: {payload['mode']}")
+    if payload.get("objective"): bits.append(f"Objective: {payload['objective']}")
+    if payload.get("lang"): bits.append(f"Preferred language: {payload['lang']}")
+    if payload.get("sex"): bits.append(f"Sex: {payload['sex']}")  # m/f/unknown
+    if payload.get("study"): bits.append("StudyMode: ON")
+    if payload.get("interpreter"): bits.append("InterpreterMode: ON")
+    if payload.get("tutor"): bits.append("TutorMode: ON")
+
+    # --- Lightweight memory injection (no server reads) ---
+    mem_summary = (payload.get("memory") or "").strip()
+    goals = payload.get("goals") or []
+    prefs = payload.get("prefs") or {}
+    if mem_summary:
+        bits.append("UserMemory: " + mem_summary[:1000])
+    if goals:
+        bits.append("UserGoals: " + "; ".join(map(str, goals))[:400])
+    if prefs:
+        kv = ", ".join(f"{k}:{str(v)}" for k, v in list(prefs.items())[:12])
+        bits.append("UserPrefs: " + kv[:400])
+
+    # Enforce first-name addressing explicitly
+    first = _first_name(payload.get("name") or "Friend")
+    bits.append(f"GreetingName: {first}")
+    bits.append("Always greet and address the user by first name only, not the full name.")
+
+    return f"{base}\n\n---\nSESSION CONTEXT\n" + "\n".join(bits) if bits else base
+
+# =========================
+# Utilities
+# =========================
+def clamp_two_sentences(text: str) -> str:
+    import re
+    s = (text or "").strip()
+    if not s:
+        return s
+    parts = re.split(r'(?<=[.!?])\s+', s)
+    return " ".join(parts[:2]).strip()
 
 def compose_messages(payload: dict) -> list:
     sys = build_session_prompt(payload)
@@ -284,26 +303,6 @@ def compose_messages(payload: dict) -> list:
         messages.append({"role": "user", "content": user_text})
 
     return messages
-
-# =========================
-# Chat param router (fix GPT-5 token param)
-# =========================
-# ==== PATCH[CHAT_PARAM_ROUTER] START ====
-def _is_gpt5(model: str) -> bool:
-    return "gpt-5" in (model or "").lower()
-
-def _chat_create(*, model: str, messages: list, clamp: int | None = None, temperature: float = 1.0):
-    """
-    Wrapper that uses max_completion_tokens for GPT-5 and max_tokens for others.
-    """
-    kwargs = dict(model=model, messages=messages, temperature=temperature)
-    if clamp is not None:
-        if _is_gpt5(model):
-            kwargs["max_completion_tokens"] = clamp
-        else:
-            kwargs["max_tokens"] = clamp
-    return oai.chat.completions.create(**kwargs)
-# ==== PATCH[CHAT_PARAM_ROUTER] END ====
 
 # =========================
 # TTS – text-to-speech
@@ -360,7 +359,12 @@ async def chat(request: Request):
     interpreter = bool(body.get("interpreter") or False)
     tutor = bool(body.get("tutor") or False)
 
-    messages = compose_messages({
+    # Carry client-provided memory (cheap: no server reads)
+    memory_summary = (body.get("memory") or "").strip()
+    goals = body.get("goals") or []
+    prefs = body.get("prefs") or {}
+
+    session_payload = {
         "name": name,
         "age": age,
         "mode": mode,
@@ -374,29 +378,39 @@ async def chat(request: Request):
         "user_text": body.get("user_text") or "",
         "include_seed": bool(body.get("include_seed") or False),
         "no_reply": bool(body.get("no_reply") or False),
-    })
+
+        # memory blob (sent by client)
+        "memory": memory_summary,
+        "goals": goals,
+        "prefs": prefs,
+    }
+
+    messages = compose_messages(session_payload)
 
     text = ""
     model_used = PRIMARY_MODEL
 
     # ==== PATCH[CHAT_PRIMARY_GPT5] START ====
-    # Use wrapper to route the correct token param.
+    # Use GPT-5 (or PRIMARY_MODEL) with temp=1; clamp server-side to ≤2 sentences for TTS friendliness.
     try:
-        resp = _chat_create(model=PRIMARY_MODEL, messages=messages, clamp=220, temperature=1.0)
-        choice = resp.choices[0]
-        text = (choice.message.content or "").strip()
-        finish_reason = getattr(choice, "finish_reason", None)
-
-        # If GPT-5 hit a length stop and produced empty text, try once more with no cap.
-        if _is_gpt5(PRIMARY_MODEL) and (not text) and (str(finish_reason) == "length"):
-            resp2 = _chat_create(model=PRIMARY_MODEL, messages=messages, clamp=None, temperature=1.0)
-            text = (resp2.choices[0].message.content or "").strip()
-
+        resp = oai.chat.completions.create(
+            model=PRIMARY_MODEL,
+            messages=messages,
+            temperature=1.0,
+            max_tokens=220,  # safe upper bound; we still clamp to 2 sentences
+        )
+        text = (resp.choices[0].message.content or "").strip()
+        # If somehow empty, we’ll fall back below.
     except Exception as e:
         print("[chat] primary failed; falling back:", repr(e))
         model_used = FALLBACK_MODEL
         try:
-            resp = _chat_create(model=FALLBACK_MODEL, messages=messages, clamp=220, temperature=0.6)
+            resp = oai.chat.completions.create(
+                model=FALLBACK_MODEL,
+                messages=messages,
+                max_tokens=220,
+                temperature=0.6
+            )
             text = (resp.choices[0].message.content or "").strip()
         except Exception as e2:
             print("[chat] fallback failed:", repr(e2))
@@ -409,11 +423,59 @@ async def chat(request: Request):
     text = clamp_two_sentences(text)
     lang = detect_lang_from_text(text, session_lang=session_lang)
 
+    # ---- Heuristic memory extraction (cheap + simple; no extra LLM calls) ----
+    def extract_memory(user_text: str, reply_text: str, prev_summary: str):
+        import re
+        memo = {}
+        s = " ".join([(user_text or ""), (reply_text or "")]).strip()
+
+        # Name preference: "call me X", "my name is X"
+        m = re.search(r'\b(call me|my name is)\s+([A-Za-z][A-Za-z\-]*)\b', s, re.I)
+        if m:
+            memo.setdefault("prefs", {})["name_pref"] = m.group(2)
+
+        # Goals: "my goal is/are ...", "I want to ..."
+        g = re.findall(r'\b(my goal(?:s)? (?:is|are)\s+[^.?!]+|I want to\s+[^.?!]+)', s, re.I)
+        if g:
+            memo["goals_add"] = [x.strip() for x in g][:3]
+
+        # Preferences: language/voice
+        if re.search(r'\b(vietnamese|vi\-vn)\b', s, re.I):
+            memo.setdefault("prefs", {})["lang"] = "vi-VN"
+        if re.search(r'\benglish|en\-us\b', s, re.I):
+            memo.setdefault("prefs", {})["lang"] = "en-US"
+        if re.search(r'\b(no voice|text only|mute)\b', s, re.I):
+            memo.setdefault("prefs", {})["voice"] = "off"
+        if re.search(r'\b(voice on|read it|speak it)\b', s, re.I):
+            memo.setdefault("prefs", {})["voice"] = "on"
+
+        # Subjects/interests (small whitelist)
+        subj = re.findall(r'\b(math|algebra|reading|writing|esl|english|history|physics|chemistry|coding|python)\b', s, re.I)
+        if subj:
+            memo.setdefault("prefs", {})["subjects"] = sorted(set(map(str.lower, subj)))[:6]
+
+        # Rolling summary (trimmed)
+        if prev_summary or g or m or subj:
+            combined = " ".join(filter(None, [
+                (prev_summary or "").strip(),
+                "; ".join(memo.get("goals_add", []))
+            ])).strip()
+            if combined:
+                memo["memory_summary"] = combined[:1000]
+
+        return memo
+
+    user_text_raw = (body.get("user_text") or "").strip()
+    memory_update = {}
+    if user_text_raw:
+        memory_update = extract_memory(user_text_raw, text, memory_summary)
+
     return JSONResponse({
         "text": text,
         "lang": lang,
         "profile": { "name": name, "age": age, "mode": mode },
-        "model_used": model_used
+        "model_used": model_used,
+        "memory_update": memory_update or None
     })
 
 # =========================
@@ -452,10 +514,10 @@ async def analyze_file(
                     {"type": "image_url", "image_url": {"url": data_url}},
                 ]},
             ]
-            resp = _chat_create(
+            resp = oai.chat.completions.create(
                 model=FALLBACK_MODEL,
                 messages=messages,
-                clamp=200,
+                max_tokens=200,
                 temperature=0.5,
             )
             text = (resp.choices[0].message.content or "").strip()
@@ -478,10 +540,10 @@ async def analyze_file(
                 {"role": "system", "content": sys_prompt("document tutoring")},
                 {"role": "user", "content": f"{prompt}\n\nDocument excerpt:\n{excerpt}"},
             ]
-            resp = _chat_create(
+            resp = oai.chat.completions.create(
                 model=FALLBACK_MODEL,
                 messages=messages,
-                clamp=220,
+                max_tokens=220,
                 temperature=0.5,
             )
             text = (resp.choices[0].message.content or "").strip()

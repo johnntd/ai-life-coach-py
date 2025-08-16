@@ -1,42 +1,25 @@
 :root{
-  --bg:#0077b6;      /* Ocean blue background */
-  --panel:#023e8a;   /* Darker blue panel */
-  --text:#e0f7fa;    /* Light aqua text */
-  --accent:#00b4d8;  /* Bright blue buttons */
-  --border:#90e0ef;  /* Soft border */
+  --bg:#0077b6;
+  --panel:#023e8a;
+  --text:#e0f7fa;
+  --accent:#00b4d8;
+  --border:#90e0ef;
 }
 
 /* Base reset / mobile niceties */
 *{box-sizing:border-box}
-html{
-  -webkit-text-size-adjust:100%;
-  height:100%;
-}
+html{ -webkit-text-size-adjust:100%; height:100%; }
 body{
-  margin:0;
-  color:var(--text);
-  background:var(--bg);
+  margin:0; color:var(--text); background:var(--bg);
   font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
-
-  /* iOS: fill the “real” viewport height even with URL bar showing/hiding */
-  min-height:100vh;
-  min-height:100dvh;                 /* modern Safari/Chrome */
-  min-height:-webkit-fill-available; /* older Safari */
+  min-height:100vh; min-height:100dvh; min-height:-webkit-fill-available;
 }
 
 /* ===== Layout: avatar fills screen, controls dock at bottom ===== */
 .wrap{
-  display:grid;
-  grid-template-rows: 1fr auto;
-  grid-template-columns: 1fr;
-
-  /* Same dynamic viewport fix here */
-  min-height:100vh;
-  min-height:100dvh;
-  min-height:-webkit-fill-available;
+  display:grid; grid-template-rows: 1fr auto; grid-template-columns: 1fr;
+  min-height:100vh; min-height:100dvh; min-height:-webkit-fill-available;
 }
-
-/* Prefer the small viewport unit on iOS for stability */
 @supports (height: 100svh) {
   body { min-height: 100svh; }
   .wrap { min-height: 100svh; }
@@ -46,9 +29,8 @@ body{
 #avatarWrap{
   position:relative;
   background: radial-gradient(1200px 800px at 40% 30%, #1a2250, #0a0f2a);
-  overflow:hidden;
-  z-index:1;
-  min-height: 55vh;                 /* guarantee visible space for the canvas */
+  overflow:hidden; z-index:1;
+  min-height:55vh;
 }
 #avatarCanvas{ position:absolute; inset:0; width:100%; height:100%; display:block; }
 #avatar{ position:absolute; inset:0; pointer-events:none; }
@@ -57,263 +39,129 @@ body{
   background:#0009; color:#fff; padding:6px 8px; border-radius:8px; font-size:12px;
 }
 
-/* Controls panel (bottom) */
+/* Controls panel */
 #controlPanel{
-  background:var(--panel);
-  border-top:1px solid var(--border);
-  display:flex; flex-direction:column;
-  padding:14px;
-  z-index:2;                          /* ensure above canvas */
-
-  /* iPhone/iPad safe-area */
+  background:var(--panel); border-top:1px solid var(--border);
+  display:flex; flex-direction:column; padding:14px; z-index:2;
   padding-bottom: calc(14px + env(safe-area-inset-bottom));
 }
 #statusRow{display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; gap:8px;}
 #status{font-weight:600; opacity:.9}
 #model{opacity:.7}
 
-/* Scrollable chat log: momentum scrolling on iOS */
+/* Chat log */
 #log{
   flex:1; min-height:140px; max-height:28vh; overflow:auto;
   background:#0b1231; border:1px solid #283056; border-radius:12px; padding:10px;
-  -webkit-overflow-scrolling:touch;   /* iOS smooth scroll */
-  overscroll-behavior:contain;
+  -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
 }
-/* prefer svh where supported */
-@supports (height: 100svh){
-  #log{ max-height:32svh; }
-}
+@supports (height: 100svh){ #log{ max-height:32svh; } }
 
 /* Bubbles */
 .bubble{padding:8px 10px; margin:6px 0; border-radius:10px; max-width:100%;}
 .bubble.you{background:#17204a;}
 .bubble.coach{background:#1c2556;}
 
-/* ===== Rows & inputs ===== */
-.row{
-  display:flex;
-  gap:8px;
-  flex-wrap:wrap;
-  align-items:center;
-  margin-top:10px;
-}
-
-/* iOS focus-zoom fix: ensure 16px controls on phones */
+/* Rows & inputs */
+.row{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
 @media (max-width: 520px){
-  .row input,
-  .row select,
-  .row button,
-  #cameraUploadRow button{
-    font-size:16px;
-    line-height:1.2;
+  .row input, .row select, .row button, #cameraUploadRow button{
+    font-size:16px; line-height:1.2;
   }
 }
 
-/* Text/number/select (chat + signup) */
-.row input[type="text"],
-.row input[type="number"],
-.row select{
-  background:#ffffff;
-  color:#0b1f3a;
-  border:1px solid rgba(0,0,0,0.2);
-  border-radius:10px;
-  padding:10px 12px;
-  min-width:220px;
+/* Inputs */
+.row input[type="text"], .row input[type="number"], .row select,
+.row input[type="email"], .row input[type="password"]{
+  background:#ffffff; color:#0b1f3a; border:1px solid rgba(0,0,0,0.2);
+  border-radius:10px; padding:10px 12px; min-width:220px;
 }
-
-/* Email & password (login form) */
-.row input[type="email"],
-.row input[type="password"]{
-  background:#ffffff;
-  color:#0b1f3a;
-  border:1px solid rgba(0,0,0,0.2);
-  border-radius:10px;
-  padding:10px 12px;
-  min-width:220px;
-}
-
 .row input::placeholder{ color:#6b7280; }
 
-/* Generic buttons */
+/* Buttons */
 .row button, .btn{
-  background:var(--accent);
-  color:#fff;
-  border:0;
-  border-radius:10px;
-  padding:9px 12px;
-  cursor:pointer;
+  background:var(--accent); color:#fff; border:0; border-radius:10px;
+  padding:9px 12px; cursor:pointer;
 }
 .btn[disabled]{ opacity:.5; cursor:not-allowed; }
 
-/* ===== Unified pill buttons: Camera / Upload / Study / Interpreter / Tutor / Voice ===== */
-#cameraUploadRow{
-  display:flex;
-  justify-content:center;
-  align-items:center;
-  gap:12px;
-  margin:6px 0 10px;
-}
-
+/* Action pills */
 .action-pill{
-  display:inline-flex !important;
-  align-items:center; justify-content:center;
-  gap:8px;
-  height:48px !important;
-  min-width:156px !important;
-  padding:10px 18px !important;
-  border-radius:999px !important;
+  display:inline-flex !important; align-items:center; justify-content:center;
+  gap:8px; height:48px !important; min-width:156px !important;
+  padding:10px 18px !important; border-radius:999px !important;
   background: linear-gradient(180deg, var(--accent), #00a2c7) !important;
   border:1px solid rgba(255,255,255,.25) !important;
   box-shadow: 0 6px 18px rgba(0,180,216,.28), inset 0 1px 0 rgba(255,255,255,.25) !important;
   color:#fff !important; font-weight:600; letter-spacing:.2px; white-space:nowrap;
   transform: translateZ(0);
   transition: transform .15s ease, box-shadow .2s ease, background .2s ease, filter .2s ease;
-  -webkit-tap-highlight-color: transparent; /* nicer iOS tap */
+  -webkit-tap-highlight-color: transparent;
 }
-
-/* Little emoji glyphs */
 #cameraBtn::before      { content:"📷"; font-size:16px; }
 #uploadBtn::before      { content:"📎"; font-size:16px; }
 #studyBtn::before       { content:"🎓"; font-size:16px; }
 #interpreterBtn::before { content:"🌐"; font-size:16px; }
 #tutorBtn::before       { content:"📘"; font-size:16px; }
-#voiceBtn::before       { content:"🔊"; font-size:16px; } /* NEW */
+#voiceBtn::before       { content:"🔊"; font-size:16px; }
+.action-pill:hover{ transform: translateY(-1px); box-shadow: 0 10px 22px rgba(0,180,216,.35), inset 0 1px 0 rgba(255,255,255,.35); }
+.action-pill:active{ transform: translateY(0);    box-shadow: 0 4px 12px rgba(0,180,216,.25), inset 0 2px 6px rgba(0,0,0,.25); }
+.action-pill:focus-visible{ outline: 2px solid #90e0ef; outline-offset: 2px; }
 
-.action-pill:hover{
-  transform: translateY(-1px);
-  box-shadow: 0 10px 22px rgba(0,180,216,.35), inset 0 1px 0 rgba(255,255,255,.35);
-  filter: saturate(1.05);
-}
-.action-pill:active{
-  transform: translateY(0);
-  box-shadow: 0 4px 12px rgba(0,0,0,.25), inset 0 2px 6px rgba(0,0,0,.25);
-}
-.action-pill:focus-visible{
-  outline: 2px solid #90e0ef; outline-offset: 2px;
+/* Pull-down container */
+.menu-details{ margin:8px 0 10px; }
+.menu-summary{
+  list-style:none; cursor:pointer; user-select:none;
+  background:#0b1231; border:1px solid #283056; border-radius:10px; padding:10px 14px;
+  font-weight:600; color:#e0f7fa;
 }
 
-/* Small screens: stack action pills full-width */
+/* Desktop: show buttons always; hide the summary */
+@media (min-width: 521px){
+  .menu-summary{ display:none; }
+  #moreMenu{ display:block; }
+  #cameraUploadRow{ display:flex; justify-content:center; align-items:center; gap:12px; }
+}
+
+/* Mobile: only Send row is visible; other actions live inside the pull-down */
 @media (max-width:520px){
+  /* When menu closed, hide the action row */
+  #moreMenu:not([open]) #cameraUploadRow{ display:none; }
+  #moreMenu[open] #cameraUploadRow{
+    display:flex; flex-direction:column; gap:8px; width:100%;
+  }
   #cameraUploadRow .action-pill{ width:100%; }
 }
 
-/* Promote Camera & Upload buttons (if referenced elsewhere) */
-#cameraBtn, #uploadBtn{ margin-bottom:8px; }
-
-/* Centered Camera & Upload wrapper (legacy alias) */
-#cameraUploadContainer{
-  display:flex; justify-content:center; align-items:center; gap:12px; margin-top:8px;
-}
-@media (max-width:520px){
-  #cameraUploadContainer{ flex-direction:column; gap:6px; }
-}
-
-/* Auth status color (readable) */
-#authStatus{ color:#0b1f3a; }
-
-/* ===== Study Board (legacy sizing; overridden below) ===== */
+/* Study Board full-area + aligned */
+#avatarWrap{ position:relative; display:block; }
 #studyBoard{
-  position:absolute !important;
-  left: var(--gutter); right: var(--gutter);
-  top: var(--gutter);  bottom: var(--gutter);  /* align with chat box edges */
-  width:min(420px, 90vw);
-  max-height:70%;
-  overflow:auto;
-  background:rgba(11,31,58,.92);
-  border:1px solid #283056;
-  border-radius:12px;
-  padding:12px;
-  box-shadow:0 10px 24px rgba(0,0,0,.35);
+  position:absolute !important; inset:14px !important;
+  width:auto !important; max-width:none !important;
+  height:auto !important; max-height:none !important;
+  display:flex; flex-direction:column;
+  background:rgba(11,31,58,.92); border:1px solid #283056; border-radius:12px;
+  padding:14px; box-shadow:0 10px 24px rgba(0,0,0,.35);
   backdrop-filter:saturate(1.1) blur(2px);
 }
-#boardContent{ font-size:14px; line-height:1.35; color:#e0f7fa; }
-#boardPreviewWrap{ display:none; margin-bottom:8px; }
+#studyBoard h3{ margin:0 0 8px 0; }
+#boardContent{ flex:1 1 auto; overflow:auto; font-size:14px; line-height:1.4; }
+#boardPreviewWrap{ display:none; margin-bottom:10px; }
 #boardPreview{ max-width:100%; border-radius:8px; border:1px solid #283056; }
+@media (max-width:520px){ #studyBoard{ inset:10px !important; } }
 
-/* ===== Camera modal: respect safe area on iPhone ===== */
+/* Camera modal safe area */
 #cameraModal{ padding: env(safe-area-inset-top) env(safe-area-inset-right) calc(env(safe-area-inset-bottom)) env(safe-area-inset-left); }
 #cameraModal > div{ padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
 
-/* Misc touch improvements */
+/* Touch */
 button, .btn{ touch-action:manipulation; }
 
-/* Give the avatar area a sensible min height on phones */
-@media (max-width: 520px){
-  #avatarWrap { min-height: 46svh; }
-}
+/* Avatar area min height on phones */
+@media (max-width: 520px){ #avatarWrap { min-height: 46svh; } }
 
-/* Make the input row and action pills truly full-width on narrow screens */
+/* Narrow: make input row full-width */
 @media (max-width: 520px){
   .row { flex-direction: column; align-items: stretch; }
   .row > * { width: 100% !important; }
-  #cameraUploadRow { flex-direction: column; width: 100%; }
-  #cameraUploadRow > * { width: 100% !important; }
 }
-
-/* ==== PATCH[STUDY_BOARD_FULL_AREA] START ====
-   Make Study Board fill the avatar area (where the 3D canvas lives)  */
-#avatarWrap{
-  position: relative;            /* already set, but safe to keep */
-  display: block;
-}
-
-/* Fill the whole avatar area with a margin; override inline width */
-#studyBoard{
-  position: absolute !important;
-  inset: 14px !important;        /* top/right/bottom/left margins inside avatar area */
-  width: auto !important;        /* beat inline width:min(420px,90vw) */
-  max-width: none !important;
-  height: auto !important;
-  max-height: none !important;
-
-  display: flex;
-  flex-direction: column;
-  background: rgba(11,31,58,.92);
-  border: 1px solid #283056;
-  border-radius: 12px;
-  padding: 14px;
-  box-shadow: 0 10px 24px rgba(0,0,0,.35);
-  backdrop-filter: saturate(1.1) blur(2px);
-}
-
-/* Title + scrollable content fill */
-#studyBoard h3{
-  margin: 0 0 8px 0;
-}
-#boardContent{
-  flex: 1 1 auto;
-  overflow: auto;
-  font-size: 14px;
-  line-height: 1.4;
-}
-
-/* Optional preview image area at the top of the board */
-#boardPreviewWrap{
-  display: none;                  /* JS will set block when there’s an image */
-  margin-bottom: 10px;
-}
-#boardPreview{
-  max-width: 100%;
-  border-radius: 8px;
-  border: 1px solid #283056;
-}
-
-/* Responsive: keep a little breathing room on small phones */
-@media (max-width: 520px){
-  #studyBoard{ inset: 10px !important; }
-}
-/* ==== PATCH[STUDY_BOARD_FULL_AREA] END ==== */
-
-/* ==== PATCH[BOARD_VISIBILITY_FIX] START ====
-   Ensure the board truly hides when JS sets the hidden attribute,
-   and allow a future body.kid-mode hook to force-hide it. */
-#studyBoard[hidden],
-[hidden]{
-  display: none !important;
-}
-
-/* Optional: if you add body.kid-mode in JS, this guarantees no board for kids */
-body.kid-mode #studyBoard{
-  display: none !important;
-}
-/* ==== PATCH[BOARD_VISIBILITY_FIX] END ==== */

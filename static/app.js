@@ -99,7 +99,7 @@ const CONFIG = {
   MAX_UTT      : 5000,
   MIN_TALK     : 300,
   TIMESLICE    : 200,
-  COOLDOWN_TTS : 650
+  COOLDOWN_TTS : 900
 };
 
 // ---------- State ----------
@@ -125,6 +125,11 @@ let userToggledVoice = false;     // track manual override to not clobber later
 
 const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1); // iPadOS on Mac UA
+// After: const IS_IOS = ...
+const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
+
+// ---- SIMPLE CLIENT-SIDE MEMORY (persisted on login, passed each turn) ----
+let userProfile = {}; // { memory_summary, goals, prefs, ... }
 
 // --- Silence watchdog (global) ---
 let silenceTimer = null;
@@ -223,6 +228,19 @@ function appendBubble(sender, text) {
 
 // ==== PATCH[MODE_TOGGLE_HANDLERS] START ====
 // CHANGE: Minimal toggle UX; no layout changes.
+function updateBoardVisibility(){
+  // On mobile: only show board when Study mode is ON (for all ages)
+  // On desktop: keep your previous logic (kids: Study toggles; teen/adult: your default)
+  const onMobile = MOBILE_MQ.matches;
+  if (onMobile) {
+    showBoard(!!studyMode);              // Rule 1 (mobile)
+  } else {
+    if (isChild())   showBoard(!!studyMode);
+    else             showBoard(true);    // keep your previous desktop default
+  }
+}
+MOBILE_MQ.addEventListener?.("change", updateBoardVisibility);
+
 function toggleBtn(btn, onLabel, offLabel, flag) {
   if (!btn) return flag;
   flag = !flag;
@@ -233,7 +251,7 @@ function toggleBtn(btn, onLabel, offLabel, flag) {
 
 studyBtn?.addEventListener("click", () => {
   studyMode = toggleBtn(studyBtn, "Study: ON", "Study", studyMode);
-  // For kids, Study toggles the board visibility; for teen/adult board stays on
+  updateBoardVisibility();            // <— add this
   if (isChild()) showBoard(studyMode);
 });
 
@@ -312,7 +330,8 @@ function setVoiceEnabled(flag){
   }
   if (!voiceEnabled){
     cancelSpeech();
-    stopSR();
+    stopSR();                 // mic OFF
+    clearSilenceTimer();      // no auto-nudges
     setStatus("Voice off");
   } else {
     setStatus(`Listening… (${currentLang})`);
@@ -343,6 +362,7 @@ function initDefaultsForAge(ageVal){
 
 function applyModeUI(){
   initDefaultsForAge(currentAge);
+  updateBoardVisibility();
 }
 // ==== PATCH[MODE_APPLY] END ====
 
@@ -478,6 +498,7 @@ function shouldUpdateBoard(userText, reply){
   return false;
 }
 // ==== PATCH[BOARD_HEURISTICS] END ====
+
 // ---------- Backend calls ----------
 async function callChat({ user_text = "", include_seed = false, no_reply = false }) {
   const user = auth.currentUser;
@@ -501,7 +522,12 @@ async function callChat({ user_text = "", include_seed = false, no_reply = false
     sex,
     study: studyMode,
     interpreter: interpreterMode,
-    tutor: tutorMode
+    tutor: tutorMode,
+
+    // --- memory carried by the client (no extra server reads)
+    memory: userProfile.memory_summary || "",
+    goals:  userProfile.goals || [],
+    prefs:  userProfile.prefs || {}
   };
 
   const res = await fetch("/chat", {
@@ -524,12 +550,14 @@ function detectVietnamese(text) {
 // CHANGE: TTS mutex / cancellation primitives
 let ttsController = null;
 let ttsUrl = null;
+let ttsToken = 0; // NEW: increments on each new playback
 
 function cancelSpeech() {
+  ttsToken++; // invalidate any in-flight onended callbacks
   try { window.speechSynthesis?.cancel?.(); } catch {}
   try {
     const el = document.getElementById("ttsAudio");
-    if (el) { el.pause(); el.currentTime = 0; el.src = ""; }
+    if (el) { el.pause(); el.removeAttribute("src"); el.load?.(); }
   } catch {}
   try { if (ttsUrl) { URL.revokeObjectURL(ttsUrl); ttsUrl = null; } } catch {}
   try { ttsController?.abort?.(); } catch {}
@@ -555,12 +583,18 @@ function speakWeb(text) {
   }
 }
 
+// speak function (requires: let ttsController=null, let ttsUrl=null, let ttsToken=0)
 async function speak(text) {
-  if (!voiceEnabled) return; // respect global voice toggle
+  if (!voiceEnabled) return;
   const t = (text ?? "").trim();
   if (!t) return;
 
+  // Stop anything in-flight first
   cancelSpeech();
+
+  // New token identifies THIS playback; only the latest may clean up
+  const myToken = ++ttsToken;
+
   ttsController = new AbortController();
 
   try {
@@ -577,39 +611,101 @@ async function speak(text) {
     }
 
     const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
+
+    // ---- iOS: use WebAudio, far more stable than <audio> for new chats ----
+    if (IS_IOS) {
+      await speakIOSViaWebAudio(blob, myToken, t);
+      return;
+    }
+
+    // ---- Non-iOS: keep using <audio>, but wait for canplaythrough ----
+    const url  = URL.createObjectURL(blob);
     ttsUrl = url;
 
     const audioNode = document.getElementById("ttsAudio");
     if (audioNode) {
-      audioNode.setAttribute?.("playsinline",""); // iOS/Safari
+      audioNode.setAttribute?.("playsinline", "");
+
+      // Reset pipeline *lightly* (avoid load() churn on Safari)
+      try { audioNode.pause(); } catch {}
+      audioNode.removeAttribute("src");
+      audioNode.currentTime = 0;
+
+      // Small settle so Safari doesn’t glitch the first ~200ms
+      await new Promise(r => setTimeout(r, 20));
+
       audioNode.src = url;
-      audioNode.load?.();
-      await audioNode.play().catch(async (e) => {
-        console.warn("Audio play failed; fallback to Web Speech:", e);
-        try { URL.revokeObjectURL(ttsUrl); } catch {}
-        ttsUrl = null;
-        await speakWeb(t);
-      });
-      await new Promise((resolve) => {
-        audioNode.onended = () => {
-          try { if (ttsUrl) { URL.revokeObjectURL(ttsUrl); ttsUrl = null; } } catch {}
+
+      // Wait until it’s actually buffered enough
+      const ready = new Promise((resolve) => {
+        const done = () => {
+          audioNode.removeEventListener("canplaythrough", done);
+          audioNode.removeEventListener("loadeddata", done);
           resolve();
         };
+        audioNode.addEventListener("canplaythrough", done, { once: true });
+        audioNode.addEventListener("loadeddata",     done, { once: true });
       });
-    } else {
-      await new Promise(async (resolve) => {
-        const a = new Audio(url);
-        a.setAttribute?.("playsinline","");
-        a.play().catch(async (e) => {
-          console.warn("Temp Audio() play failed; fallback to Web Speech:", e);
-          try { URL.revokeObjectURL(ttsUrl); } catch {}
-          ttsUrl = null;
-          await speakWeb(t);
+      await Promise.race([ready, new Promise(r => setTimeout(r, 350))]); // safety cap
+
+      try {
+        await audioNode.play();
+      } catch (e) {
+        console.warn("Audio element play() failed; falling back to Web Speech:", e);
+        if (myToken === ttsToken) {
+          try { URL.revokeObjectURL(url); } catch {}
+          if (ttsUrl === url) ttsUrl = null;
+        }
+        await speakWeb(t);
+        return;
+      }
+
+      // Wait end, then cleanup
+      await new Promise((resolve) => {
+        const onEnd = () => {
+          audioNode.onended = null;
+          if (myToken === ttsToken) {
+            try { URL.revokeObjectURL(url); } catch {}
+            if (ttsUrl === url) ttsUrl = null;
+          }
           resolve();
+        };
+        audioNode.onended = onEnd;
+      });
+
+    } else {
+      // Fallback: temporary element (desktop only)
+      await new Promise((resolve) => {
+        const a = new Audio(url);
+        a.setAttribute?.("playsinline", "");
+
+        const cleanup = () => {
+          if (myToken === ttsToken) {
+            try { URL.revokeObjectURL(url); } catch {}
+            if (ttsUrl === url) ttsUrl = null;
+          }
+        };
+
+        const ready = new Promise((r) => {
+          const done = () => { a.removeEventListener("canplaythrough", done); a.removeEventListener("loadeddata", done); r(); };
+          a.addEventListener("canplaythrough", done, { once: true });
+          a.addEventListener("loadeddata",     done, { once: true });
         });
-        a.onended = () => {
-          try { if (ttsUrl) { URL.revokeObjectURL(ttsUrl); ttsUrl = null; } } catch {}
+
+        Promise.race([ready, new Promise(r => setTimeout(r, 350))]).then(() => {
+          a.play().catch(async (e) => {
+            console.warn("Temp Audio() play() failed; falling back to Web Speech:", e);
+            cleanup();
+            await speakWeb(t);
+            resolve();
+          });
+        });
+
+        a.onended = () => { cleanup(); resolve(); };
+        a.onerror = async () => {
+          console.warn("Temp Audio() error; falling back to Web Speech");
+          cleanup();
+          await speakWeb(t);
           resolve();
         };
       });
@@ -621,6 +717,8 @@ async function speak(text) {
     await speakWeb(t);
   }
 }
+
+// end of speak
 
 function chunkTextForTTS(text, maxChars = 220) {
   const s = (text || "").trim();
@@ -661,6 +759,39 @@ async function chatTurn(userText){
     const data  = await callChat({ user_text: userText, include_seed: false });
     const reply = (data.reply ?? data.text ?? "").trim();
     modelEl.textContent = `Model: ${data.model_used || data.model || "?"}`;
+
+    // ---- Apply memory updates if present (cheap writes; no extra reads) ----
+    if (data.memory_update) {
+      const mu = data.memory_update;
+
+      // Merge in RAM
+      if (mu.memory_summary) {
+        userProfile.memory_summary = mu.memory_summary;
+      }
+      if (mu.goals_add && mu.goals_add.length) {
+        const existing = new Set((userProfile.goals || []).map(String));
+        mu.goals_add.forEach(g => existing.add(String(g)));
+        userProfile.goals = Array.from(existing).slice(0, 12);
+      }
+      if (mu.prefs) {
+        userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
+      }
+
+      // Persist to Firestore (merge)
+      try {
+        const uid = auth.currentUser?.uid;
+        if (uid) {
+          await setDoc(doc(db, "users", uid), {
+            memory_summary: userProfile.memory_summary || "",
+            goals: userProfile.goals || [],
+            prefs: userProfile.prefs || {},
+            lastMemoryUpdatedAt: Date.now()
+          }, { merge: true });
+        }
+      } catch (e) {
+        console.warn("Memory save failed (will try again next time):", e);
+      }
+    }
 
     if (reply){
       appendBubble("coach", reply);
@@ -853,7 +984,6 @@ audioEl?.addEventListener("play", () => {
 });
 audioEl?.addEventListener("ended", () => {
   talking = false;
-  try { if (ttsUrl) { URL.revokeObjectURL(ttsUrl); ttsUrl = null; } } catch {}
   cooldown = true;
   const cd = CONFIG.COOLDOWN_TTS || 650;
   setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
@@ -874,6 +1004,33 @@ async function startFlow(){
     const seed = await callChat({ include_seed: true });
     const reply = (seed.reply ?? seed.text ?? "").trim();
     modelEl.textContent = `Model: ${seed.model_used || seed.model || "?"}`;
+
+    // Apply memory updates from seed if present
+    if (seed.memory_update) {
+      const mu = seed.memory_update;
+      if (mu.memory_summary) userProfile.memory_summary = mu.memory_summary;
+      if (mu.goals_add && mu.goals_add.length) {
+        const existing = new Set((userProfile.goals || []).map(String));
+        mu.goals_add.forEach(g => existing.add(String(g)));
+        userProfile.goals = Array.from(existing).slice(0, 12);
+      }
+      if (mu.prefs) {
+        userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
+      }
+      try {
+        const uid = auth.currentUser?.uid;
+        if (uid) {
+          await setDoc(doc(db, "users", uid), {
+            memory_summary: userProfile.memory_summary || "",
+            goals: userProfile.goals || [],
+            prefs: userProfile.prefs || {},
+            lastMemoryUpdatedAt: Date.now()
+          }, { merge: true });
+        }
+      } catch (e) {
+        console.warn("Memory save (seed) failed:", e);
+      }
+    }
 
     if (reply){
       appendBubble("coach", reply);
@@ -947,6 +1104,9 @@ onAuthStateChanged(auth, async (user) => {
     const snap = await getDoc(profileRef);
     const profile = snap.exists() ? snap.data() : {};
 
+    // Stash entire profile for memory pass-through
+    userProfile = profile || {};
+
     emailEl && (emailEl.style.display = "none");
     passEl  && (passEl.style.display  = "none");
     loginFields  && (loginFields.style.display  = "none");
@@ -996,6 +1156,7 @@ onAuthStateChanged(auth, async (user) => {
     }
 
   } else {
+    userProfile = {}; // clear memory on sign-out
     currentUid = null;
 
     firstNameEl && (firstNameEl.style.display = "none");

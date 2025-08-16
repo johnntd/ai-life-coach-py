@@ -3,10 +3,17 @@
 <head>
   <meta charset="utf-8" />
   <title>AI Life Coach</title>
+
+  <!-- Full-screen / app-like on mobile -->
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="theme-color" content="#023e8a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <link rel="manifest" href="/static/manifest.webmanifest" />
+
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=ios-audio-1" />
+  <link rel="stylesheet" href="/static/style.css?v=mobile-menu-1" />
+
   <script type="importmap">
   {
     "imports": {
@@ -18,63 +25,37 @@
 </head>
 <body>
   <div class="wrap">
-    <!-- 3D avatar (fills screen) -->
+    <!-- Avatar / Board area -->
     <section id="avatarWrap">
       <canvas id="avatarCanvas"></canvas>
-      <!-- Legacy hook for CSS .talking -->
       <div id="avatar"></div>
 
-      <!-- Study Board overlay (used by latest app.js) -->
-      <aside id="studyBoard" hidden
-        style="
-          position:absolute; right:12px; top:12px;
-          width:min(420px, 90vw); max-height:70%;
-          overflow:auto; background:rgba(11,31,58,.92);
-          border:1px solid #283056; border-radius:12px; padding:12px;
-          box-shadow:0 10px 24px rgba(0,0,0,.35); backdrop-filter:saturate(1.1) blur(2px);
-        ">
-        <div style="display:flex; gap:8px; align-items:center; margin-bottom:8px;">
-          <strong style="color:#e0f7fa;">Study Board</strong>
-          <div style="flex:1;"></div>
+      <!-- Study Board (hidden by default; JS decides when to show) -->
+      <aside id="studyBoard" hidden>
+        <h3 style="margin:0 0 6px 0;">Study Board</h3>
+        <div id="boardPreviewWrap" style="display:none;">
+          <img id="boardPreview" alt="Preview" />
         </div>
-
-        <!-- Image/file preview (app.js toggles display) -->
-        <div id="boardPreviewWrap" style="display:none; margin-bottom:8px;">
-          <img id="boardPreview" alt="Preview"
-               style="max-width:100%; border-radius:8px; border:1px solid #283056;" />
-        </div>
-
-        <!-- Steps / bullets rendered from replies -->
-        <div id="boardContent" style="font-size:14px; line-height:1.35; color:#e0f7fa;"></div>
+        <div id="boardContent">Ready.</div>
       </aside>
     </section>
 
     <!-- Chat + Controls -->
     <aside id="controlPanel" style="padding: 12px;">
-      <!-- Auth Status & Model Info -->
+
       <div id="authStatus" style="font-size:13px; opacity:.7; margin-bottom:6px;"></div>
       <div id="log"></div>
       <p id="model"></p>
 
-      <!-- Chat Input -->
+      <!-- Input row (Send is always visible) -->
       <div class="row" style="margin-bottom: 12px; gap: 8px;">
         <input id="text" type="text" placeholder="Type a message…" style="flex:1" />
         <button id="send">Send</button>
       </div>
 
-      <!-- Camera + Upload + Modes (now includes Voice button) -->
-      <div id="cameraUploadRow">
-        <button id="cameraBtn" class="btn action-pill">Camera</button>
-        <button id="uploadBtn" class="btn action-pill">Upload</button>
-        <button id="studyBtn" class="btn action-pill" aria-pressed="false">Study</button>
-        <button id="interpreterBtn" class="btn action-pill" aria-pressed="false">Interpreter</button>
-        <button id="tutorBtn" class="btn action-pill" aria-pressed="false">Tutor</button>
-        <button id="voiceBtn" class="btn action-pill" aria-pressed="true">Voice</button>
-      </div>
-
       <input id="fileInput" type="file" accept="image/*,.pdf" hidden>
 
-      <!-- Login / Signup / Logout -->
+      <!-- Auth buttons -->
       <div class="row" style="gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
         <button id="loginBtn">Login</button>
         <button id="signupBtn">Sign Up</button>
@@ -107,7 +88,6 @@
         <button id="enterSignup">Enter</button>
       </div>
 
-      <!-- Status message -->
       <div id="status" style="margin: 8px 0;">Idle</div>
     </aside>
 
@@ -133,11 +113,10 @@
       </div>
     </div>
 
-    <!-- TTS audio (also used for lip-sync) -->
     <audio id="ttsAudio" preload="auto" playsinline></audio>
   </div>
 
-  <!-- Three.js avatar viewer + lip-sync (unchanged; app.js will hide/show by age) -->
+  <!-- Avatar three.js (unchanged) -->
   <script type="module">
     import * as THREE from 'three';
     import { GLTFLoader }    from 'three/addons/loaders/GLTFLoader.js';
@@ -152,7 +131,6 @@
     const renderer = new THREE.WebGLRenderer({ canvas, antialias:true, alpha:true });
     renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
 
-    // Shoulders-up framing
     const camera = new THREE.PerspectiveCamera(22, 1, 0.1, 100);
     camera.position.set(0, 1.52, 1.25);
     scene.add(camera);
@@ -163,24 +141,12 @@
     controls.target.set(0, 1.52, 0);
     controls.update();
 
-    // Lights
-    {
-      const hemi = new THREE.HemisphereLight(0xffffff, 0x222233, 0.8);
-      hemi.position.set(0, 1, 0);
-      scene.add(hemi);
-
-      const key = new THREE.DirectionalLight(0xffffff, 1.0);
-      key.position.set(3, 5, 4);
-      scene.add(key);
-
-      const fill = new THREE.DirectionalLight(0xb0c4ff, 0.6);
-      fill.position.set(-4, 3, 2);
-      scene.add(fill);
-
-      const rim = new THREE.DirectionalLight(0x8090ff, 0.6);
-      rim.position.set(0, 3, -3);
-      scene.add(rim);
-    }
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x222233, 0.8);
+    hemi.position.set(0, 1, 0);
+    scene.add(hemi);
+    const key = new THREE.DirectionalLight(0xffffff, 1.0); key.position.set(3,5,4); scene.add(key);
+    const fill= new THREE.DirectionalLight(0xb0c4ff, 0.6); fill.position.set(-4,3,2); scene.add(fill);
+    const rim = new THREE.DirectionalLight(0x8090ff, 0.6); rim.position.set(0,3,-3); scene.add(rim);
 
     function onResize(){
       const rect = canvas.getBoundingClientRect();
@@ -192,10 +158,8 @@
     }
     window.addEventListener('resize', onResize);
 
-    // Load model
     const loader = new GLTFLoader();
     let headMesh=null, mouthIndex=-1, headBone=null, jawBone=null;
-
     loader.load('/static/models/coach.glb', (gltf)=>{
       const root = gltf.scene;
       root.traverse(obj=>{
@@ -205,65 +169,53 @@
         if (!jawBone  && /jaw/i.test(obj.name))   jawBone  = obj;
       });
       scene.add(root);
-
       if (headMesh && headMesh.morphTargetDictionary){
         const d = headMesh.morphTargetDictionary;
         mouthIndex = d.mouthOpen ?? d.MouthOpen ?? d.jawOpen ?? d.JawOpen ?? -1;
       }
-
       onResize();
       animate();
     }, undefined, (e)=>console.error('[avatar] load error', e));
 
-    // Lip-sync (simple)
-    let ctx=null, analyser=null, srcNode=null;
-    async function wireLipSyncOnce(){
-      if (ctx) return;
+    let analyser=null, srcNode=null, ctx=null;
+    const audio = document.getElementById("ttsAudio");
+    audio.addEventListener('play', async ()=>{
+      if (analyser) return;
       try{
         ctx = new (window.AudioContext||window.webkitAudioContext)();
         await ctx.resume();
-        srcNode = ctx.createMediaElementSource(audioEl);
+        if (audio.captureStream){
+          const stream = audio.captureStream();
+          srcNode = ctx.createMediaStreamSource(stream);
+        } else {
+          srcNode = ctx.createMediaElementSource(audio);
+          srcNode.connect(ctx.destination);
+        }
         analyser = ctx.createAnalyser();
         analyser.fftSize = 1024;
         srcNode.connect(analyser);
-        srcNode.connect(ctx.destination);
-      }catch(e){
-        console.warn('[avatar] audio graph create failed', e);
-      }
-    }
-    audioEl.addEventListener('play', wireLipSyncOnce, { once:true });
+      }catch{}
+    });
 
-    let mouth=0, nf=0.004, gain=6.0, lastCal=0;
-    function updateMouth(){
-      if (!analyser || !headMesh || mouthIndex<0) return;
-      const buf = new Uint8Array(analyser.fftSize);
-      analyser.getByteTimeDomainData(buf);
-      let s=0; for (let i=0;i<buf.length;i++){ const v=(buf[i]-128)/128; s+=v*v; }
-      const rms = Math.sqrt(s/buf.length);
-
-      const t = performance.now();
-      if (t-lastCal>2000){ nf = Math.max(0.0025, Math.min(0.02, 0.8*nf+0.2*rms)); lastCal=t; }
-
-      let target = (rms-nf)*gain; target = Math.max(0, Math.min(1, target));
-      const a = target>mouth ? 0.45 : 0.25;
-      mouth += (target-mouth)*a;
-
-      headMesh.morphTargetInfluences[mouthIndex]=mouth;
-      if (jawBone){ jawBone.rotation.x = mouth*0.20; }
-    }
-
-    let last=performance.now();
     function animate(){
       requestAnimationFrame(animate);
-      const now=performance.now(); const dt=(now-last)/1000; last=now;
-      updateMouth();
       renderer.render(scene, camera);
     }
-
     onResize();
   </script>
 
-  <!-- App logic (use the version you pasted) -->
-  <script type="module" src="/static/app.js?v=board-voice-1"></script>
+  <script type="module">
+    // Close the pull-down automatically after a tap on mobile
+    const mq = window.matchMedia("(max-width:520px)");
+    const menu = document.getElementById("moreMenu");
+    if (mq.matches && menu?.hasAttribute("open")) menu.removeAttribute("open");
+    menu?.addEventListener("click", (e)=>{
+      if (mq.matches && e.target instanceof HTMLButtonElement) {
+        menu.removeAttribute("open");
+      }
+    });
+  </script>
+
+  <script type="module" src="/static/app.js?v=mobile-menu-1"></script>
 </body>
 </html>
