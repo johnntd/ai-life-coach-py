@@ -92,6 +92,7 @@ const textEl      = $("#text");
 const avatarEl     = $("#avatar");
 const audioEl      = $("#ttsAudio");
 const authStatusEl = document.getElementById("authStatus");
+const controlPanel = document.getElementById("controlPanel"); // NEW
 
 // ---------- Config ----------
 const CONFIG = {
@@ -127,9 +128,6 @@ const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1); // iPadOS on Mac UA
 // After: const IS_IOS = ...
 const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
-
-// ---- SIMPLE CLIENT-SIDE MEMORY (persisted on login, passed each turn) ----
-let userProfile = {}; // { memory_summary, goals, prefs, ... }
 
 // --- Silence watchdog (global) ---
 let silenceTimer = null;
@@ -230,13 +228,13 @@ function appendBubble(sender, text) {
 // CHANGE: Minimal toggle UX; no layout changes.
 function updateBoardVisibility(){
   // On mobile: only show board when Study mode is ON (for all ages)
-  // On desktop: keep your previous logic (kids: Study toggles; teen/adult: your default)
+  // On desktop: kids=Study toggle; teen/adult=default ON (previous behavior)
   const onMobile = MOBILE_MQ.matches;
   if (onMobile) {
-    showBoard(!!studyMode);              // Rule 1 (mobile)
+    showBoard(!!studyMode);
   } else {
     if (isChild())   showBoard(!!studyMode);
-    else             showBoard(true);    // keep your previous desktop default
+    else             showBoard(true);
   }
 }
 MOBILE_MQ.addEventListener?.("change", updateBoardVisibility);
@@ -251,7 +249,7 @@ function toggleBtn(btn, onLabel, offLabel, flag) {
 
 studyBtn?.addEventListener("click", () => {
   studyMode = toggleBtn(studyBtn, "Study: ON", "Study", studyMode);
-  updateBoardVisibility();            // <— add this
+  updateBoardVisibility();
   if (isChild()) showBoard(studyMode);
 });
 
@@ -356,7 +354,7 @@ function initDefaultsForAge(ageVal){
     showBoard(true);
   } else {
     showAvatar(false);
-    showBoard(true);      // ADULT board ON by default (requested)
+    showBoard(true);      // ADULT board ON by default (desktop)
   }
 }
 
@@ -449,8 +447,10 @@ async function sendFileToAnalyze(file, userPrompt = "Please help me with this.")
     history.push({ sender: "coach", text: reply });
     lastCoach = reply;
 
-    // Update Study Board with steps
-    renderBoardFromText(reply);
+    // Update Study Board with steps (only when appropriate)
+    if (shouldUpdateBoard(userPrompt, reply)) {
+      renderBoardFromText(reply);
+    }
 
     if (voiceEnabled){
       await speakInChunks(reply);
@@ -472,32 +472,23 @@ function looksLikeTeachingText(s){
   if (!s) return false;
   const t = s.toLowerCase();
 
-  // Don’t treat short greetings as “teaching”
   if (t.length < 120 && /\b(hi|hello|hey)\b/.test(t)) return false;
 
-  // Numbered / bulleted patterns or step keywords
   const numbered = /(^|\s)(\d+[\.\)]|•|-)\s/.test(s);
   const stepWords = /\b(step|steps|first,|next,|then,|finally|plan|checkpoints|practice|homework|exercise|solve|how to|study)\b/i.test(s);
-
-  // Multiple sentences/lines usually implies structure
   const multi = (s.match(/[\.\?\!]\s/g)||[]).length >= 2 || s.includes('\n');
 
   return numbered || stepWords || multi;
 }
 
 function shouldUpdateBoard(userText, reply){
-  // Always if the user explicitly wants tutoring/study
   if (studyMode || tutorMode) return true;
-
-  // For teens/adults we keep the board visible, but only fill it when it looks like teaching
   if (isTeen() || isAdult()) return looksLikeTeachingText(userText) || looksLikeTeachingText(reply);
-
-  // For kids, only when Study is toggled (handled above) or when it clearly looks like steps
   if (isChild()) return looksLikeTeachingText(userText) || looksLikeTeachingText(reply);
-
   return false;
 }
 // ==== PATCH[BOARD_HEURISTICS] END ====
+
 
 // ---------- Backend calls ----------
 async function callChat({ user_text = "", include_seed = false, no_reply = false }) {
@@ -522,12 +513,7 @@ async function callChat({ user_text = "", include_seed = false, no_reply = false
     sex,
     study: studyMode,
     interpreter: interpreterMode,
-    tutor: tutorMode,
-
-    // --- memory carried by the client (no extra server reads)
-    memory: userProfile.memory_summary || "",
-    goals:  userProfile.goals || [],
-    prefs:  userProfile.prefs || {}
+    tutor: tutorMode
   };
 
   const res = await fetch("/chat", {
@@ -585,7 +571,7 @@ function speakWeb(text) {
 
 // speak function (requires: let ttsController=null, let ttsUrl=null, let ttsToken=0)
 async function speak(text) {
-  if (!voiceEnabled) return;
+  if (!voiceEnabled) return;                      // respect global voice toggle
   const t = (text ?? "").trim();
   if (!t) return;
 
@@ -611,42 +597,21 @@ async function speak(text) {
     }
 
     const blob = await res.blob();
-
-    // ---- iOS: use WebAudio, far more stable than <audio> for new chats ----
-    if (IS_IOS) {
-      await speakIOSViaWebAudio(blob, myToken, t);
-      return;
-    }
-
-    // ---- Non-iOS: keep using <audio>, but wait for canplaythrough ----
     const url  = URL.createObjectURL(blob);
-    ttsUrl = url;
+    ttsUrl = url;                                  // remember for cleanup
 
     const audioNode = document.getElementById("ttsAudio");
     if (audioNode) {
+      // iOS/Safari stability: reset pipeline then slight settle before play
       audioNode.setAttribute?.("playsinline", "");
-
-      // Reset pipeline *lightly* (avoid load() churn on Safari)
       try { audioNode.pause(); } catch {}
-      audioNode.removeAttribute("src");
       audioNode.currentTime = 0;
+      audioNode.src = "";
 
-      // Small settle so Safari doesn’t glitch the first ~200ms
-      await new Promise(r => setTimeout(r, 20));
+      await new Promise(r => setTimeout(r, 40));   // tiny settle for Safari
 
       audioNode.src = url;
-
-      // Wait until it’s actually buffered enough
-      const ready = new Promise((resolve) => {
-        const done = () => {
-          audioNode.removeEventListener("canplaythrough", done);
-          audioNode.removeEventListener("loadeddata", done);
-          resolve();
-        };
-        audioNode.addEventListener("canplaythrough", done, { once: true });
-        audioNode.addEventListener("loadeddata",     done, { once: true });
-      });
-      await Promise.race([ready, new Promise(r => setTimeout(r, 350))]); // safety cap
+      audioNode.load?.();
 
       try {
         await audioNode.play();
@@ -657,10 +622,10 @@ async function speak(text) {
           if (ttsUrl === url) ttsUrl = null;
         }
         await speakWeb(t);
-        return;
+        return;                                    // done after fallback
       }
 
-      // Wait end, then cleanup
+      // Wait for this playback to finish (and only then clean up if still current)
       await new Promise((resolve) => {
         const onEnd = () => {
           audioNode.onended = null;
@@ -674,7 +639,7 @@ async function speak(text) {
       });
 
     } else {
-      // Fallback: temporary element (desktop only)
+      // Fallback: temporary element
       await new Promise((resolve) => {
         const a = new Audio(url);
         a.setAttribute?.("playsinline", "");
@@ -686,21 +651,6 @@ async function speak(text) {
           }
         };
 
-        const ready = new Promise((r) => {
-          const done = () => { a.removeEventListener("canplaythrough", done); a.removeEventListener("loadeddata", done); r(); };
-          a.addEventListener("canplaythrough", done, { once: true });
-          a.addEventListener("loadeddata",     done, { once: true });
-        });
-
-        Promise.race([ready, new Promise(r => setTimeout(r, 350))]).then(() => {
-          a.play().catch(async (e) => {
-            console.warn("Temp Audio() play() failed; falling back to Web Speech:", e);
-            cleanup();
-            await speakWeb(t);
-            resolve();
-          });
-        });
-
         a.onended = () => { cleanup(); resolve(); };
         a.onerror = async () => {
           console.warn("Temp Audio() error; falling back to Web Speech");
@@ -708,17 +658,23 @@ async function speak(text) {
           await speakWeb(t);
           resolve();
         };
+
+        a.play().catch(async (e) => {
+          console.warn("Temp Audio() play() failed; falling back to Web Speech:", e);
+          cleanup();
+          await speakWeb(t);
+          resolve();
+        });
       });
     }
 
   } catch (err) {
+    // Abort is expected when we cancel or start a newer utterance
     if (err?.name === "AbortError" || /AbortError/i.test(String(err))) return;
     console.warn("Server TTS failed; using Web Speech fallback:", err);
     await speakWeb(t);
   }
 }
-
-// end of speak
 
 function chunkTextForTTS(text, maxChars = 220) {
   const s = (text || "").trim();
@@ -760,45 +716,12 @@ async function chatTurn(userText){
     const reply = (data.reply ?? data.text ?? "").trim();
     modelEl.textContent = `Model: ${data.model_used || data.model || "?"}`;
 
-    // ---- Apply memory updates if present (cheap writes; no extra reads) ----
-    if (data.memory_update) {
-      const mu = data.memory_update;
-
-      // Merge in RAM
-      if (mu.memory_summary) {
-        userProfile.memory_summary = mu.memory_summary;
-      }
-      if (mu.goals_add && mu.goals_add.length) {
-        const existing = new Set((userProfile.goals || []).map(String));
-        mu.goals_add.forEach(g => existing.add(String(g)));
-        userProfile.goals = Array.from(existing).slice(0, 12);
-      }
-      if (mu.prefs) {
-        userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
-      }
-
-      // Persist to Firestore (merge)
-      try {
-        const uid = auth.currentUser?.uid;
-        if (uid) {
-          await setDoc(doc(db, "users", uid), {
-            memory_summary: userProfile.memory_summary || "",
-            goals: userProfile.goals || [],
-            prefs: userProfile.prefs || {},
-            lastMemoryUpdatedAt: Date.now()
-          }, { merge: true });
-        }
-      } catch (e) {
-        console.warn("Memory save failed (will try again next time):", e);
-      }
-    }
-
     if (reply){
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
 
-      // Only show structured/teaching content on the board
+      // Only show structured/teaching content on the board (see heuristics)
       if (shouldUpdateBoard(userText, reply)) {
         renderBoardFromText(reply);
       }
@@ -1005,33 +928,6 @@ async function startFlow(){
     const reply = (seed.reply ?? seed.text ?? "").trim();
     modelEl.textContent = `Model: ${seed.model_used || seed.model || "?"}`;
 
-    // Apply memory updates from seed if present
-    if (seed.memory_update) {
-      const mu = seed.memory_update;
-      if (mu.memory_summary) userProfile.memory_summary = mu.memory_summary;
-      if (mu.goals_add && mu.goals_add.length) {
-        const existing = new Set((userProfile.goals || []).map(String));
-        mu.goals_add.forEach(g => existing.add(String(g)));
-        userProfile.goals = Array.from(existing).slice(0, 12);
-      }
-      if (mu.prefs) {
-        userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
-      }
-      try {
-        const uid = auth.currentUser?.uid;
-        if (uid) {
-          await setDoc(doc(db, "users", uid), {
-            memory_summary: userProfile.memory_summary || "",
-            goals: userProfile.goals || [],
-            prefs: userProfile.prefs || {},
-            lastMemoryUpdatedAt: Date.now()
-          }, { merge: true });
-        }
-      } catch (e) {
-        console.warn("Memory save (seed) failed:", e);
-      }
-    }
-
     if (reply){
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
@@ -1104,9 +1000,6 @@ onAuthStateChanged(auth, async (user) => {
     const snap = await getDoc(profileRef);
     const profile = snap.exists() ? snap.data() : {};
 
-    // Stash entire profile for memory pass-through
-    userProfile = profile || {};
-
     emailEl && (emailEl.style.display = "none");
     passEl  && (passEl.style.display  = "none");
     loginFields  && (loginFields.style.display  = "none");
@@ -1156,7 +1049,6 @@ onAuthStateChanged(auth, async (user) => {
     }
 
   } else {
-    userProfile = {}; // clear memory on sign-out
     currentUid = null;
 
     firstNameEl && (firstNameEl.style.display = "none");
@@ -1171,9 +1063,8 @@ onAuthStateChanged(auth, async (user) => {
     signupBtn  && (signupBtn.style.display  = "inline-block");
     logoutBtn  && (logoutBtn.style.display  = "none");
     signupExtra&& (signupExtra.style.display= "none");
-
-    setStatus("Logged out");
     authStatusEl && (authStatusEl.textContent = "Not signed in");
+    setStatus("Logged out");
 
     // Auto-stop when signed out.
     try { stopFlow(); } catch {}
@@ -1186,6 +1077,138 @@ if (authRow) authRow.style.display = "flex";
 logoutBtn  && (logoutBtn.style.display  = "none");
 loginBtn   && (loginBtn.style.display   = "inline-flex");
 signupBtn  && (signupBtn.style.display  = "inline-flex");
+
+// ======= MOBILE UI INJECTIONS (icons toolbar + mode popover + chat row layout) =======
+function injectMobileUIOnce(){
+  if (!MOBILE_MQ.matches) return;
+
+  // 1) Keep Send inline at end of the text field (single row grid)
+  const chatRow = sendBtn?.parentElement;
+  if (chatRow && !chatRow.classList.contains("chat-row")){
+    chatRow.classList.add("chat-row");
+  }
+
+  // Inject a tiny stylesheet so we don't touch your global CSS file
+  if (!document.getElementById("mobile-ui-style")){
+    const style = document.createElement("style");
+    style.id = "mobile-ui-style";
+    style.textContent = `
+@media (max-width:520px){
+  /* Chat row: input expands, Send hugs right edge */
+  .chat-row{display:grid; grid-template-columns:1fr auto; gap:8px; margin-bottom:8px;}
+  .chat-row input#text{min-width:0;}
+  /* Hide the large button row on mobile to free space */
+  #cameraUploadRow{display:none !important;}
+  /* Compact toolbar (one grid line) */
+  #mobileToolbar{display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin:6px 0 8px;}
+  #mobileToolbar .icon-btn{
+    height:44px; border-radius:10px; border:1px solid rgba(255,255,255,.2);
+    background:#0b1231; color:#e0f7fa; font-size:20px; display:flex; align-items:center; justify-content:center;
+  }
+  /* Mode popover */
+  #modeMenu{
+    position:fixed; left:12px; right:12px;
+    bottom:calc(120px + env(safe-area-inset-bottom));
+    background:#0b1231; border:1px solid #283056; border-radius:12px; padding:10px;
+    display:none; z-index:1001; box-shadow:0 10px 24px rgba(0,0,0,.35);
+  }
+  #modeMenu.open{display:grid; grid-template-columns:repeat(4,1fr); gap:10px;}
+  #modeMenu .toggle{
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    height:60px; border-radius:10px; border:1px solid #283056; background:#132048; color:#e0f7fa; font-size:12px;
+  }
+  #modeMenu .toggle[aria-pressed="true"]{ outline:2px solid #90e0ef; }
+}
+    `;
+    document.head.appendChild(style);
+  }
+
+  // 2) One-line icon toolbar (🚪, 📷, 📎, ⚙️)
+  if (!document.getElementById("mobileToolbar")){
+    const toolbar = document.createElement("div");
+    toolbar.id = "mobileToolbar";
+    toolbar.innerHTML = `
+      <button id="iconLogout" class="icon-btn" aria-label="Logout" title="Logout">🚪</button>
+      <button id="iconCamera" class="icon-btn" aria-label="Camera" title="Camera">📷</button>
+      <button id="iconUpload" class="icon-btn" aria-label="Upload" title="Upload">📎</button>
+      <button id="iconMode"   class="icon-btn" aria-haspopup="true" aria-expanded="false" title="Mode">⚙️</button>
+    `;
+    // place just above the auth row (or at bottom of controlPanel)
+    const anchor = authRow || statusEl || controlPanel.firstChild;
+    controlPanel.insertBefore(toolbar, anchor);
+  }
+
+  // 3) Mode popover (Study, Interpreter, Tutor, Voice)
+  if (!document.getElementById("modeMenu")){
+    const pop = document.createElement("div");
+    pop.id = "modeMenu";
+    pop.innerHTML = `
+      <button id="toggleStudy"       class="toggle" aria-pressed="${studyMode}">🎓<span>Study</span></button>
+      <button id="toggleInterpreter" class="toggle" aria-pressed="${interpreterMode}">🌐<span>Interp.</span></button>
+      <button id="toggleTutor"       class="toggle" aria-pressed="${tutorMode}">📘<span>Tutor</span></button>
+      <button id="toggleVoice"       class="toggle" aria-pressed="${voiceEnabled}">🔊<span>Voice</span></button>
+    `;
+    document.body.appendChild(pop);
+  }
+
+  // Wire toolbar
+  $("#iconLogout")?.addEventListener("click", ()=> logoutBtn?.click());
+  $("#iconCamera")?.addEventListener("click", ()=> cameraBtn?.click());
+  $("#iconUpload")?.addEventListener("click", ()=> uploadBtn?.click());
+
+  const modeBtn = $("#iconMode");
+  const modeMenu = document.getElementById("modeMenu");
+  modeBtn?.addEventListener("click", (e)=>{
+    e.preventDefault();
+    const open = !modeMenu.classList.contains("open");
+    modeMenu.classList.toggle("open", open);
+    modeBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+
+  // Close popover on outside tap / ESC
+  document.addEventListener("click", (e)=>{
+    const mm = document.getElementById("modeMenu");
+    const mb = document.getElementById("iconMode");
+    if (!mm || !mb) return;
+    if (!mm.classList.contains("open")) return;
+    const within = mm.contains(e.target) || mb.contains(e.target);
+    if (!within) mm.classList.remove("open");
+  });
+  document.addEventListener("keydown", (e)=>{
+    if (e.key === "Escape") document.getElementById("modeMenu")?.classList.remove("open");
+  });
+
+  // Wire popover toggles (proxy to existing buttons / logic)
+  const refreshModeMenu = ()=>{
+    $("#toggleStudy")?.setAttribute("aria-pressed", studyMode ? "true":"false");
+    $("#toggleInterpreter")?.setAttribute("aria-pressed", interpreterMode ? "true":"false");
+    $("#toggleTutor")?.setAttribute("aria-pressed", tutorMode ? "true":"false");
+    $("#toggleVoice")?.setAttribute("aria-pressed", voiceEnabled ? "true":"false");
+  };
+
+  $("#toggleStudy")?.addEventListener("click", ()=>{
+    studyBtn?.click();
+    updateBoardVisibility();
+    refreshModeMenu();
+  });
+  $("#toggleInterpreter")?.addEventListener("click", ()=>{
+    interpreterBtn?.click();
+    refreshModeMenu();
+  });
+  $("#toggleTutor")?.addEventListener("click", ()=>{
+    tutorBtn?.click();
+    refreshModeMenu();
+  });
+  $("#toggleVoice")?.addEventListener("click", ()=>{
+    userToggledVoice = true;
+    setVoiceEnabled(!voiceEnabled);   // voice off also turns mic off
+    refreshModeMenu();
+  });
+
+  // Keep in sync when age/mode changes elsewhere
+  refreshModeMenu();
+  updateBoardVisibility();
+}
 
 // DOM ready
 window.addEventListener("DOMContentLoaded", () => {
@@ -1517,10 +1540,17 @@ window.addEventListener("DOMContentLoaded", () => {
 
   if (!auth.currentUser) {
     updateUIForSignedOut();
-    // Apply defaults for whatever age is in the form (adult board ON by default if >=18)
     currentAge = Number(ageEl?.value || 18);
     applyModeUI();
   }
+
+  // Inject compact mobile UI
+  injectMobileUIOnce();
+});
+
+// Keep mobile UI consistent across rotations
+MOBILE_MQ.addEventListener?.("change", ()=>{
+  if (MOBILE_MQ.matches) injectMobileUIOnce();
 });
 
 // Final initial status
