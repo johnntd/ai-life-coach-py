@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import (
-    JSONResponse, StreamingResponse, HTMLResponse, PlainTextResponse, FileResponse
+    JSONResponse, StreamingResponse, HTMLResponse, PlainTextResponse, FileResponse, Response
 )
 from fastapi.staticfiles import StaticFiles
 import httpx
@@ -253,9 +253,23 @@ def clamp_two_sentences(text: str) -> str:
 def compose_messages(payload: dict) -> list:
     sys = build_session_prompt(payload)
     messages = [{"role": "system", "content": sys}]
+    # When in Interpreter mode, force strict translation behavior
+    if payload.get("interpreter"):
+      messages.append({
+        "role": "system",
+        "content": (
+            "You are a LIVE English↔Vietnamese interpreter.\n"
+            "Translate ONLY the user's most recent utterance. "
+            "Output the translation with no preface, no emojis, no extra commentary. "
+            "Keep it concise and natural for TTS; preserve names/numbers. "
+            "If input is English, reply in Vietnamese. If input is Vietnamese, reply in English. "
+            "Do not ask questions; do not add instructions."
+        )
+      })
 
     history_list = payload.get("history") or []
-    for turn in history_list:
+    if not payload.get("interpreter"):
+      for turn in history_list:
         role = turn.get("sender")
         txt  = (turn.get("text") or "").strip()
         if not txt:
@@ -330,7 +344,11 @@ async def tts(request: Request):
                 input=text,
             ) as resp:
                 audio_bytes = resp.read()
-            return StreamingResponse(BytesIO(audio_bytes), media_type="audio/mpeg")
+            return Response(
+    		content=audio_bytes,
+    		media_type="audio/mpeg",
+    		headers={"Cache-Control": "no-store"}
+	    )
         except Exception as e:
             last_exc = e
             msg = str(e).lower()
@@ -393,7 +411,7 @@ async def chat(request: Request):
         resp = oai.chat.completions.create(
             model=PRIMARY_MODEL,
             messages=messages,
-            temperature=1.0,
+	    temperature=0.2 if interpreter else 1.0,
             max_tokens=220,
         )
         text = (resp.choices[0].message.content or "").strip()
@@ -405,7 +423,7 @@ async def chat(request: Request):
                 model=FALLBACK_MODEL,
                 messages=messages,
                 max_tokens=220,
-                temperature=0.6
+                temperature=0.2 if interpreter else 0.6
             )
             text = (resp.choices[0].message.content or "").strip()
         except Exception as e2:
@@ -415,7 +433,8 @@ async def chat(request: Request):
     if not text:
         text = default_seed_line(name=name, age=age, mode=mode, lang=session_lang, sex=sex)
 
-    text = clamp_two_sentences(text)
+    if not interpreter:
+       text = clamp_two_sentences(text)
     lang = detect_lang_from_text(text, session_lang=session_lang)
 
     # ---- Heuristic memory extraction (cheap + simple) ----

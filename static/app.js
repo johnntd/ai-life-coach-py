@@ -27,7 +27,7 @@ const firebaseConfig = {
   apiKey: "AIzaSyAJqZ04ON-lsX2_08ET6CMUAZzxvbHsUpc",
   authDomain: "ai-life-coach-694f9.firebaseapp.com",
   projectId: "ai-life-coach-694f9",
-  storageBucket: "ai-life-coach-694f9.firebasestorage.app", // KEEP
+  storageBucket: "ai-life-coach-694f9.appspot.com",
   messagingSenderId: "328321656985",
   appId: "1:328321656985:web:041c0d8585741cdcbdb008",
   measurementId: "G-K75Q06YF6X"
@@ -126,10 +126,35 @@ let currentAge = Number(ageEl?.value || 18);
 let voiceEnabled = true;          // global voice state (all modes)
 let userToggledVoice = false;     // track manual override to not clobber later
 // ==== PATCH[MODE_STATE] END ====
-
-const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
-  || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1); // iPadOS on Mac UA
 const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
+// === PATCH: AUDIO_INIT_IOS (WHAT: One-time WebAudio unlock on iOS; WHY: iOS blocks audio until a user gesture) ===
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+               (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+let audioCtx = null, ttsGain = null, ttsSource = null;
+
+async function ensureAudioContext() {
+  if (!IS_IOS) return true;
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
+    ttsGain = audioCtx.createGain();
+    ttsGain.connect(audioCtx.destination);
+  }
+  if (audioCtx.state !== "running") {
+    // 10ms silent beep to "unlock" output
+    const osc = audioCtx.createOscillator();
+    osc.connect(ttsGain);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 0.01);
+    await audioCtx.resume();
+  }
+  return audioCtx.state === "running";
+}
+
+// Unlock on the first gesture
+["pointerdown","touchstart","click","keydown"].forEach(ev => {
+  window.addEventListener(ev, () => { ensureAudioContext(); }, { once:true, passive:true });
+});
 
 // ==== SAFE iOS WebAudio TTS (doesn't touch desktop/Android) ====
 // Use WebAudio for TTS on iOS to prevent audio route flips (speaker <-> mic)
@@ -137,6 +162,24 @@ const USE_WEB_AUDIO_TTS = IS_IOS; // set to false to disable quickly
 let AC = null;          // shared AudioContext (set in warmup)
 let waSource = null;    // current BufferSource if using WebAudio
 let ttsStartedAt = 0;   // desktop echo guard window
+
+// === PATCH: TTS_WEB_AUDIO_PLAYER (WHAT: Decode MP3 bytes and play via WebAudio on iOS; WHY: reliable playback) ===
+async function playTTS_iOS(mp3Bytes) {
+  if (!await ensureAudioContext()) return;
+  try {
+    if (ttsSource) { try { ttsSource.stop(0); } catch(e){} ttsSource.disconnect(); ttsSource = null; }
+    const buf = await audioCtx.decodeAudioData(mp3Bytes.slice(0)); // slice() ensures transferable copy
+    ttsSource = audioCtx.createBufferSource();
+    ttsSource.buffer = buf;
+    ttsSource.connect(ttsGain);
+    ttsSource.start(0);
+    ttsSource.onended = () => { ttsSource = null; };
+  } catch (e) {
+    console.warn("iOS WebAudio TTS failed, falling back to SpeechSynthesis:", e);
+    try { speakWithWebSpeechFallback(); } catch(_) {}
+  }
+}
+
 
 // --- Silence watchdog (global) ---
 let silenceTimer = null;
@@ -662,37 +705,51 @@ async function speak(text) {
         };
         audioNode.onended = onEnd;
       });
+// start of Else
+} else {
+  await new Promise((resolve) => {
+    const a = new Audio(url);
+    a.setAttribute?.("playsinline", "");
+    a.muted = false;
+    a.volume = 1.0;
 
-    } else {
-      await new Promise((resolve) => {
-        const a = new Audio(url);
-        a.setAttribute?.("playsinline", "");
-        a.muted = false;
-        a.volume = 1.0;
+    const cleanup = () => {
+      if (myToken === ttsToken) {
+        try { URL.revokeObjectURL(url); } catch {}
+        if (ttsUrl === url) ttsUrl = null;
+      }
+    };
 
-        const cleanup = () => {
-          if (myToken === ttsToken) {
-            try { URL.revokeObjectURL(url); } catch {}
-            if (ttsUrl === url) ttsUrl = null;
-          }
-        };
+    a.onplay = () => {           // NEW: mirror audioEl listeners
+      talking = true;
+      stopSR();
+      setStatus("Speaking…");
+    };
+    a.onended = async () => {     // NEW: mirror cooldown + restart
+      cleanup();
+      talking = false;
+      cooldown = true;
+      const cd = CONFIG.COOLDOWN_TTS || 700;
+      setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
+      resolve();
+    };
+    a.onerror = async () => {
+      console.warn("Temp Audio() error; falling back to Web Speech");
+      cleanup();
+      await speakWeb(t);
+      resolve();
+    };
 
-        a.onended = () => { cleanup(); resolve(); };
-        a.onerror = async () => {
-          console.warn("Temp Audio() error; falling back to Web Speech");
-          cleanup();
-          await speakWeb(t);
-          resolve();
-        };
-
-        a.play().then(()=>{ ttsStartedAt = Date.now(); }).catch(async (e) => {
-          console.warn("Temp Audio() play() failed; falling back to Web Speech:", e);
-          cleanup();
-          await speakWeb(t);
-          resolve();
-        });
-      });
-    }
+    a.play().then(() => { ttsStartedAt = Date.now(); })
+             .catch(async (e) => {
+                console.warn("Temp Audio() play() failed; falling back to Web Speech:", e);
+                cleanup();
+                await speakWeb(t);
+                resolve();
+             });
+  });
+}
+// end of Else
 
   } catch (err) {
     if (err?.name === "AbortError" || /AbortError/i.test(String(err))) return;
@@ -901,6 +958,30 @@ let srStarting      = false;
 let srStartTimer    = null;
 let srKeepAlive     = null;
 let srLastHeardAt   = 0;
+// ==== LIVE INTERPRETER (throttled interims) ====
+let interpDebounce = null;
+let interpPending  = "";
+const INTERIM_THROTTLE_MS = 450;
+
+async function sendInterpreterChunk(text, isFinal = false) {
+  try {
+    const data = await callChat({ user_text: text, include_seed: false });
+    const translated = (data.reply ?? data.text ?? "").trim();
+    if (!translated) return;
+
+    // Only bubble finals to reduce spam; still speak both
+    if (isFinal) {
+      appendBubble("coach", translated);
+      history.push({ sender: "coach", text: translated });
+      lastCoach = translated;
+    }
+    if (voiceEnabled) {
+      await speakInChunks(translated);
+    }
+  } catch (e) {
+    console.warn("[interpreter] chunk failed", e);
+  }
+}
 
 // Interim transcript HUD (helps iOS where finals can be delayed)
 let asrHUD = null;
@@ -987,12 +1068,12 @@ function realStartSR(){
   recognizer.onsoundstart = () => { srLastHeardAt = performance.now(); clearSilenceTimer(); };
   recognizer.onspeechend  = () => { srLastHeardAt = performance.now(); };
 
-  // ==== ROBUST onresult (finals from any slot; interim HUD) ====
+// ==== ROBUST onresult (finals from any slot; interim HUD) ====
   recognizer.onresult = async (ev) => {
-    let finalTxt = "";
-    let interimTxt = "";
+  let finalTxt = "";
+  let interimTxt = "";
 
-    // inside recognizer.onresult
+// inside recognizer.onresult
 for (let i = ev.resultIndex; i < ev.results.length; i++) {
   const r = ev.results[i];
   const alt = (r[0]?.transcript || "");   // <-- transcript (not ranscript)
@@ -1000,10 +1081,23 @@ for (let i = ev.resultIndex; i < ev.results.length; i++) {
   else interimTxt = alt;
 }
 
-    if (!finalTxt) {
-      setASRHUD((interimTxt || "").trim());
-      return;
+if (!finalTxt) {
+  setASRHUD((interimTxt || "").trim());
+
+  // Live Interpreter: trickle interims
+  if (interpreterMode) {
+    const chunk = (interimTxt || "").trim();
+    if (chunk && chunk.length >= 3) {
+      clearTimeout(interpDebounce);
+      interpPending = chunk;
+      interpDebounce = setTimeout(() => {
+        const toSend = interpPending; interpPending = "";
+        if (toSend) sendInterpreterChunk(toSend, /*isFinal=*/false);
+      }, INTERIM_THROTTLE_MS);
     }
+  }
+  return;
+}
     setASRHUD("");
 
     const txt = finalTxt.trim();
@@ -1046,9 +1140,12 @@ for (let i = ev.resultIndex; i < ev.results.length; i++) {
     // ✅ Always append the user's bubble before sending to the model
     appendBubble("you", txt);
     history.push({ sender: "you", text: txt });
-
+    if (interpreterMode) {
+      cycleSRSoon(40);
+      await sendInterpreterChunk(txt, /*isFinal=*/true);
+      return; // skip normal chatTurn
+    }    
     cycleSRSoon(40);
-
     await chatTurn(txt);
   };
 

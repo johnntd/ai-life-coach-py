@@ -1,18 +1,3 @@
-#!/usr/bin/env bash
-set -euo pipefail
-
-PORT=${PORT:-8000}
-APP="server.main:app"
-
-# Kill anything already on the port
-pids=$(lsof -ti tcp:$PORT || true)
-if [ -n "$pids" ]; then
-  echo "Killing PIDs on :$PORT -> $pids"
-  kill $pids || true
-  sleep 0.5
-  pids2=$(lsof -ti tcp:$PORT || true)
-  [ -n "$pids2" ] && kill -9 $pids2 || true
-fi
-
+pkill -f 'uvicorn.*server\.main:app'   # careful: kills all matching uvicorns
 source .venv/bin/activate
-exec uvicorn "$APP" --reload --port "$PORT"
+uvicorn server.main:app --reload  --port 8000 &
