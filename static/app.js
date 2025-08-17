@@ -120,6 +120,29 @@ let lastCoach   = "";
 let running     = false;
 let currentLang = (langEl?.value || "en-US");
 
+// ==== INACTIVITY AUTO-PAUSE (2 min) ====
+let lastUserAction = Date.now();
+
+// Count real user gestures as “activity”
+['click','keydown','touchstart','pointerdown','focus'].forEach(ev =>
+  window.addEventListener(ev, () => { lastUserAction = Date.now(); }, { passive: true })
+);
+
+// When tab becomes visible again, reset the timer
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) lastUserAction = Date.now();
+});
+
+// Check every 15s; pause only if we’re actively “listening” and not speaking
+const INACTIVITY_MS   = 2 * 60 * 1000;  // 2 minutes
+const INACTIVITY_TICK = 15000;          // 15 seconds
+setInterval(() => {
+  if (listening && !talking && (Date.now() - lastUserAction) > INACTIVITY_MS) {
+    stopFlow();
+    setStatus("Paused for inactivity");
+  }
+}, INACTIVITY_TICK);
+
 // ==== PATCH[MODE_STATE] START ====
 // CHANGE: mode-aware UI + voice toggle defaults
 let currentAge = Number(ageEl?.value || 18);
@@ -183,7 +206,9 @@ async function playTTS_iOS(mp3Bytes) {
 
 // --- Silence watchdog (global) ---
 let silenceTimer = null;
-const SILENCE_MS = 7000;
+const SILENCE_MS = 30000;                 // from 7000 → 30s
+const MAX_NUDGES = 2;
+let nudgesSent = 0;
 
 function clearSilenceTimer() {
   if (silenceTimer) {
@@ -192,30 +217,32 @@ function clearSilenceTimer() {
   }
 }
 
+// replace startSilenceTimer():
 async function startSilenceTimer() {
   clearSilenceTimer();
-  if (!voiceEnabled) return; // no nudges in text-only mode
+  if (!voiceEnabled) return;
   silenceTimer = setTimeout(async () => {
     try {
-      if (!listening || talking) return;
-      const data = await callChat({ user_text: "", include_seed: false, no_reply: true });
+      if (!listening || talking || document.hidden || nudgesSent >= MAX_NUDGES) return;
+      const data = await callChat({ user_text: "", include_seed: false, no_reply: true, source: "nudge" });
       const reply = (data.reply ?? data.text ?? "").trim();
       if (reply) {
         appendBubble("coach", reply);
         history.push({ sender: "coach", text: reply });
         lastCoach = reply;
-
-        if (voiceEnabled) {
-          await speakInChunks(reply);
-          ensureSRStart(40);
-        }
-        startSilenceTimer(); // re-arm
+        nudgesSent++;                                // <= cap
+        if (voiceEnabled) { await speakInChunks(reply); ensureSRStart(40); }
+        startSilenceTimer();
       }
-    } catch (err) {
-      console.warn("[silence] follow-up failed", err);
-    }
+    } catch {}
   }, SILENCE_MS);
 }
+
+// pause cost when tab not visible / leaving page
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { stopFlow(); } else if (!listening && voiceEnabled) { /* optional: require a tap */ }
+});
+window.addEventListener("beforeunload", () => { try { stopFlow(); } catch {} });
 
 // ---- iOS audio unlock + WebAudio resume ----
 let iosAudioPrimed = false;
@@ -1085,22 +1112,22 @@ if (!finalTxt) {
   setASRHUD((interimTxt || "").trim());
 
   // Live Interpreter: trickle interims
-  if (interpreterMode) {
-    const chunk = (interimTxt || "").trim();
-    if (chunk && chunk.length >= 3) {
-      clearTimeout(interpDebounce);
-      interpPending = chunk;
-      interpDebounce = setTimeout(() => {
-        const toSend = interpPending; interpPending = "";
-        if (toSend) sendInterpreterChunk(toSend, /*isFinal=*/false);
-      }, INTERIM_THROTTLE_MS);
-    }
-  }
+  // in recognizer.onresult interim block, DELETE the network call.
+// Keep the HUD if you like, but don't call sendInterpreterChunk() for interims.
+
+// Live Interpreter finals:
+if (interpreterMode) {
+  history.push({ sender: "you", text: txt });
+  cycleSRSoon(40);
+  await sendInterpreterChunk(txt, /* isFinal= */ true);
+  return;
+}
   return;
 }
     setASRHUD("");
 
     const txt = finalTxt.trim();
+    lastUserAction = Date.now();
     if (!txt) { cycleSRSoon(40); return; }
     setStatus("Heard you…");
 

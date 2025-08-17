@@ -242,48 +242,73 @@ def build_session_prompt(payload: dict) -> str:
 # =========================
 # Utilities
 # =========================
-def clamp_two_sentences(text: str) -> str:
+def clamp_two_sentences(text: str, max_chars: int = 240) -> str:
+    """
+    Keep at most two sentences and hard-cap characters to avoid long TTS/cost.
+    """
     import re
     s = (text or "").strip()
     if not s:
         return s
     parts = re.split(r'(?<=[.!?])\s+', s)
-    return " ".join(parts[:2]).strip()
+    out = " ".join(parts[:2]).strip()
+    if len(out) > max_chars:
+        # cut on a word boundary if possible
+        cut = out[:max_chars].rstrip()
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        out = cut + "…"
+    return out
+
 
 def compose_messages(payload: dict) -> list:
+    """
+    Build messages with:
+      - concise bias,
+      - history capped to last 8 turns (no history in interpreter mode),
+      - ultra-short 'nudge' responses,
+      - safe length cap on user_text.
+    """
     sys = build_session_prompt(payload)
-    messages = [{"role": "system", "content": sys}]
-    # When in Interpreter mode, force strict translation behavior
+
+    messages = [
+        {"role": "system", "content": sys},
+        {"role": "system", "content": "Keep replies very concise: at most two short sentences, TTS-friendly."}
+    ]
+
+    # Strict interpreter mode: translate only the latest utterance, no history
     if payload.get("interpreter"):
-      messages.append({
-        "role": "system",
-        "content": (
-            "You are a LIVE English↔Vietnamese interpreter.\n"
-            "Translate ONLY the user's most recent utterance. "
-            "Output the translation with no preface, no emojis, no extra commentary. "
-            "Keep it concise and natural for TTS; preserve names/numbers. "
-            "If input is English, reply in Vietnamese. If input is Vietnamese, reply in English. "
-            "Do not ask questions; do not add instructions."
-        )
-      })
-
-    history_list = payload.get("history") or []
-    if not payload.get("interpreter"):
-      for turn in history_list:
-        role = turn.get("sender")
-        txt  = (turn.get("text") or "").strip()
-        if not txt:
-            continue
         messages.append({
-            "role": "assistant" if role in ("coach", "assistant") else "user",
-            "content": txt
+            "role": "system",
+            "content": (
+                "You are a LIVE English↔Vietnamese interpreter.\n"
+                "Translate ONLY the user's most recent utterance.\n"
+                "No preface, no emojis, no extra commentary. Preserve names/numbers."
+            )
         })
+    else:
+        # Cap history to last 8 turns to control cost
+        history_list = (payload.get("history") or [])[-8:]
+        for turn in history_list:
+            role = turn.get("sender")
+            txt  = (turn.get("text") or "").strip()
+            if not txt:
+                continue
+            messages.append({
+                "role": "assistant" if role in ("coach", "assistant") else "user",
+                "content": txt
+            })
 
+    # Gather input controls
     user_text    = (payload.get("user_text") or "").strip()
+    if len(user_text) > 1200:  # safety cap on very long pastes
+        user_text = user_text[:1200]
+
     include_seed = bool(payload.get("include_seed") or False)
     no_reply     = bool(payload.get("no_reply") or False)
 
-    if include_seed:
+    # Seed greeting (skip in interpreter mode)
+    if include_seed and not payload.get("interpreter"):
         name_full = (payload.get("name") or "Friend").strip()
         first     = _first_name(name_full)
         age       = int(payload.get("age") or 18)
@@ -304,14 +329,20 @@ def compose_messages(payload: dict) -> list:
                 f"Keep it {stance}, 1–2 short sentences, TTS-friendly. "
                 f"Ask exactly one short question. Do not mention age."
             )
-
         messages.append({"role": "user", "content": seed})
 
-    elif no_reply and not user_text:
-        nudge = ("The learner is quiet. Keep the session moving with the next short step or question. "
-                 "Be encouraging and specific.")
-        messages.append({"role": "user", "content": nudge})
+    # Ultra-compact nudge (skip in interpreter mode)
+    elif no_reply and not user_text and not payload.get("interpreter"):
+        messages.append({
+            "role": "system",
+            "content": "Nudge mode: respond with exactly ONE short sentence (≤15 words), no emojis, no list."
+        })
+        messages.append({
+            "role": "user",
+            "content": "The learner is quiet. Gently ask a single, specific next-step question."
+        })
 
+    # Normal turn: latest user text
     elif user_text:
         messages.append({"role": "user", "content": user_text})
 
