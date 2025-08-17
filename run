@@ -1,3 +1,18 @@
-# from the project root
+#!/usr/bin/env bash
+set -euo pipefail
+
+PORT=${PORT:-8000}
+APP="server.main:app"
+
+# Kill anything already on the port
+pids=$(lsof -ti tcp:$PORT || true)
+if [ -n "$pids" ]; then
+  echo "Killing PIDs on :$PORT -> $pids"
+  kill $pids || true
+  sleep 0.5
+  pids2=$(lsof -ti tcp:$PORT || true)
+  [ -n "$pids2" ] && kill -9 $pids2 || true
+fi
+
 source .venv/bin/activate
-uvicorn server.main:app --reload  --port 8000 &
+exec uvicorn "$APP" --reload --port "$PORT"
