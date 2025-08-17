@@ -67,6 +67,8 @@ const boardPreview     = document.getElementById("boardPreview");
 const avatarCanvas     = document.getElementById("avatarCanvas");
 // ==== PATCH[BOARD_DOM_REFS] END ====
 
+// ==== PATCH[FULL_DUPLEX_FLAG] END ====
+
 // ---------- Elements ----------
 const $           = (s) => document.querySelector(s);
 const logEl       = $("#log");
@@ -130,6 +132,12 @@ const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
 // After: const IS_IOS = ...
 const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
 
+// ==== PATCH[FULL_DUPLEX_FLAG] START ====
+// CHANGE: Allow speak-while-listen on non-iOS (desktop/Android). iOS stays half-duplex.
+const ALLOW_FULL_DUPLEX = !IS_IOS && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+
+// Buffer anything the user says while TTS is speaking
+let pendingDuringTTS = "";   // queued transcript captured during TTS
 // ==== SAFE iOS WebAudio TTS (doesn't touch desktop/Android) ====
 // Use WebAudio for TTS on iOS to prevent audio route flips (speaker <-> mic)
 const USE_WEB_AUDIO_TTS = IS_IOS; // set to false to disable quickly
@@ -147,30 +155,30 @@ function clearSilenceTimer() {
   }
 }
 
+// ==== PATCH[SILENCE_NUDGE_RESPECT_DUPLEX] START ====
+// CHANGE: Don’t nudge if Sunny is talking, SR is running, or we’ve buffered user speech.
 async function startSilenceTimer() {
   clearSilenceTimer();
-  if (!voiceEnabled) return; // no nudges in text-only mode
+  if (!voiceEnabled) return;
   silenceTimer = setTimeout(async () => {
     try {
-      if (!listening || talking) return;
+      if (!listening || talking || srRunning || (pendingDuringTTS && pendingDuringTTS.trim())) return;
       const data = await callChat({ user_text: "", include_seed: false, no_reply: true });
       const reply = (data.reply ?? data.text ?? "").trim();
       if (reply) {
         appendBubble("coach", reply);
         history.push({ sender: "coach", text: reply });
         lastCoach = reply;
-
         if (voiceEnabled) {
           await speakInChunks(reply);
           ensureSRStart(40);
         }
-        startSilenceTimer(); // re-arm
+        startSilenceTimer();
       }
-    } catch (err) {
-      console.warn("[silence] follow-up failed", err);
-    }
+    } catch (err) { console.warn("[silence] follow-up failed", err); }
   }, SILENCE_MS);
 }
+// ==== PATCH[SILENCE_NUDGE_RESPECT_DUPLEX] END ====
 
 // ---- iOS audio unlock + WebAudio resume ----
 let iosAudioPrimed = false;
@@ -789,17 +797,51 @@ function chunkTextForTTS(text, maxChars = 220) {
   return chunks;
 }
 
-// Mirror the <audio> play/ended hooks so SR stays coordinated for WebAudio path
+// ==== PATCH[BEGIN_TTS_DONT_STOP_SR] START ====
+// CHANGE: Keep SR alive during TTS when duplex is allowed; still cancel any queued SR start timer.
 function beginTTS() {
   talking = true;
-  stopSR();
+  if (typeof srStartTimer !== "undefined" && srStartTimer) {
+    clearTimeout(srStartTimer);
+    srStartTimer = null;
+  }
+  if (!ALLOW_FULL_DUPLEX) {
+    stopSR();                     // iOS: preserve half-duplex to avoid ducking/cutoffs
+  }
 }
+// ==== PATCH[BEGIN_TTS_DONT_STOP_SR] END ====
+
+// ==== PATCH[FINISH_TTS_FLUSH_BUFFER] START ====
+// CHANGE: After last chunk + cooldown, if we buffered speech during TTS, send it.
 function finishTTS() {
+  if (ttsChunksRemaining > 0) { talking = true; return; }
+
   talking = false;
   cooldown = true;
   const cd = CONFIG.COOLDOWN_TTS || 650;
-  setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
+
+  setTimeout(async () => {
+    cooldown = false;
+
+    // If duplex and we captured speech while Sunny was talking, send it now.
+    if (ALLOW_FULL_DUPLEX) {
+      const queued = (pendingDuringTTS || "").trim();
+      pendingDuringTTS = "";
+      if (queued) {
+        appendBubble("you", queued);
+        history.push({ sender: "you", text: queued });
+        try { await chatTurn(queued); } catch {}
+        return; // chatTurn will handle SR status afterwards
+      }
+      // No queued speech → SR is already running; nothing to re-arm.
+      return;
+    }
+
+    // Half-duplex (iOS): re-arm SR after TTS
+    ensureSRStart(cd + 20);
+  }, cd);
 }
+// ==== PATCH[FINISH_TTS_FLUSH_BUFFER] END ====
 
 async function speakInChunks(text) {
   if (!voiceEnabled) return;
@@ -896,22 +938,25 @@ function looksLikeEcho(txt, coach){
   return ratio >= 0.35;
 }
 
+// ==== PATCH[ENSURE_SRSTART_ALLOW_TALKING_ON_DUPLEX] START ====
+// CHANGE: Permit SR to (re)start while TTS is speaking on supported platforms.
+// Keeps original behavior on iOS (half-duplex).
 function ensureSRStart(delay = 100){
   if (!SRCls) return;
   if (!listening) return;
-  if (!voiceEnabled) return; // SR disabled in text-only mode
-  if (talking || cooldown) {
+  if (!voiceEnabled) return;
+
+  // If not duplex, block SR while talking/cooldown (original behavior)
+  if (!ALLOW_FULL_DUPLEX && (talking || cooldown)) {
     if (!srStartTimer) srStartTimer = setTimeout(()=>{ srStartTimer=null; ensureSRStart(60); }, 120);
     return;
   }
-  if (srRunning || srStarting) return;
 
+  if (srRunning || srStarting) return;
   if (srStartTimer) return;
-  srStartTimer = setTimeout(()=>{
-    srStartTimer = null;
-    realStartSR();
-  }, Math.max(0, delay|0));
+  srStartTimer = setTimeout(()=>{ srStartTimer=null; realStartSR(); }, Math.max(0, delay|0));
 }
+// ==== PATCH[ENSURE_SRSTART_ALLOW_TALKING_ON_DUPLEX] END ====
 
 function cycleSRSoon(ms = 50){
   if (!recognizer) return;
@@ -946,43 +991,45 @@ function realStartSR(){
   recognizer.onsoundstart = () => { srLastHeardAt = performance.now(); clearSilenceTimer(); };
   recognizer.onspeechend  = () => { srLastHeardAt = performance.now(); };
 
-  recognizer.onresult = async (ev) => {
-    const last = ev.results?.[ev.results.length - 1];
-    if (!last || !last.isFinal) return;
+// ==== PATCH[SR_RESULT_BUFFER_DURING_TTS] START ====
+// CHANGE: When duplex is allowed and Sunny is speaking, capture final results into a buffer instead of starting a turn.
+recognizer.onresult = async (ev) => {
+  const last = ev.results?.[ev.results.length - 1];
+  if (!last || !last.isFinal) return;
 
-    clearSilenceTimer();
+  clearSilenceTimer();
 
-    const txt = (last[0]?.transcript || "").trim();
-    if (!txt) { cycleSRSoon(40); return; }
+  const txt = (last[0]?.transcript || "").trim();
+  if (!txt) { cycleSRSoon(40); return; }
 
-    if (detectVietnamese(txt) && currentLang !== "vi-VN") {
-      currentLang = "vi-VN";
-      try { recognizer.abort(); } catch {}
-      return;
-    } else if (!detectVietnamese(txt) && currentLang !== "en-US") {
-      if (!/[^\x00-\x7F]/.test(txt)) {
-        currentLang = "en-US";
-        try { recognizer.abort(); } catch {}
-        return;
-      }
-    }
+  // Language auto-switch (existing)
+  if (detectVietnamese(txt) && currentLang !== "vi-VN") {
+    currentLang = "vi-VN"; try { recognizer.abort(); } catch {} ; return;
+  } else if (!detectVietnamese(txt) && currentLang !== "en-US" && !/[^\x00-\x7F]/.test(txt)) {
+    currentLang = "en-US"; try { recognizer.abort(); } catch {} ; return;
+  }
 
-    if (looksLikeEcho(txt, lastCoach)) {
-      srLastHeardAt = performance.now();
-      cycleSRSoon(40);
-      return;
-    }
+  // Echo guard (existing)
+  if (looksLikeEcho(txt, lastCoach)) { srLastHeardAt = performance.now(); cycleSRSoon(40); return; }
 
-    if (talking || cooldown) { cycleSRSoon(60); return; }
-
+  // === NEW: duplex buffer path ===
+  if (ALLOW_FULL_DUPLEX && talking) {
+    pendingDuringTTS = (pendingDuringTTS ? (pendingDuringTTS + " ") : "") + txt;
+    // Keep SR rolling; we will flush after TTS ends.
     srLastHeardAt = performance.now();
-    appendBubble("you", txt);
-    history.push({ sender: "you", text: txt });
-
     cycleSRSoon(40);
+    return;
+  }
 
-    await chatTurn(txt);
-  };
+  // Normal path (half-duplex or not talking)
+  if (talking || cooldown) { cycleSRSoon(60); return; }
+  srLastHeardAt = performance.now();
+  appendBubble("you", txt);
+  history.push({ sender: "you", text: txt });
+  cycleSRSoon(40);
+  await chatTurn(txt);
+};
+// ==== PATCH[SR_RESULT_BUFFER_DURING_TTS] END ====
 
   recognizer.onerror = (e) => {
     const err = e?.error || "";
