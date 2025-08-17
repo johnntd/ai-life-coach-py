@@ -13,7 +13,7 @@
   <link rel="manifest" href="/static/manifest.webmanifest" />
 
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=mobile-menu-1" />
+  <link rel="stylesheet" href="/static/style.css?v=mobile-menu-2" />
 
   <script type="importmap">
   {
@@ -72,12 +72,14 @@
 </details>
 <!-- ==== PATCH[RESTORE_DESKTOP_ACTION_ROW] END ==== -->
 
-      <!-- Auth buttons -->
-      <div class="row" style="gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
-        <button id="loginBtn">Login</button>
-        <button id="signupBtn">Sign Up</button>
-        <button id="logoutBtn" style="display:none;">Logout</button>
-      </div>
+<!-- FIND the auth buttons row and add an id so we can target it on mobile -->
+<!-- ==== PATCH[AUTH_ROW_ID] START ==== -->
+<div id="authRow" class="row" style="gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">
+  <button id="loginBtn">Login</button>
+  <button id="signupBtn">Sign Up</button>
+  <button id="logoutBtn" style="display:none;">Logout</button>
+</div>
+<!-- ==== PATCH[AUTH_ROW_ID] END ==== -->
 
       <!-- Login Form -->
       <form id="login-form" class="row" style="gap:8px;flex-wrap:wrap;display:none;">

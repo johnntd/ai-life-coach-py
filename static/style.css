@@ -110,11 +110,36 @@ body{
 
 /* Pull-down container */
 .menu-details{ margin:8px 0 10px; }
-.menu-summary{
-  list-style:none; cursor:pointer; user-select:none;
-  background:#0b1231; border:1px solid #283056; border-radius:10px; padding:10px 14px;
-  font-weight:600; color:#e0f7fa;
+/* ==== PATCH[MOBILE_AUTH_ROW_TIGHT] START ==== */
+/* CHANGE: Mobile-only — keep Login + Sign Up side-by-side, tighten bottom spacing,
+   and make Logout span full width when shown. */
+/* WHY: Requested compact layout on iPhone without touching desktop. */
+@media (max-width: 520px){
+  #authRow{
+    display: grid !important;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-bottom: 6px !important;   /* tighter than the inline 10px */
+  }
+  #authRow > *{ width: 100% !important; }
+  #authRow #logoutBtn{ grid-column: 1 / -1; }  /* full-width when logged in */
 }
+
+/* ==== PATCH[HIDE_PULLDOWN_MOBILE] START ==== */
+/* CHANGE: On mobile, hide the pull-down container entirely and kill its spacing. */
+/* WHY: It's redundant; your compact toolbar handles actions on mobile. */
+@media (max-width:520px){
+  #moreMenu,
+  .menu-details,
+  .menu-summary{
+    display: none !important;
+  }
+  /* remove any leftover spacing if styles load late */
+  .menu-details{ margin: 0 !important; }
+}
+/* ==== PATCH[HIDE_PULLDOWN_MOBILE] END ==== */
+
+/* ==== PATCH[MOBILE_AUTH_ROW_TIGHT] END ==== */
 
 /* Desktop: show buttons always; hide the summary */
 @media (min-width: 521px){

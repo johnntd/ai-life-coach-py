@@ -67,8 +67,6 @@ const boardPreview     = document.getElementById("boardPreview");
 const avatarCanvas     = document.getElementById("avatarCanvas");
 // ==== PATCH[BOARD_DOM_REFS] END ====
 
-// ==== PATCH[FULL_DUPLEX_FLAG] END ====
-
 // ---------- Elements ----------
 const $           = (s) => document.querySelector(s);
 const logEl       = $("#log");
@@ -102,8 +100,10 @@ const CONFIG = {
   MAX_UTT      : 5000,
   MIN_TALK     : 300,
   TIMESLICE    : 200,
-  COOLDOWN_TTS : 900
+  COOLDOWN_TTS : 700 // ==== PATCH[TTS_COOLDOWN_700] ====
 };
+
+const AUDIO_DEBUG = false;
 
 // ---------- State ----------
 let userProfile = {}; // persisted Firestore profile (includes memory fields when present)
@@ -129,20 +129,14 @@ let userToggledVoice = false;     // track manual override to not clobber later
 
 const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
   || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1); // iPadOS on Mac UA
-// After: const IS_IOS = ...
 const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
 
-// ==== PATCH[FULL_DUPLEX_FLAG] START ====
-// CHANGE: Allow speak-while-listen on non-iOS (desktop/Android). iOS stays half-duplex.
-const ALLOW_FULL_DUPLEX = !IS_IOS && !!(window.SpeechRecognition || window.webkitSpeechRecognition);
-
-// Buffer anything the user says while TTS is speaking
-let pendingDuringTTS = "";   // queued transcript captured during TTS
 // ==== SAFE iOS WebAudio TTS (doesn't touch desktop/Android) ====
 // Use WebAudio for TTS on iOS to prevent audio route flips (speaker <-> mic)
 const USE_WEB_AUDIO_TTS = IS_IOS; // set to false to disable quickly
 let AC = null;          // shared AudioContext (set in warmup)
 let waSource = null;    // current BufferSource if using WebAudio
+let ttsStartedAt = 0;   // desktop echo guard window
 
 // --- Silence watchdog (global) ---
 let silenceTimer = null;
@@ -155,37 +149,42 @@ function clearSilenceTimer() {
   }
 }
 
-// ==== PATCH[SILENCE_NUDGE_RESPECT_DUPLEX] START ====
-// CHANGE: Don’t nudge if Sunny is talking, SR is running, or we’ve buffered user speech.
 async function startSilenceTimer() {
   clearSilenceTimer();
-  if (!voiceEnabled) return;
+  if (!voiceEnabled) return; // no nudges in text-only mode
   silenceTimer = setTimeout(async () => {
     try {
-      if (!listening || talking || srRunning || (pendingDuringTTS && pendingDuringTTS.trim())) return;
+      if (!listening || talking) return;
       const data = await callChat({ user_text: "", include_seed: false, no_reply: true });
       const reply = (data.reply ?? data.text ?? "").trim();
       if (reply) {
         appendBubble("coach", reply);
         history.push({ sender: "coach", text: reply });
         lastCoach = reply;
+
         if (voiceEnabled) {
           await speakInChunks(reply);
           ensureSRStart(40);
         }
-        startSilenceTimer();
+        startSilenceTimer(); // re-arm
       }
-    } catch (err) { console.warn("[silence] follow-up failed", err); }
+    } catch (err) {
+      console.warn("[silence] follow-up failed", err);
+    }
   }, SILENCE_MS);
 }
-// ==== PATCH[SILENCE_NUDGE_RESPECT_DUPLEX] END ====
 
 // ---- iOS audio unlock + WebAudio resume ----
 let iosAudioPrimed = false;
 async function warmupIOSAudio() {
   if (iosAudioPrimed) return;
   try {
-    audioEl?.setAttribute?.("playsinline", "");
+    if (audioEl) {
+      audioEl.setAttribute?.("playsinline", "");
+      audioEl.preload = "auto";
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
+    }
     const ACx = window.__SUNNY_AC__ || new (window.AudioContext || window.webkitAudioContext)();
     window.__SUNNY_AC__ = ACx;
     AC = ACx; // cache in global so WA path can reuse
@@ -228,23 +227,20 @@ function escapeHtml(s) {
     .replace(/>/g, "&gt;");
 }
 
-// ==== PATCH[APPEND_BUBBLE_NAME] START ====
-// CHANGE: Display “Sunny” for coach bubbles.
+// ==== REPLACED: APPEND_BUBBLE picks a visible container ====
 function appendBubble(sender, text) {
-  const container = document.getElementById("messages") || logEl;
+  let container = document.getElementById("messages");
+  if (!container || container.offsetParent === null) container = logEl;
   const div = document.createElement("div");
   div.className = `bubble ${sender === "you" ? "you" : "coach"}`;
   div.innerHTML = `<b>${sender === "you" ? "You" : "Sunny"}:</b> ${escapeHtml(text)}`;
   container.appendChild(div);
   container.scrollTop = container.scrollHeight;
 }
-// ==== PATCH[APPEND_BUBBLE_NAME] END ====
 
 // ==== PATCH[MODE_TOGGLE_HANDLERS] START ====
 // CHANGE: Minimal toggle UX; no layout changes.
 function updateBoardVisibility(){
-  // On mobile: only show board when Study mode is ON (for all ages)
-  // On desktop: kids=Study toggle; teen/adult=default ON (previous behavior)
   const onMobile = MOBILE_MQ.matches;
   if (onMobile) {
     showBoard(!!studyMode);
@@ -361,7 +357,6 @@ function initDefaultsForAge(ageVal){
     else if (isTeen()) setVoiceEnabled(false);
     else setVoiceEnabled(true); // adult default ON
   }
-  // Visibility: Kids avatar ON / board OFF; Teens: avatar OFF / board ON; Adults: avatar OFF / board ON
   if (isChild()){
     showAvatar(true);
     showBoard(studyMode); // only when Study toggled
@@ -574,7 +569,10 @@ function cancelSpeech() {
     const el = document.getElementById("ttsAudio");
     if (el) { el.pause(); el.removeAttribute("src"); el.load?.(); }
   } catch {}
-  try { if (ttsUrl) { URL.revokeObjectURL(ttsUrl); ttsUrl = null; } } catch {}
+  if (ttsUrl) {
+  const u = ttsUrl; ttsUrl = null;
+  setTimeout(() => { try { URL.revokeObjectURL(u); } catch {} }, 5000); // revoke later, safely
+}
   try { ttsController?.abort?.(); } catch {}
   talking = false;
 }
@@ -604,10 +602,7 @@ async function speak(text) {
   const t = (text ?? "").trim();
   if (!t) return;
 
-  // Stop anything in-flight first
-  cancelSpeech();
-
-  // New token identifies THIS playback; only the latest may clean up
+  cancelSpeech(); // stop anything in-flight first
   const myToken = ++ttsToken;
 
   ttsController = new AbortController();
@@ -631,8 +626,9 @@ async function speak(text) {
 
     const audioNode = document.getElementById("ttsAudio");
     if (audioNode) {
-      // iOS/Safari stability: reset pipeline then slight settle before play
       audioNode.setAttribute?.("playsinline", "");
+      audioNode.muted = false;
+      audioNode.volume = 1.0;
       try { audioNode.pause(); } catch {}
       audioNode.currentTime = 0;
       audioNode.src = "";
@@ -644,6 +640,7 @@ async function speak(text) {
 
       try {
         await audioNode.play();
+        ttsStartedAt = Date.now(); // echo guard window
       } catch (e) {
         console.warn("Audio element play() failed; falling back to Web Speech:", e);
         if (myToken === ttsToken) {
@@ -651,10 +648,9 @@ async function speak(text) {
           if (ttsUrl === url) ttsUrl = null;
         }
         await speakWeb(t);
-        return;                                    // done after fallback
+        return;
       }
 
-      // Wait for this playback to finish (and only then clean up if still current)
       await new Promise((resolve) => {
         const onEnd = () => {
           audioNode.onended = null;
@@ -668,10 +664,11 @@ async function speak(text) {
       });
 
     } else {
-      // Fallback: temporary element
       await new Promise((resolve) => {
         const a = new Audio(url);
         a.setAttribute?.("playsinline", "");
+        a.muted = false;
+        a.volume = 1.0;
 
         const cleanup = () => {
           if (myToken === ttsToken) {
@@ -688,7 +685,7 @@ async function speak(text) {
           resolve();
         };
 
-        a.play().catch(async (e) => {
+        a.play().then(()=>{ ttsStartedAt = Date.now(); }).catch(async (e) => {
           console.warn("Temp Audio() play() failed; falling back to Web Speech:", e);
           cleanup();
           await speakWeb(t);
@@ -698,7 +695,6 @@ async function speak(text) {
     }
 
   } catch (err) {
-    // Abort is expected when we cancel or start a newer utterance
     if (err?.name === "AbortError" || /AbortError/i.test(String(err))) return;
     console.warn("Server TTS failed; using Web Speech fallback:", err);
     await speakWeb(t);
@@ -706,6 +702,21 @@ async function speak(text) {
 }
 
 // ===== WebAudio TTS path for iOS (prevents route flipping) =====
+// ---- Desktop mic warm-up (prompts for mic permission once) ----
+let micPrimed = false;
+async function warmupMicOnce() {
+  if (micPrimed) return;
+  if (!navigator.mediaDevices?.getUserMedia) return;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    setTimeout(() => stream.getTracks().forEach(t => t.stop()), 200);
+    micPrimed = true;
+    if (AUDIO_DEBUG) console.log("[mic] warmup ok");
+  } catch (e) {
+    console.warn("[mic] warmup failed:", e);
+    setStatus("Mic blocked — click the lock icon → Site settings → Microphone: Allow");
+  }
+}
 async function speakWA(text) {
   if (!voiceEnabled) return;
   const t = (text ?? "").trim();
@@ -720,7 +731,6 @@ async function speakWA(text) {
   ttsController = new AbortController();
 
   try {
-    // fetch raw audio bytes and decode with WebAudio (avoid <audio> element)
     const res = await fetch("/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -744,7 +754,6 @@ async function speakWA(text) {
 
     if (ttsToken !== myToken) return; // canceled or superseded
 
-    // create a one-shot source
     waSource = AC.createBufferSource();
     waSource.buffer = audioBuf;
     waSource.connect(AC.destination);
@@ -797,51 +806,18 @@ function chunkTextForTTS(text, maxChars = 220) {
   return chunks;
 }
 
-// ==== PATCH[BEGIN_TTS_DONT_STOP_SR] START ====
-// CHANGE: Keep SR alive during TTS when duplex is allowed; still cancel any queued SR start timer.
+// Mirror the <audio> play/ended hooks so SR stays coordinated for WebAudio path (iOS only)
 function beginTTS() {
   talking = true;
-  if (typeof srStartTimer !== "undefined" && srStartTimer) {
-    clearTimeout(srStartTimer);
-    srStartTimer = null;
-  }
-  if (!ALLOW_FULL_DUPLEX) {
-    stopSR();                     // iOS: preserve half-duplex to avoid ducking/cutoffs
-  }
+  stopSR();
+  ttsStartedAt = Date.now(); // for desktop echo heuristics symmetry
 }
-// ==== PATCH[BEGIN_TTS_DONT_STOP_SR] END ====
-
-// ==== PATCH[FINISH_TTS_FLUSH_BUFFER] START ====
-// CHANGE: After last chunk + cooldown, if we buffered speech during TTS, send it.
 function finishTTS() {
-  if (ttsChunksRemaining > 0) { talking = true; return; }
-
   talking = false;
   cooldown = true;
-  const cd = CONFIG.COOLDOWN_TTS || 650;
-
-  setTimeout(async () => {
-    cooldown = false;
-
-    // If duplex and we captured speech while Sunny was talking, send it now.
-    if (ALLOW_FULL_DUPLEX) {
-      const queued = (pendingDuringTTS || "").trim();
-      pendingDuringTTS = "";
-      if (queued) {
-        appendBubble("you", queued);
-        history.push({ sender: "you", text: queued });
-        try { await chatTurn(queued); } catch {}
-        return; // chatTurn will handle SR status afterwards
-      }
-      // No queued speech → SR is already running; nothing to re-arm.
-      return;
-    }
-
-    // Half-duplex (iOS): re-arm SR after TTS
-    ensureSRStart(cd + 20);
-  }, cd);
+  const cd = CONFIG.COOLDOWN_TTS || 700;
+  setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
 }
-// ==== PATCH[FINISH_TTS_FLUSH_BUFFER] END ====
 
 async function speakInChunks(text) {
   if (!voiceEnabled) return;
@@ -856,36 +832,36 @@ async function chatTurn(userText){
   try{
     setStatus("Thinking…");
     const data  = await callChat({ user_text: userText, include_seed: false });
-    // After you receive `data` in chatTurn(...)
-if (data.memory_update) {
-  const mu = data.memory_update;
 
-  // Merge in-memory
-  userProfile.memory_summary = mu.memory_summary || userProfile.memory_summary || "";
-  if (mu.goals_add && mu.goals_add.length) {
-    const existing = new Set((userProfile.goals || []).map(String));
-    mu.goals_add.forEach(g => existing.add(String(g)));
-    userProfile.goals = Array.from(existing).slice(0, 12);
-  }
-  if (mu.prefs) {
-    userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
-  }
+    if (data.memory_update) {
+      const mu = data.memory_update;
 
-  // Persist (one write per meaningful change)
-  try {
-    const uid = auth.currentUser?.uid;
-    if (uid) {
-      await setDoc(doc(db, "users", uid), {
-        memory_summary: userProfile.memory_summary || "",
-        goals: userProfile.goals || [],
-        prefs: userProfile.prefs || {},
-        lastMemoryUpdatedAt: Date.now()
-      }, { merge: true });
+      // Merge in-memory
+      userProfile.memory_summary = mu.memory_summary || userProfile.memory_summary || "";
+      if (mu.goals_add && mu.goals_add.length) {
+        const existing = new Set((userProfile.goals || []).map(String));
+        mu.goals_add.forEach(g => existing.add(String(g)));
+        userProfile.goals = Array.from(existing).slice(0, 12);
+      }
+      if (mu.prefs) {
+        userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
+      }
+
+      // Persist (one write per meaningful change)
+      try {
+        const uid = auth.currentUser?.uid;
+        if (uid) {
+          await setDoc(doc(db, "users", uid), {
+            memory_summary: userProfile.memory_summary || "",
+            goals: userProfile.goals || [],
+            prefs: userProfile.prefs || {},
+            lastMemoryUpdatedAt: Date.now()
+          }, { merge: true });
+        }
+      } catch (e) {
+        console.warn("Memory save failed (will try again next time):", e);
+      }
     }
-  } catch (e) {
-    console.warn("Memory save failed (will try again next time):", e);
-  }
-}
 
     const reply = (data.reply ?? data.text ?? "").trim();
     modelEl.textContent = `Model: ${data.model_used || data.model || "?"}`;
@@ -895,7 +871,6 @@ if (data.memory_update) {
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
 
-      // Only show structured/teaching content on the board (see heuristics)
       if (shouldUpdateBoard(userText, reply)) {
         renderBoardFromText(reply);
       }
@@ -927,42 +902,59 @@ let srStartTimer    = null;
 let srKeepAlive     = null;
 let srLastHeardAt   = 0;
 
-function looksLikeEcho(txt, coach){
-  if (!txt || !coach) return false;
-  const clean = (s)=> s.toLowerCase().replace(/[^\w\s]/g," ").replace(/\s+/g," ").trim();
-  const a = clean(txt);
-  const b = clean(coach);
-  if (a.length < 8) return false;
-  if (!b.includes(a)) return false;
-  const ratio = a.length / Math.max(1, b.length);
-  return ratio >= 0.35;
+// Interim transcript HUD (helps iOS where finals can be delayed)
+let asrHUD = null;
+function setASRHUD(s) {
+  if (!asrHUD) return;
+  asrHUD.textContent = s || "";
 }
 
-// ==== PATCH[ENSURE_SRSTART_ALLOW_TALKING_ON_DUPLEX] START ====
-// CHANGE: Permit SR to (re)start while TTS is speaking on supported platforms.
-// Keeps original behavior on iOS (half-duplex).
+function looksLikeEcho(txt, coach){
+  if (!txt || !coach) return false;
+  const norm = s => s.toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")  // keep letters/numbers across languages
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const A = norm(txt);
+  const B = norm(coach);
+  if (A.length < 8) return false;
+
+  // word-overlap score (how much of A is contained in B)
+  const aWords = A.split(" ");
+  const bSet   = new Set(B.split(" "));
+  let hit = 0;
+  for (const w of aWords) if (bSet.has(w)) hit++;
+  const overlap = hit / aWords.length;
+
+  // treat as echo if ≥55% overlap OR long substring match
+  return overlap >= 0.55 || (A.length >= 12 && B.includes(A));
+}
+
 function ensureSRStart(delay = 100){
   if (!SRCls) return;
   if (!listening) return;
   if (!voiceEnabled) return;
 
-  // If not duplex, block SR while talking/cooldown (original behavior)
-  if (!ALLOW_FULL_DUPLEX && (talking || cooldown)) {
-    if (!srStartTimer) srStartTimer = setTimeout(()=>{ srStartTimer=null; ensureSRStart(60); }, 120);
-    return;
+  if (talking || cooldown) {
+  if (!srStartTimer) srStartTimer = setTimeout(()=>{ srStartTimer=null; ensureSRStart(60); }, 120);
+  return;
   }
 
   if (srRunning || srStarting) return;
+
   if (srStartTimer) return;
-  srStartTimer = setTimeout(()=>{ srStartTimer=null; realStartSR(); }, Math.max(0, delay|0));
+  srStartTimer = setTimeout(()=>{
+    srStartTimer = null;
+    realStartSR();
+  }, Math.max(0, delay|0));
 }
-// ==== PATCH[ENSURE_SRSTART_ALLOW_TALKING_ON_DUPLEX] END ====
 
 function cycleSRSoon(ms = 50){
   if (!recognizer) return;
   if (!listening) return;
   if (!voiceEnabled) return;
-  if (talking || cooldown) return;
+  if (talking || cooldown) return; // gate everywhere to prevent echo
   setTimeout(() => {
     try { recognizer.stop(); } catch {}
     // onend -> ensureSRStart()
@@ -971,6 +963,10 @@ function cycleSRSoon(ms = 50){
 
 function realStartSR(){
   if (!SRCls || !listening || !voiceEnabled) return;
+
+  // iOS-only gate if speaking/cooldown
+  if (talking || cooldown) return;
+
   if (srRunning || srStarting) return;
 
   try { recognizer && recognizer.abort(); } catch {}
@@ -991,45 +987,70 @@ function realStartSR(){
   recognizer.onsoundstart = () => { srLastHeardAt = performance.now(); clearSilenceTimer(); };
   recognizer.onspeechend  = () => { srLastHeardAt = performance.now(); };
 
-// ==== PATCH[SR_RESULT_BUFFER_DURING_TTS] START ====
-// CHANGE: When duplex is allowed and Sunny is speaking, capture final results into a buffer instead of starting a turn.
-recognizer.onresult = async (ev) => {
-  const last = ev.results?.[ev.results.length - 1];
-  if (!last || !last.isFinal) return;
+  // ==== ROBUST onresult (finals from any slot; interim HUD) ====
+  recognizer.onresult = async (ev) => {
+    let finalTxt = "";
+    let interimTxt = "";
 
-  clearSilenceTimer();
+    // inside recognizer.onresult
+for (let i = ev.resultIndex; i < ev.results.length; i++) {
+  const r = ev.results[i];
+  const alt = (r[0]?.transcript || "");   // <-- transcript (not ranscript)
+  if (r.isFinal) finalTxt += (finalTxt ? " " : "") + alt;  // keep spaces between chunks
+  else interimTxt = alt;
+}
 
-  const txt = (last[0]?.transcript || "").trim();
-  if (!txt) { cycleSRSoon(40); return; }
+    if (!finalTxt) {
+      setASRHUD((interimTxt || "").trim());
+      return;
+    }
+    setASRHUD("");
 
-  // Language auto-switch (existing)
-  if (detectVietnamese(txt) && currentLang !== "vi-VN") {
-    currentLang = "vi-VN"; try { recognizer.abort(); } catch {} ; return;
-  } else if (!detectVietnamese(txt) && currentLang !== "en-US" && !/[^\x00-\x7F]/.test(txt)) {
-    currentLang = "en-US"; try { recognizer.abort(); } catch {} ; return;
-  }
+    const txt = finalTxt.trim();
+    if (!txt) { cycleSRSoon(40); return; }
+    setStatus("Heard you…");
 
-  // Echo guard (existing)
-  if (looksLikeEcho(txt, lastCoach)) { srLastHeardAt = performance.now(); cycleSRSoon(40); return; }
+    // iOS duplex gate: if we (unexpectedly) get a result while talking/cooldown, recycle SR
+    if (talking || cooldown) { cycleSRSoon(60); return; }
 
-  // === NEW: duplex buffer path ===
-  if (ALLOW_FULL_DUPLEX && talking) {
-    pendingDuringTTS = (pendingDuringTTS ? (pendingDuringTTS + " ") : "") + txt;
-    // Keep SR rolling; we will flush after TTS ends.
-    srLastHeardAt = performance.now();
+    // Desktop echo guard: drop if similar to coach and very close to TTS start
+    const withinEchoWindow = (Date.now() - ttsStartedAt) < 1600;
+    if (!IS_IOS && talking && withinEchoWindow && looksLikeEcho(txt, lastCoach)) {
+      if (AUDIO_DEBUG) console.log("[SR] dropped echo during TTS window");
+      cycleSRSoon(40);
+      return;
+    }
+
+    // Language auto-switch
+    if (detectVietnamese(txt) && currentLang !== "vi-VN") {
+      currentLang = "vi-VN";
+      try { recognizer.abort(); } catch {}
+      return;
+
+    } else if (!detectVietnamese(txt) && currentLang !== "en-US") {
+      if (!/[^\x00-\x7F]/.test(txt)) {
+        currentLang = "en-US";
+        try { recognizer.abort(); } catch {}
+        return;
+      }
+    }
+
+    // Always-on echo guard (catches any stray self-hear cases)
+    if (looksLikeEcho(txt, lastCoach)) {
+      if (AUDIO_DEBUG) console.log("[SR] dropped self-echo:", txt);
+      srLastHeardAt = performance.now();
+      cycleSRSoon(40);
+      return;
+    }
+
+    // ✅ Always append the user's bubble before sending to the model
+    appendBubble("you", txt);
+    history.push({ sender: "you", text: txt });
+
     cycleSRSoon(40);
-    return;
-  }
 
-  // Normal path (half-duplex or not talking)
-  if (talking || cooldown) { cycleSRSoon(60); return; }
-  srLastHeardAt = performance.now();
-  appendBubble("you", txt);
-  history.push({ sender: "you", text: txt });
-  cycleSRSoon(40);
-  await chatTurn(txt);
-};
-// ==== PATCH[SR_RESULT_BUFFER_DURING_TTS] END ====
+    await chatTurn(txt);
+  };
 
   recognizer.onerror = (e) => {
     const err = e?.error || "";
@@ -1037,9 +1058,15 @@ recognizer.onresult = async (ev) => {
     srStarting = false;
 
     if (err === "not-allowed" || err === "service-not-allowed"){
-      setStatus("Mic blocked — allow microphone in the browser.");
+      setStatus("Mic blocked — click the lock icon → Site settings → Microphone: Allow");
+      console.warn("[SR] not allowed; fix site permission");
       return;
     }
+    if (err === "aborted") {
+      ensureSRStart(200);
+      return;
+    }
+    console.warn("[SR] error:", err, e?.message || "");
     ensureSRStart(err === "no-speech" ? 200 : 300);
   };
 
@@ -1061,7 +1088,7 @@ recognizer.onresult = async (ev) => {
   clearInterval(srKeepAlive);
   srKeepAlive = setInterval(() => {
     if (!recognizer || !listening || !voiceEnabled) return;
-    if (talking || cooldown || !srRunning) return;
+    if ((talking || cooldown || !srRunning)) return; // iOS: don't poke while speaking
     const idle = performance.now() - srLastHeardAt;
     if (idle > 10000) {
       try { recognizer.abort(); } catch {}
@@ -1079,18 +1106,18 @@ function stopSR(){
   clearSilenceTimer();
 }
 
-// TTS lifecycle hooks -> coordinate with SR (<audio> path)
+// ===== iOS-only mic pause for <audio> playback (duplex elsewhere) =====
 audioEl?.addEventListener("play", () => {
-  talking = true;
-  stopSR();
+  talking = true;                 // flip for ALL platforms
+  stopSR();                       // hard-pause SR while speaking
+  setStatus("Speaking…");
 });
 audioEl?.addEventListener("ended", () => {
   talking = false;
-  cooldown = true;
-  const cd = CONFIG.COOLDOWN_TTS || 650;
+  cooldown = true;                // small buffer after TTS everywhere
+  const cd = CONFIG.COOLDOWN_TTS || 700;
   setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
 });
-
 // ---------- Start/Stop flow ----------
 async function startFlow(){
   if (listening) return;
@@ -1122,6 +1149,7 @@ async function startFlow(){
     }
 
     setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+    try { await warmupMicOnce(); } catch {}
     if (voiceEnabled) ensureSRStart(20);
   }catch(e){
     console.error(e);
@@ -1273,6 +1301,8 @@ function injectMobileUIOnce(){
     style.id = "mobile-ui-style";
     style.textContent = `
 @media (max-width:520px){
+  html,body{height:100%; overflow-x:hidden;}
+  body{padding-bottom:calc(110px + env(safe-area-inset-bottom));}
   /* Chat row: input expands, Send hugs right edge */
   .chat-row{display:grid; grid-template-columns:1fr auto; gap:8px; margin-bottom:8px;}
   .chat-row input#text{min-width:0;}
@@ -1284,6 +1314,8 @@ function injectMobileUIOnce(){
     height:44px; border-radius:10px; border:1px solid rgba(255,255,255,.2);
     background:#0b1231; color:#e0f7fa; font-size:20px; display:flex; align-items:center; justify-content:center;
   }
+  /* Sticky control panel so buttons don't hide under Safari bar */
+  #controlPanel{ position:sticky; bottom:0; z-index:10; padding-bottom:env(safe-area-inset-bottom); }
   /* Mode popover */
   #modeMenu{
     position:fixed; left:12px; right:12px;
@@ -1297,6 +1329,8 @@ function injectMobileUIOnce(){
     height:60px; border-radius:10px; border:1px solid #283056; background:#132048; color:#e0f7fa; font-size:12px;
   }
   #modeMenu .toggle[aria-pressed="true"]{ outline:2px solid #90e0ef; }
+  /* Ensure last content never hides under sticky CP */
+  #bottomSafeSpacer{height:calc(80px + env(safe-area-inset-bottom));}
 }
     `;
     document.head.appendChild(style);
@@ -1312,9 +1346,13 @@ function injectMobileUIOnce(){
       <button id="iconUpload" class="icon-btn" aria-label="Upload" title="Upload">📎</button>
       <button id="iconMode"   class="icon-btn" aria-haspopup="true" aria-expanded="false" title="Mode">⚙️</button>
     `;
-    // place just above the auth row (or at bottom of controlPanel)
-    const anchor = authRow || statusEl || controlPanel.firstChild;
-    controlPanel.insertBefore(toolbar, anchor);
+    if (controlPanel) {
+  const anchor = controlPanel.firstChild || null; // only children of controlPanel
+  controlPanel.insertBefore(toolbar, anchor);
+} else {
+  // Fallback: just append near the bottom if #controlPanel isn't present
+  document.body.appendChild(toolbar);
+}
   }
 
   // 3) Mode popover (Study, Interpreter, Tutor, Voice)
@@ -1328,6 +1366,13 @@ function injectMobileUIOnce(){
       <button id="toggleVoice"       class="toggle" aria-pressed="${voiceEnabled}">🔊<span>Voice</span></button>
     `;
     document.body.appendChild(pop);
+  }
+
+  // Spacer to keep bottom controls above Safari toolbar
+  if (!document.getElementById("bottomSafeSpacer")){
+    const sp = document.createElement("div");
+    sp.id = "bottomSafeSpacer";
+    document.body.appendChild(sp);
   }
 
   // Wire toolbar
@@ -1384,16 +1429,18 @@ function injectMobileUIOnce(){
     refreshModeMenu();
   });
 
-  // Keep in sync when age/mode changes elsewhere
   refreshModeMenu();
   updateBoardVisibility();
 }
 
 // DOM ready
 window.addEventListener("DOMContentLoaded", () => {
-  // Prime iOS audio on first gesture
+  // Prime iOS audio & mic on first gesture
   ["touchstart","pointerdown","mousedown","click"].forEach(evt => {
     window.addEventListener(evt, warmupIOSAudio, { once: true, passive: true });
+  });
+  ["touchstart","pointerdown","mousedown","click"].forEach(evt => {
+    window.addEventListener(evt, warmupMicOnce, { once: true, passive: true });
   });
   loginBtn?.addEventListener("click",   warmupIOSAudio, { once: true });
   signupBtn?.addEventListener("click",  warmupIOSAudio, { once: true });
@@ -1402,6 +1449,25 @@ window.addEventListener("DOMContentLoaded", () => {
   interpreterBtn?.addEventListener("click", warmupIOSAudio, { once: true });
   tutorBtn?.addEventListener("click",   warmupIOSAudio, { once: true });
 
+  // Interim HUD under status (safe insert)
+if (!document.getElementById("asrHUD")) {
+  asrHUD = document.createElement("div");
+  asrHUD.id = "asrHUD";
+  asrHUD.style.cssText = "margin:6px 0 0; font-size:12px; opacity:.75; min-height:1em;";
+
+  // Prefer placing right after the status line if it exists
+  const anchor = document.getElementById("statusRow") || statusEl || null;
+  if (anchor && anchor.parentNode) {
+    // doesn't care about parent—just place after the anchor
+    anchor.insertAdjacentElement("afterend", asrHUD);
+  } else if (controlPanel) {
+    controlPanel.appendChild(asrHUD);
+  } else {
+    document.body.appendChild(asrHUD);
+  }
+} else {
+  asrHUD = document.getElementById("asrHUD");
+}
   // If #logoutBtn is missing in HTML, create it next to Login.
   if (!logoutBtn && loginBtn?.parentElement) {
     const b = document.createElement("button");
@@ -1544,7 +1610,6 @@ window.addEventListener("DOMContentLoaded", () => {
     setText(authStatusEl, "Not signed in");
   }
 
-  // Optional: remember last chosen language so SR label is consistent
   try {
     const savedLang = localStorage.getItem("lastPreferredLang");
     if (savedLang) {
@@ -1552,9 +1617,9 @@ window.addEventListener("DOMContentLoaded", () => {
       setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
     }
   } catch {}
-  // Persist language once on first change (existing behavior)
-  langSel?.addEventListener("change", () => {
-    try { localStorage.setItem("lastPreferredLang", langSel.value || "en-US"); } catch {}
+  const langSelOnce = document.getElementById("lang") || document.getElementById("language");
+  langSelOnce?.addEventListener("change", () => {
+    try { localStorage.setItem("lastPreferredLang", langSelOnce.value || "en-US"); } catch {}
   }, { once: true });
 
   loginBtn?.addEventListener("click", async (e) => {
