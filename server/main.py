@@ -205,7 +205,7 @@ def default_seed_line(name: str, age: int, mode: str, lang: str, sex: str = "unk
         return f"Hi {first}, I’m Sunny. What’s one area you’d like to improve or feel stuck in right now?"
 
 # =========================
-# Prompt builder (with memory)
+# Prompt builder (with memory) def build_session_prompt
 # =========================
 def build_session_prompt(payload: dict) -> str:
     """Master prompt + per-session context."""
@@ -221,7 +221,7 @@ def build_session_prompt(payload: dict) -> str:
     if payload.get("interpreter"): bits.append("InterpreterMode: ON")
     if payload.get("tutor"): bits.append("TutorMode: ON")
 
-    # --- Lightweight memory injection (no server reads) ---
+    # Lightweight memory injection (client-provided)
     mem_summary = (payload.get("memory") or "").strip()
     goals = payload.get("goals") or []
     prefs = payload.get("prefs") or {}
@@ -239,7 +239,6 @@ def build_session_prompt(payload: dict) -> str:
     bits.append("Always greet and address the user by first name only, not the full name.")
 
     return f"{base}\n\n---\nSESSION CONTEXT\n" + "\n".join(bits) if bits else base
-
 # =========================
 # Utilities
 # =========================
@@ -423,52 +422,47 @@ async def chat(request: Request):
     text = clamp_two_sentences(text)
     lang = detect_lang_from_text(text, session_lang=session_lang)
 
-    # ---- Heuristic memory extraction (cheap + simple; no extra LLM calls) ----
-    def extract_memory(user_text: str, reply_text: str, prev_summary: str):
+    # ---- Heuristic memory extraction (cheap + simple) ----
+    def extract_memory(user_text: str, reply_text: str):
         import re
         memo = {}
         s = " ".join([(user_text or ""), (reply_text or "")]).strip()
 
         # Name preference: "call me X", "my name is X"
         m = re.search(r'\b(call me|my name is)\s+([A-Za-z][A-Za-z\-]*)\b', s, re.I)
-        if m:
-            memo.setdefault("prefs", {})["name_pref"] = m.group(2)
+        if m: memo.setdefault("prefs", {})["name_pref"] = m.group(2)
 
         # Goals: "my goal is/are ...", "I want to ..."
         g = re.findall(r'\b(my goal(?:s)? (?:is|are)\s+[^.?!]+|I want to\s+[^.?!]+)', s, re.I)
-        if g:
-            memo["goals_add"] = [x.strip() for x in g][:3]
+        if g: memo["goals_add"] = [x.strip() for x in g][:3]
 
-        # Preferences: language/voice
-        if re.search(r'\b(vietnamese|vi\-vn)\b', s, re.I):
-            memo.setdefault("prefs", {})["lang"] = "vi-VN"
-        if re.search(r'\benglish|en\-us\b', s, re.I):
-            memo.setdefault("prefs", {})["lang"] = "en-US"
-        if re.search(r'\b(no voice|text only|mute)\b', s, re.I):
-            memo.setdefault("prefs", {})["voice"] = "off"
-        if re.search(r'\b(voice on|read it|speak it)\b', s, re.I):
-            memo.setdefault("prefs", {})["voice"] = "on"
+        # Preferences: language/tone/voice
+        if re.search(r'\b(vietnamese|vi\-vn)\b', s, re.I): memo.setdefault("prefs", {})["lang"] = "vi-VN"
+        if re.search(r'\benglish|en\-us\b', s, re.I):      memo.setdefault("prefs", {})["lang"] = "en-US"
+        if re.search(r'\b(no voice|text only|mute)\b', s, re.I): memo.setdefault("prefs", {})["voice"] = "off"
+        if re.search(r'\bvoice on|read it|speak it\b', s, re.I): memo.setdefault("prefs", {})["voice"] = "on"
 
-        # Subjects/interests (small whitelist)
+        # Subjects/interests
         subj = re.findall(r'\b(math|algebra|reading|writing|esl|english|history|physics|chemistry|coding|python)\b', s, re.I)
-        if subj:
-            memo.setdefault("prefs", {})["subjects"] = sorted(set(map(str.lower, subj)))[:6]
+        if subj: memo.setdefault("prefs", {})["subjects"] = sorted(set(map(str.lower, subj)))[:6]
 
-        # Rolling summary (trimmed)
-        if prev_summary or g or m or subj:
+        # Very small rolling summary (concatenate & trim)
+        summary_seed = (memory_summary or "").strip()   # use outer var from chat()
+        if summary_seed or g or m or subj:
             combined = " ".join(filter(None, [
-                (prev_summary or "").strip(),
+                summary_seed,
                 "; ".join(memo.get("goals_add", []))
             ])).strip()
             if combined:
-                memo["memory_summary"] = combined[:1000]
+                memo["memory_summary"] = (combined[:1000])
 
         return memo
 
+    # Build the update only when we have fresh user_text
     user_text_raw = (body.get("user_text") or "").strip()
     memory_update = {}
     if user_text_raw:
-        memory_update = extract_memory(user_text_raw, text, memory_summary)
+        memory_update = extract_memory(user_text_raw, text)
 
     return JSONResponse({
         "text": text,
@@ -477,7 +471,6 @@ async def chat(request: Request):
         "model_used": model_used,
         "memory_update": memory_update or None
     })
-
 # =========================
 # /analyze – images/PDFs for tutoring
 # =========================

@@ -104,6 +104,7 @@ const CONFIG = {
 };
 
 // ---------- State ----------
+let userProfile = {}; // persisted Firestore profile (includes memory fields when present)
 let studyMode = false;
 let interpreterMode = false;
 let tutorMode = false;
@@ -513,7 +514,11 @@ async function callChat({ user_text = "", include_seed = false, no_reply = false
     sex,
     study: studyMode,
     interpreter: interpreterMode,
-    tutor: tutorMode
+    tutor: tutorMode,
+    // --- memory carried by the client (no extra server reads)
+    memory: userProfile.memory_summary || "",
+    goals:  userProfile.goals || [],
+    prefs:  userProfile.prefs || {}
   };
 
   const res = await fetch("/chat", {
@@ -713,6 +718,37 @@ async function chatTurn(userText){
   try{
     setStatus("Thinking…");
     const data  = await callChat({ user_text: userText, include_seed: false });
+    // After you receive `data` in chatTurn(...)
+if (data.memory_update) {
+  const mu = data.memory_update;
+
+  // Merge in-memory
+  userProfile.memory_summary = mu.memory_summary || userProfile.memory_summary || "";
+  if (mu.goals_add && mu.goals_add.length) {
+    const existing = new Set((userProfile.goals || []).map(String));
+    mu.goals_add.forEach(g => existing.add(String(g)));
+    userProfile.goals = Array.from(existing).slice(0, 12);
+  }
+  if (mu.prefs) {
+    userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
+  }
+
+  // Persist (one write per meaningful change)
+  try {
+    const uid = auth.currentUser?.uid;
+    if (uid) {
+      await setDoc(doc(db, "users", uid), {
+        memory_summary: userProfile.memory_summary || "",
+        goals: userProfile.goals || [],
+        prefs: userProfile.prefs || {},
+        lastMemoryUpdatedAt: Date.now()
+      }, { merge: true });
+    }
+  } catch (e) {
+    console.warn("Memory save failed (will try again next time):", e);
+  }
+}
+
     const reply = (data.reply ?? data.text ?? "").trim();
     modelEl.textContent = `Model: ${data.model_used || data.model || "?"}`;
 
@@ -999,7 +1035,7 @@ onAuthStateChanged(auth, async (user) => {
     const profileRef = doc(db, "users", uid);
     const snap = await getDoc(profileRef);
     const profile = snap.exists() ? snap.data() : {};
-
+    userProfile = profile || {};
     emailEl && (emailEl.style.display = "none");
     passEl  && (passEl.style.display  = "none");
     loginFields  && (loginFields.style.display  = "none");
