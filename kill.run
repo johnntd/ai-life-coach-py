@@ -1,0 +1,2 @@
+kill $(cat .uvicorn.pid) || true
+rm -f .uvicorn.pid
