@@ -389,17 +389,14 @@ async def chat(request: Request):
     text = ""
     model_used = PRIMARY_MODEL
 
-    # ==== PATCH[CHAT_PRIMARY_GPT5] START ====
-    # Use GPT-5 (or PRIMARY_MODEL) with temp=1; clamp server-side to ≤2 sentences for TTS friendliness.
     try:
         resp = oai.chat.completions.create(
             model=PRIMARY_MODEL,
             messages=messages,
             temperature=1.0,
-            max_tokens=220,  # safe upper bound; we still clamp to 2 sentences
+            max_tokens=220,
         )
         text = (resp.choices[0].message.content or "").strip()
-        # If somehow empty, we’ll fall back below.
     except Exception as e:
         print("[chat] primary failed; falling back:", repr(e))
         model_used = FALLBACK_MODEL
@@ -414,7 +411,6 @@ async def chat(request: Request):
         except Exception as e2:
             print("[chat] fallback failed:", repr(e2))
             text = ""
-    # ==== PATCH[CHAT_PRIMARY_GPT5] END ====
 
     if not text:
         text = default_seed_line(name=name, age=age, mode=mode, lang=session_lang, sex=sex)
@@ -428,15 +424,15 @@ async def chat(request: Request):
         memo = {}
         s = " ".join([(user_text or ""), (reply_text or "")]).strip()
 
-        # Name preference: "call me X", "my name is X"
+        # Name preference
         m = re.search(r'\b(call me|my name is)\s+([A-Za-z][A-Za-z\-]*)\b', s, re.I)
         if m: memo.setdefault("prefs", {})["name_pref"] = m.group(2)
 
-        # Goals: "my goal is/are ...", "I want to ..."
+        # Goals
         g = re.findall(r'\b(my goal(?:s)? (?:is|are)\s+[^.?!]+|I want to\s+[^.?!]+)', s, re.I)
         if g: memo["goals_add"] = [x.strip() for x in g][:3]
 
-        # Preferences: language/tone/voice
+        # Language / Voice prefs
         if re.search(r'\b(vietnamese|vi\-vn)\b', s, re.I): memo.setdefault("prefs", {})["lang"] = "vi-VN"
         if re.search(r'\benglish|en\-us\b', s, re.I):      memo.setdefault("prefs", {})["lang"] = "en-US"
         if re.search(r'\b(no voice|text only|mute)\b', s, re.I): memo.setdefault("prefs", {})["voice"] = "off"
@@ -447,7 +443,7 @@ async def chat(request: Request):
         if subj: memo.setdefault("prefs", {})["subjects"] = sorted(set(map(str.lower, subj)))[:6]
 
         # Very small rolling summary (concatenate & trim)
-        summary_seed = (memory_summary or "").strip()   # use outer var from chat()
+        summary_seed = (memory_summary or "").strip()
         if summary_seed or g or m or subj:
             combined = " ".join(filter(None, [
                 summary_seed,
@@ -458,7 +454,6 @@ async def chat(request: Request):
 
         return memo
 
-    # Build the update only when we have fresh user_text
     user_text_raw = (body.get("user_text") or "").strip()
     memory_update = {}
     if user_text_raw:

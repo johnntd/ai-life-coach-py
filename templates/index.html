@@ -8,6 +8,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#023e8a" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="manifest" href="/static/manifest.webmanifest" />
 
@@ -54,6 +55,22 @@
       </div>
 
       <input id="fileInput" type="file" accept="image/*,.pdf" hidden>
+<!-- ==== PATCH[RESTORE_DESKTOP_ACTION_ROW] START ==== -->
+<!-- CHANGE: Reintroduce desktop action row + mobile pull-down container. -->
+<!-- WHY: CSS/JS reference #moreMenu/#cameraUploadRow; without them buttons disappear on desktop. -->
+<!-- Place this just below the hidden file input (#fileInput). -->
+<details id="moreMenu" class="menu-details" open>
+  <summary class="menu-summary">More</summary>
+  <div id="cameraUploadRow">
+    <button id="cameraBtn"       class="action-pill" type="button" aria-label="Camera">Camera</button>
+    <button id="uploadBtn"       class="action-pill" type="button" aria-label="Upload">Upload</button>
+    <button id="studyBtn"        class="action-pill" type="button" aria-pressed="false">Study</button>
+    <button id="interpreterBtn"  class="action-pill" type="button" aria-pressed="false">Interpreter</button>
+    <button id="tutorBtn"        class="action-pill" type="button" aria-pressed="false">Tutor</button>
+    <button id="voiceBtn"        class="action-pill" type="button" aria-pressed="true">Voice</button>
+  </div>
+</details>
+<!-- ==== PATCH[RESTORE_DESKTOP_ACTION_ROW] END ==== -->
 
       <!-- Auth buttons -->
       <div class="row" style="gap: 8px; flex-wrap: wrap; margin-bottom: 10px;">

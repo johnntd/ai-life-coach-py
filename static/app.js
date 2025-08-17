@@ -130,6 +130,12 @@ const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
 // After: const IS_IOS = ...
 const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
 
+// ==== SAFE iOS WebAudio TTS (doesn't touch desktop/Android) ====
+// Use WebAudio for TTS on iOS to prevent audio route flips (speaker <-> mic)
+const USE_WEB_AUDIO_TTS = IS_IOS; // set to false to disable quickly
+let AC = null;          // shared AudioContext (set in warmup)
+let waSource = null;    // current BufferSource if using WebAudio
+
 // --- Silence watchdog (global) ---
 let silenceTimer = null;
 const SILENCE_MS = 7000;
@@ -172,14 +178,15 @@ async function warmupIOSAudio() {
   if (iosAudioPrimed) return;
   try {
     audioEl?.setAttribute?.("playsinline", "");
-    const AC = window.__SUNNY_AC__ || new (window.AudioContext || window.webkitAudioContext)();
-    window.__SUNNY_AC__ = AC;
-    try { await AC.resume?.(); } catch {}
-    const frames = Math.max(1, Math.floor(AC.sampleRate * 0.2));
-    const buf = AC.createBuffer(1, frames, AC.sampleRate);
-    const src = AC.createBufferSource();
+    const ACx = window.__SUNNY_AC__ || new (window.AudioContext || window.webkitAudioContext)();
+    window.__SUNNY_AC__ = ACx;
+    AC = ACx; // cache in global so WA path can reuse
+    try { await ACx.resume?.(); } catch {}
+    const frames = Math.max(1, Math.floor(ACx.sampleRate * 0.2));
+    const buf = ACx.createBuffer(1, frames, ACx.sampleRate);
+    const src = ACx.createBufferSource();
     src.buffer = buf;
-    src.connect(AC.destination);
+    src.connect(ACx.destination);
     src.start(0);
     if (audioEl) {
       const SILENCE_MP3 = "data:audio/mpeg;base64,//uQZAAAAAAAAAAAAAAAAAAAAAAAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCABkAGQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGgAAAA";
@@ -545,6 +552,15 @@ let ttsToken = 0; // NEW: increments on each new playback
 
 function cancelSpeech() {
   ttsToken++; // invalidate any in-flight onended callbacks
+
+  // NEW: stop WA source if present
+  if (waSource) {
+    try { waSource.onended = null; } catch {}
+    try { waSource.stop(0); } catch {}
+    try { waSource.disconnect(); } catch {}
+    waSource = null;
+  }
+
   try { window.speechSynthesis?.cancel?.(); } catch {}
   try {
     const el = document.getElementById("ttsAudio");
@@ -681,6 +697,74 @@ async function speak(text) {
   }
 }
 
+// ===== WebAudio TTS path for iOS (prevents route flipping) =====
+async function speakWA(text) {
+  if (!voiceEnabled) return;
+  const t = (text ?? "").trim();
+  if (!t) return;
+
+  await warmupIOSAudio();
+  AC = window.__SUNNY_AC__ || AC || new (window.AudioContext || window.webkitAudioContext)();
+  try { await AC.resume?.(); } catch {}
+
+  cancelSpeech();                // stop anything older
+  const myToken = ++ttsToken;
+  ttsController = new AbortController();
+
+  try {
+    // fetch raw audio bytes and decode with WebAudio (avoid <audio> element)
+    const res = await fetch("/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: t, voice: "alloy" }),
+      signal: ttsController.signal
+    });
+    if (!res.ok) {
+      const msg = await res.text().catch(()=>"");
+      throw new Error(`TTS HTTP ${res.status}${msg ? `: ${msg}` : ""}`);
+    }
+
+    const abuf = await res.arrayBuffer();
+    const audioBuf = await new Promise((resolve, reject) => {
+      const done = (buf) => resolve(buf);
+      const fail = (e) => reject(e);
+      try {
+        const p = AC.decodeAudioData(abuf, done, fail);
+        if (p && typeof p.then === "function") p.then(resolve, reject);
+      } catch (e) { reject(e); }
+    });
+
+    if (ttsToken !== myToken) return; // canceled or superseded
+
+    // create a one-shot source
+    waSource = AC.createBufferSource();
+    waSource.buffer = audioBuf;
+    waSource.connect(AC.destination);
+
+    beginTTS();
+
+    await new Promise((resolve) => {
+      waSource.onended = () => {
+        waSource = null;
+        if (ttsToken === myToken) finishTTS();
+        resolve();
+      };
+      try { waSource.start(0); } catch { resolve(); }
+    });
+
+  } catch (err) {
+    if (err?.name === "AbortError") return;
+    console.warn("[WA-TTS] falling back to Web Speech:", err);
+    await speakWeb(t);
+  }
+}
+
+// Decide which speaker to use (keeps all existing call sites)
+async function speakSmart(text) {
+  if (USE_WEB_AUDIO_TTS) return speakWA(text);
+  return speak(text);
+}
+
 function chunkTextForTTS(text, maxChars = 220) {
   const s = (text || "").trim();
   if (!s) return [];
@@ -705,11 +789,23 @@ function chunkTextForTTS(text, maxChars = 220) {
   return chunks;
 }
 
+// Mirror the <audio> play/ended hooks so SR stays coordinated for WebAudio path
+function beginTTS() {
+  talking = true;
+  stopSR();
+}
+function finishTTS() {
+  talking = false;
+  cooldown = true;
+  const cd = CONFIG.COOLDOWN_TTS || 650;
+  setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
+}
+
 async function speakInChunks(text) {
   if (!voiceEnabled) return;
   const pieces = chunkTextForTTS(text);
   for (const piece of pieces) {
-    await speak(piece);
+    await speakSmart(piece);  // iOS uses WebAudio, others use <audio>
   }
 }
 
@@ -936,7 +1032,7 @@ function stopSR(){
   clearSilenceTimer();
 }
 
-// TTS lifecycle hooks -> coordinate with SR
+// TTS lifecycle hooks -> coordinate with SR (<audio> path)
 audioEl?.addEventListener("play", () => {
   talking = true;
   stopSR();
