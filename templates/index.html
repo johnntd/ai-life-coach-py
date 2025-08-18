@@ -11,28 +11,14 @@
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="manifest" href="/static/manifest.webmanifest" />
-
   <link rel="icon" href="/static/favicon.ico" />
-  <link rel="stylesheet" href="/static/style.css?v=mobile-menu-2" />
-
-  <script type="importmap">
-  {
-    "imports": {
-      "three": "https://unpkg.com/three@0.152.2/build/three.module.js",
-      "three/addons/": "https://unpkg.com/three@0.152.2/examples/jsm/"
-    }
-  }
-  </script>
+  <link rel="stylesheet" href="/static/style.css?v=mobile-menu-3" />
 </head>
 <body>
   <div class="wrap">
-    <!-- Avatar / Board area -->
+    <!-- Board area -->
     <section id="avatarWrap">
-      <canvas id="avatarCanvas"></canvas>
-      <div id="avatar"></div>
-
-      <!-- Study Board (hidden by default; JS decides when to show) -->
-      <aside id="studyBoard" hidden>
+      <aside id="studyBoard">
         <h3 style="margin:0 0 6px 0;">Study Board</h3>
         <div id="boardPreviewWrap" style="display:none;">
           <img id="boardPreview" alt="Preview" />
@@ -54,7 +40,7 @@
         <button id="send">Send</button>
       </div>
 
-      <input id="fileInput" type="file" accept="image/*,.pdf" hidden>
+<input id="fileInput" type="file" accept="image/*,application/pdf,.pdf" hidden>
 <!-- ==== PATCH[RESTORE_DESKTOP_ACTION_ROW] START ==== -->
 <!-- CHANGE: Reintroduce desktop action row + mobile pull-down container. -->
 <!-- WHY: CSS/JS reference #moreMenu/#cameraUploadRow; without them buttons disappear on desktop. -->
@@ -107,7 +93,7 @@
         <button id="enterSignup">Enter</button>
       </div>
 
-      <div id="status" style="margin: 8px 0;">Idle</div>
+<div id="status" role="status" aria-live="polite" style="margin: 8px 0;">Idle</div>
     </aside>
 
     <!-- Camera Modal -->
@@ -134,94 +120,6 @@
 
     <audio id="ttsAudio" preload="auto" playsinline></audio>
   </div>
-
-  <!-- Avatar three.js (unchanged) -->
-  <script type="module">
-    import * as THREE from 'three';
-    import { GLTFLoader }    from 'three/addons/loaders/GLTFLoader.js';
-    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-
-    const canvas  = document.getElementById('avatarCanvas');
-    const audioEl = document.getElementById('ttsAudio');
-
-    const scene = new THREE.Scene();
-    scene.background = null;
-
-    const renderer = new THREE.WebGLRenderer({ canvas, antialias:true, alpha:true });
-    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-
-    const camera = new THREE.PerspectiveCamera(22, 1, 0.1, 100);
-    camera.position.set(0, 1.52, 1.25);
-    scene.add(camera);
-
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableZoom = false;
-    controls.enablePan  = false;
-    controls.target.set(0, 1.52, 0);
-    controls.update();
-
-    const hemi = new THREE.HemisphereLight(0xffffff, 0x222233, 0.8);
-    hemi.position.set(0, 1, 0);
-    scene.add(hemi);
-    const key = new THREE.DirectionalLight(0xffffff, 1.0); key.position.set(3,5,4); scene.add(key);
-    const fill= new THREE.DirectionalLight(0xb0c4ff, 0.6); fill.position.set(-4,3,2); scene.add(fill);
-    const rim = new THREE.DirectionalLight(0x8090ff, 0.6); rim.position.set(0,3,-3); scene.add(rim);
-
-    function onResize(){
-      const rect = canvas.getBoundingClientRect();
-      const w = rect.width  || canvas.clientWidth  || window.innerWidth;
-      const h = rect.height || canvas.clientHeight || window.innerHeight;
-      renderer.setSize(w, h, false);
-      camera.aspect = w / Math.max(1, h);
-      camera.updateProjectionMatrix();
-    }
-    window.addEventListener('resize', onResize);
-
-    const loader = new GLTFLoader();
-    let headMesh=null, mouthIndex=-1, headBone=null, jawBone=null;
-    loader.load('/static/models/coach.glb', (gltf)=>{
-      const root = gltf.scene;
-      root.traverse(obj=>{
-        if (obj.isMesh) obj.frustumCulled = false;
-        if (!headMesh && obj.isMesh && obj.morphTargetDictionary && /Head/i.test(obj.name)) headMesh = obj;
-        if (!headBone && /Head\b/i.test(obj.name)) headBone = obj;
-        if (!jawBone  && /jaw/i.test(obj.name))   jawBone  = obj;
-      });
-      scene.add(root);
-      if (headMesh && headMesh.morphTargetDictionary){
-        const d = headMesh.morphTargetDictionary;
-        mouthIndex = d.mouthOpen ?? d.MouthOpen ?? d.jawOpen ?? d.JawOpen ?? -1;
-      }
-      onResize();
-      animate();
-    }, undefined, (e)=>console.error('[avatar] load error', e));
-
-    let analyser=null, srcNode=null, ctx=null;
-    const audio = document.getElementById("ttsAudio");
-    audio.addEventListener('play', async ()=>{
-      if (analyser) return;
-      try{
-        ctx = new (window.AudioContext||window.webkitAudioContext)();
-        await ctx.resume();
-        if (audio.captureStream){
-          const stream = audio.captureStream();
-          srcNode = ctx.createMediaStreamSource(stream);
-        } else {
-          srcNode = ctx.createMediaElementSource(audio);
-          srcNode.connect(ctx.destination);
-        }
-        analyser = ctx.createAnalyser();
-        analyser.fftSize = 1024;
-        srcNode.connect(analyser);
-      }catch{}
-    });
-
-    function animate(){
-      requestAnimationFrame(animate);
-      renderer.render(scene, camera);
-    }
-    onResize();
-  </script>
 
   <script type="module">
     // Close the pull-down automatically after a tap on mobile

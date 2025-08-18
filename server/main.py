@@ -6,11 +6,12 @@ Sunny backend – FastAPI
 # Standard & third-party
 # =========================
 import os
+import re
+import json
 import base64
 import mimetypes
 from io import BytesIO
 from pathlib import Path
-
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -40,12 +41,15 @@ import asyncio
 # =========================
 load_dotenv()
 
-PRIMARY_MODEL    = os.getenv("PRIMARY_MODEL", "gpt-5-2025-08-07")
-FALLBACK_MODEL   = os.getenv("FALLBACK_MODEL", "gpt-4o")
+PRIMARY_MODEL    = os.getenv("PRIMARY_MODEL", "gpt-4o")
+FALLBACK_MODEL   = os.getenv("FALLBACK_MODEL", "gpt-4o-mini")
 TTS_MODEL        = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")
 TTS_VOICE        = os.getenv("TTS_VOICE", "alloy")
 TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
 CORS_ALLOWED     = os.getenv("ALLOWED_ORIGINS", "*").split(",")
+
+MAX_IMAGE_MB = int(os.getenv("MAX_IMAGE_MB", "6"))
+MAX_PDF_MB   = int(os.getenv("MAX_PDF_MB", "12"))
 
 BASE_DIR     = Path(__file__).resolve().parents[1]
 STATIC_DIR   = BASE_DIR / "static"
@@ -59,11 +63,13 @@ print(f"[boot] STATIC_DIR: {STATIC_DIR} exists={STATIC_DIR.exists()}")
 # App (single instance)
 # =========================
 app = FastAPI(title="Sunny Backend", version="1.0.0")
+origins = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+allow_creds = origins != ["*"]  # only allow credentials when not wildcard
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ALLOWED,
-    allow_credentials=True,
+    allow_origins=origins if origins != ["*"] else ["*"],
+    allow_credentials=allow_creds,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -72,6 +78,136 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 # OpenAI client (env-based)
 oai = OpenAI(timeout=30.0)
+
+# helpers
+# ===== Study Board helpers (schema + extraction) =====
+
+BOARD_TAG_OPEN  = "<STUDY_BOARD>"
+BOARD_TAG_CLOSE = "</STUDY_BOARD>"
+
+def _find_json_object(s: str) -> str | None:
+    """
+    Extract the first top-level {...} JSON object from a string.
+    Handles code fences or extra text around it.
+    """
+    if not s:
+        return None
+    # strip code fences if present
+    ss = s.strip()
+    if ss.startswith("```"):
+        # remove leading ```... and trailing ```
+        ss = ss.split("```", 2)
+        ss = ss[1] if len(ss) == 3 else s
+    # scan for balanced braces
+    depth = 0
+    start = -1
+    for i, ch in enumerate(ss):
+        if ch == "{":
+            if depth == 0:
+                start = i
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0 and start != -1:
+                return ss[start:i+1]
+    return None
+
+def extract_board_from_text(raw: str) -> tuple[str, dict | None]:
+    """
+    Look for <STUDY_BOARD> ... </STUDY_BOARD> and parse JSON inside.
+    Return (text_without_board_block, board_dict_or_None)
+    """
+    if not raw:
+        return raw, None
+    m = re.search(rf"{re.escape(BOARD_TAG_OPEN)}(.*?){re.escape(BOARD_TAG_CLOSE)}", raw, flags=re.S)
+    if not m:
+        return raw, None
+    inside = (m.group(1) or "").strip()
+    obj_str = _find_json_object(inside) or inside
+    board = None
+    try:
+        board = json.loads(obj_str)
+    except Exception:
+        board = None
+    # strip the whole tag block from the text
+    text_wo = (raw[:m.start()] + raw[m.end():]).strip()
+    return text_wo, board
+
+def board_guidance(age: int) -> str:
+    header = (
+        "When StudyMode or TutorMode is ON, after your short reply you MUST also output a STUDY BOARD JSON "
+        "between <STUDY_BOARD> and </STUDY_BOARD> (no extra commentary inside). "
+        f"Audience is a child around age {age}; be concrete, visual, and friendly.\n"
+        "Schema (only include fields you need):\n"
+    )
+    schema = (
+        "{\n"
+        '  "kind": "spelling | math_steps | number_line | ten_frame | phonics | shapes | formula | science_diagram | poem | image_prompt | list",\n'
+        '  "title": "short label",\n'
+        '  "items": [string],            // optional: bullets (e.g., steps or syllables)\n'
+        '  "data": {                     // type-specific details\n'
+        '    // spelling\n'
+        '    "word": "cat", "letters": ["c","a","t"], "big": [" C  ", "A A", " T "],\n'
+        '    // math_steps\n'
+        '    "steps": ["Start at 5","Hop back 2: 4, 3","We land on 3"], "method": "counting_back",\n'
+        '    // number_line\n'
+        '    "min": 0, "max": 10, "tick": 1, "path": [{"from":5,"to":3,"label":"2 hops back"}],\n'
+        '    // ten_frame\n'
+        '    "count": 3, "second_count": 0,\n'
+        '    // shapes / scene (normalized 0..1 coords; use for ANY diagram/drawing)\n'
+        '    "shapes":[{"type":"circle","cx":0.5,"cy":0.5,"r":0.4},{"type":"text","x":0.5,"y":0.1,"text":"Title"}],\n'
+        '    // formula\n'
+        '    "latex": "5-2=3",\n'
+        '    // science_diagram\n'
+        '    "labels":[{"label":"Leaf","x":0.62,"y":0.2}], "notes":"Plants need sun, water, air."\n'
+        "  }\n"
+        "}\n"
+        "Keep JSON concise (200–600 chars). Prefer number lines, ten-frames, blocks, or big letters for ages 5–7. "
+        "Example for 5−2: "
+        "<STUDY_BOARD>{\"kind\":\"math_steps\",\"title\":\"5 − 2\",\"data\":{\"steps\":[\"Start at 5\",\"Hop back 2: 4, 3\",\"We land on 3\"],\"method\":\"counting_back\"},"
+        "\"number_line\":{\"min\":0,\"max\":10,\"tick\":1,\"path\":[{\"from\":5,\"to\":3,\"label\":\"2 hops back\"}]}}</STUDY_BOARD>"
+    )
+    return header + schema
+
+# --- Image MIME normalization + optional transcode ---
+ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
+
+def normalize_image_mime(mime: str, filename: str) -> str:
+    m = (mime or "").lower().strip()
+    ext = Path((filename or "")).suffix.lower()
+    # Map common non-standard labels to supported ones
+    if m in {"image/jpg", "image/pjpeg", "image/jfif", "image/pjpg"} or ext in {".jpg", ".jpeg", ".jfif", ".pjpg"}:
+        return "image/jpeg"
+    if m in {"image/x-png", "image/png"} or ext == ".png":
+        return "image/png"
+    if m in {"image/webp"} or ext == ".webp":
+        return "image/webp"
+    if m in {"image/gif"} or ext == ".gif":
+        return "image/gif"
+    return m or "application/octet-stream"
+
+def transcode_to_supported_if_needed(data: bytes, mime: str) -> tuple[bytes, str]:
+    """
+    If mime isn’t in OpenAI’s allowed set, try to decode with PIL and re-encode
+    to PNG or JPEG in-memory. Returns (bytes, new_mime) or (original, mime).
+    """
+    if mime in ALLOWED_IMAGE_MIMES:
+        return data, mime
+    if not HAVE_PIL:
+        return data, mime
+    try:
+        img = Image.open(BytesIO(data))
+        out = BytesIO()
+        # Preserve alpha with PNG; otherwise JPEG
+        if img.mode in ("RGBA", "LA", "P"):
+            img.save(out, format="PNG", optimize=True)
+            return out.getvalue(), "image/png"
+        else:
+            img = img.convert("RGB")
+            img.save(out, format="JPEG", quality=92, optimize=True)
+            return out.getvalue(), "image/jpeg"
+    except Exception:
+        return data, mime
 
 # =========================
 # Health / Diagnostics
@@ -246,7 +382,6 @@ def clamp_two_sentences(text: str, max_chars: int = 240) -> str:
     """
     Keep at most two sentences and hard-cap characters to avoid long TTS/cost.
     """
-    import re
     s = (text or "").strip()
     if not s:
         return s
@@ -260,24 +395,42 @@ def clamp_two_sentences(text: str, max_chars: int = 240) -> str:
         out = cut + "…"
     return out
 
-
+# compose_message function
 def compose_messages(payload: dict) -> list:
     """
-    Build messages with:
-      - concise bias,
-      - history capped to last 8 turns (no history in interpreter mode),
-      - ultra-short 'nudge' responses,
-      - safe length cap on user_text.
+    Build the chat messages with:
+      - Proactive, demo-first teaching when payload['proactive_teach'] is true
+      - History capped to last 8 turns (none in interpreter mode)
+      - Ultra-short nudge behavior
+      - Safe caps on user_text length
+      - Study Board guidance when study/tutor mode is on
     """
     sys = build_session_prompt(payload)
+    proactive = bool(payload.get("proactive_teach") or payload.get("no_wait_confirm"))
+    interpreter = bool(payload.get("interpreter"))
 
-    messages = [
-        {"role": "system", "content": sys},
-        {"role": "system", "content": "Keep replies very concise: at most two short sentences, TTS-friendly."}
-    ]
+    messages: list[dict] = [{"role": "system", "content": sys}]
 
-    # Strict interpreter mode: translate only the latest utterance, no history
-    if payload.get("interpreter"):
+    # Conversation style rules
+    if proactive:
+        messages.append({
+            "role": "system",
+            "content": (
+                "Proactive teaching for a young child:\n"
+                "- Do NOT wait for permission like 'yes/ok'. Keep going with tiny, concrete steps.\n"
+                "- DEMONSTRATE first, then end with a micro prompt like 'Your turn: …'.\n"
+                "- Use kid-friendly language; avoid meta talk and long paragraphs.\n"
+                "- Spoken reply must be ultra short (≤20 words). Put details on the board."
+            )
+        })
+    else:
+        messages.append({
+            "role": "system",
+            "content": "Keep replies very concise: at most two short sentences, TTS-friendly."
+        })
+
+    # Interpreter mode: translate only the most recent utterance
+    if interpreter:
         messages.append({
             "role": "system",
             "content": (
@@ -300,7 +453,7 @@ def compose_messages(payload: dict) -> list:
             })
 
     # Gather input controls
-    user_text    = (payload.get("user_text") or "").strip()
+    user_text = (payload.get("user_text") or "").strip()
     if len(user_text) > 1200:  # safety cap on very long pastes
         user_text = user_text[:1200]
 
@@ -308,46 +461,97 @@ def compose_messages(payload: dict) -> list:
     no_reply     = bool(payload.get("no_reply") or False)
 
     # Seed greeting (skip in interpreter mode)
-    if include_seed and not payload.get("interpreter"):
+    if include_seed and not interpreter:
         name_full = (payload.get("name") or "Friend").strip()
         first     = _first_name(name_full)
         age       = int(payload.get("age") or 18)
         lang      = (payload.get("lang") or "en-US")
         you       = _vn_addr(age, payload.get("sex") or "unknown")
 
+        if proactive:
+            # First message rule for kids: greet + immediate tiny demo + 'Your turn'
+            messages.append({
+                "role": "system",
+                "content": (
+                    "First message must greet by first name, then immediately DEMONSTRATE a tiny step, "
+                    "ending with 'Your turn: …'. Do not ask for permission."
+                )
+            })
+
         if lang.lower() == "vi-vn":
-            style = "gia sư" if age < 18 else "huấn luyện"
-            seed = (
-                f"Mở đầu thật ngắn bằng “Chào {you} {first}!”. "
-                f"Giữ {style}, 1–2 câu ngắn, tự nhiên, dễ đọc TTS. "
-                f"Hỏi đúng 1 câu ngắn để bắt đầu. Không nhắc đến tuổi."
-            )
+            if proactive:
+                seed = (
+                    f"Chào {you} {first}! Mình làm mẫu thật nhanh rồi đến lượt em nhé. "
+                    f"Kết thúc bằng 'Lượt em: …'."
+                )
+            else:
+                style = "gia sư" if age < 18 else "huấn luyện"
+                seed = (
+                    f"Mở đầu thật ngắn bằng “Chào {you} {first}!”. "
+                    f"Giữ {style}, 1–2 câu ngắn, dễ đọc TTS. "
+                    f"Hỏi đúng 1 câu ngắn để bắt đầu. Không nhắc đến tuổi."
+                )
         else:
-            stance = "tutor-y" if age < 18 else "coach-y"
-            seed = (
-                f"Start with a brief 'Hi, {first}!'. "
-                f"Keep it {stance}, 1–2 short sentences, TTS-friendly. "
-                f"Ask exactly one short question. Do not mention age."
-            )
+            if proactive:
+                seed = (
+                    f"Hi, {first}! Show one tiny example first, then end with 'Your turn: …'. "
+                    f"Don’t ask for permission."
+                )
+            else:
+                stance = "tutor-y" if age < 18 else "coach-y"
+                seed = (
+                    f"Start with a brief 'Hi, {first}!'. "
+                    f"Keep it {stance}, 1–2 short sentences, TTS-friendly. "
+                    f"Ask exactly one short question. Do not mention age."
+                )
+
         messages.append({"role": "user", "content": seed})
 
     # Ultra-compact nudge (skip in interpreter mode)
-    elif no_reply and not user_text and not payload.get("interpreter"):
-        messages.append({
-            "role": "system",
-            "content": "Nudge mode: respond with exactly ONE short sentence (≤15 words), no emojis, no list."
-        })
-        messages.append({
-            "role": "user",
-            "content": "The learner is quiet. Gently ask a single, specific next-step question."
-        })
+    elif no_reply and not user_text and not interpreter:
+        if proactive:
+            messages.append({
+                "role": "system",
+                "content": (
+                    "Nudge mode (kid): continue with the next tiny demo and end with 'Your turn: …'. "
+                    "No permission checks. Spoken reply ≤15 words."
+                )
+            })
+            messages.append({
+                "role": "user",
+                "content": "Learner is quiet. Move to the next micro-step and prompt their turn."
+            })
+        else:
+            messages.append({
+                "role": "system",
+                "content": "Nudge mode: respond with exactly ONE short sentence (≤15 words), no emojis, no list."
+            })
+            messages.append({
+                "role": "user",
+                "content": "The learner is quiet. Gently ask a single, specific next-step question."
+            })
 
     # Normal turn: latest user text
     elif user_text:
         messages.append({"role": "user", "content": user_text})
+        if proactive:
+            messages.append({
+                "role": "system",
+                "content": (
+                    "Continue proactively: show a tiny example, then 'Your turn: …'. "
+                    "Avoid 'Do you want to…' or 'Can you…' prompts."
+                )
+            })
+
+    # If we're teaching, require a STUDY_BOARD JSON after the short reply
+    if (payload.get("study") or payload.get("tutor")) and not interpreter:
+        age_hint = int(payload.get("age") or 8)
+        messages.append({
+            "role": "system",
+            "content": board_guidance(age_hint)
+        })
 
     return messages
-
 # =========================
 # TTS – text-to-speech
 # =========================
@@ -362,36 +566,49 @@ async def tts(request: Request):
     if not text:
         raise HTTPException(status_code=400, detail="No text provided")
 
-    # allow per-call voice override; default to env
     voice = (data.get("voice") or TTS_VOICE or "alloy").strip() or "alloy"
 
-    # simple exponential backoff for transient network hiccups
+    # We always serve MP3 to maximize Safari/iOS compatibility.
+    fmt  = "mp3"
+    mime = "audio/mpeg"
+
+    print(f"[tts] model={TTS_MODEL} voice={voice} fmt={fmt} len(text)={len(text)}")
+
     last_exc = None
-    for attempt in range(3):  # 1 try + 2 retries
+    for attempt in range(3):
         try:
+            # NOTE: no 'format' arg here — this SDK version doesn’t support it
             with oai.audio.speech.with_streaming_response.create(
                 model=TTS_MODEL,
                 voice=voice,
                 input=text,
             ) as resp:
                 audio_bytes = resp.read()
+
             return Response(
-    		content=audio_bytes,
-    		media_type="audio/mpeg",
-    		headers={"Cache-Control": "no-store"}
-	    )
+                content=audio_bytes,
+                media_type=mime,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Accept-Ranges": "bytes",   # helps Safari
+                    "Content-Length": str(len(audio_bytes)),
+                },
+            )
+
         except Exception as e:
             last_exc = e
-            msg = str(e).lower()
-            transient = any(k in msg for k in ("timeout", "connection", "temporar"))
+            msg = (str(e) or "").lower()
+            transient = any(k in msg for k in ("timeout", "connection", "temporar", "rate limit"))
+            print(f"[tts] attempt {attempt+1} failed: {type(e).__name__}: {e}")
             if attempt < 2 and transient:
                 await asyncio.sleep(0.5 * (2 ** attempt))
                 continue
             break
 
-    print("TTS error:", repr(last_exc))
-    return PlainTextResponse(f"TTS failed: {type(last_exc).__name__}: {last_exc}", status_code=500)
-
+    return PlainTextResponse(
+        f"TTS failed: {type(last_exc).__name__}: {last_exc}",
+        status_code=502
+    )
 # =========================
 # /chat – main conversation
 # =========================
@@ -412,11 +629,28 @@ async def chat(request: Request):
     goals = body.get("goals") or []
     prefs = body.get("prefs") or {}
 
+    # NEW: proactive flags (default ON for ≤7yo in study/tutor mode)
+    proactive_teach = bool(body.get("proactive_teach") or ((age <= 7) and (study or tutor)))
+    no_wait_confirm = bool(body.get("no_wait_confirm") or proactive_teach)
+
+    # Carry client-provided memory (cheap: no server reads)
+    memory_summary = (body.get("memory") or "").strip()
+    goals = body.get("goals") or []
+    prefs = body.get("prefs") or {}
+
+    # NEW: objective fallback if the client didn’t send one
+    objective = (
+        body.get("objective")
+        or ("Proactive, step-by-step teaching for a 4–6 year old. Do NOT wait for verbal confirmation; keep going with tiny steps, visuals, and board-friendly content."
+            if proactive_teach else
+            "gentle warm-up assessment")
+    )
+
     session_payload = {
         "name": name,
         "age": age,
         "mode": mode,
-        "objective": body.get("objective") or "gentle warm-up assessment",
+        "objective": objective,              # <- uses proactive default
         "lang": session_lang,
         "sex": sex,
         "study": study,
@@ -426,6 +660,10 @@ async def chat(request: Request):
         "user_text": body.get("user_text") or "",
         "include_seed": bool(body.get("include_seed") or False),
         "no_reply": bool(body.get("no_reply") or False),
+
+        # NEW: pass the proactive flags into the composer
+        "proactive_teach": proactive_teach,
+        "no_wait_confirm": no_wait_confirm,
 
         # memory blob (sent by client)
         "memory": memory_summary,
@@ -442,7 +680,7 @@ async def chat(request: Request):
         resp = oai.chat.completions.create(
             model=PRIMARY_MODEL,
             messages=messages,
-	    temperature=0.2 if interpreter else 1.0,
+        temperature=0.2 if interpreter else 1.0,
             max_tokens=220,
         )
         text = (resp.choices[0].message.content or "").strip()
@@ -463,14 +701,15 @@ async def chat(request: Request):
 
     if not text:
         text = default_seed_line(name=name, age=age, mode=mode, lang=session_lang, sex=sex)
+     # NEW: split out the STUDY_BOARD JSON before clamping
+    spoken_text, board = extract_board_from_text(text)
 
     if not interpreter:
-       text = clamp_two_sentences(text)
-    lang = detect_lang_from_text(text, session_lang=session_lang)
+        spoken_text = clamp_two_sentences(spoken_text)
+    lang = detect_lang_from_text(spoken_text, session_lang=session_lang)
 
     # ---- Heuristic memory extraction (cheap + simple) ----
     def extract_memory(user_text: str, reply_text: str):
-        import re
         memo = {}
         s = " ".join([(user_text or ""), (reply_text or "")]).strip()
 
@@ -507,14 +746,15 @@ async def chat(request: Request):
     user_text_raw = (body.get("user_text") or "").strip()
     memory_update = {}
     if user_text_raw:
-        memory_update = extract_memory(user_text_raw, text)
+        memory_update = extract_memory(user_text_raw, spoken_text)  # use spoken_text
 
     return JSONResponse({
-        "text": text,
-        "lang": lang,
-        "profile": { "name": name, "age": age, "mode": mode },
-        "model_used": model_used,
-        "memory_update": memory_update or None
+       "text": spoken_text,
+       "lang": lang,
+       "profile": { "name": name, "age": age, "mode": mode },
+       "model_used": model_used,
+       "memory_update": memory_update or None,
+       "board": board or None          # <-- NEW
     })
 # =========================
 # /analyze – images/PDFs for tutoring
@@ -529,8 +769,80 @@ async def analyze_file(
     prompt: str = Form("Please help me with this."),
     lang: str = Form("en-US"),
 ):
-    mime = file.content_type or mimetypes.guess_type(file.filename)[0] or "application/octet-stream"
+    # Derive MIME robustly even if filename/content_type are missing
+    filename = (file.filename or "").strip()
+    content_type = (file.content_type or "").strip()
+    guessed = mimetypes.guess_type(filename)[0] or ""
+    mime = content_type or guessed or "application/octet-stream"
+
+    # ---- helpers (scoped to this route) ------------------------------------
+
+    def normalize_image_mime(m: str, fname: str) -> str:
+        m = (m or "").lower().strip()
+        ext = Path((fname or "")).suffix.lower()
+        
+        # Map common non-standard labels/extensions
+        if m in {"image/jpg", "image/pjpeg", "image/jfif", "image/pjpg"} or ext in {".jpg", ".jpeg", ".jfif", ".pjpg"}:
+            return "image/jpeg"
+        if m in {"image/x-png", "image/png"} or ext == ".png":
+            return "image/png"
+        if m in {"image/webp"} or ext == ".webp":
+            return "image/webp"
+        if m in {"image/gif"} or ext == ".gif":
+            return "image/gif"
+        return m or "application/octet-stream"
+
+    def transcode_to_supported_if_needed(blob: bytes, m: str) -> tuple[bytes, str]:
+        """
+        If the MIME isn't one of OpenAI's allowed image types, try decoding with PIL
+        and re-encoding to PNG (preserve alpha) or JPEG (quality ~92).
+        Returns (bytes, new_mime) or (original, original_mime) on failure.
+        """
+        if m in ALLOWED_IMAGE_MIMES:
+            return blob, m
+        if not HAVE_PIL:
+            return blob, m
+        try:
+            img = Image.open(BytesIO(blob))
+            out = BytesIO()
+            if img.mode in ("RGBA", "LA", "P"):
+                img.save(out, format="PNG", optimize=True)
+                return out.getvalue(), "image/png"
+            else:
+                img = img.convert("RGB")
+                img.save(out, format="JPEG", quality=92, optimize=True)
+                return out.getvalue(), "image/jpeg"
+        except Exception:
+            return blob, m
+    # ------------------------------------------------------------------------
+
     data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty upload")
+
+    # Normalize MIME first (fixes image/jpg → image/jpeg, etc.)
+    mime = normalize_image_mime(mime, filename)
+
+    # If it's an image but not one of OpenAI's allowed types, try in-memory transcode
+    if mime.startswith("image/"):
+        before_mime = mime
+        data, mime = transcode_to_supported_if_needed(data, mime)
+        # If still not allowed and we couldn't transcode, return a friendly hint
+        if mime not in ALLOWED_IMAGE_MIMES:
+            return JSONResponse({"text": "That image format isn’t supported. Please send a PNG or JPEG."})
+
+    # Size guardrails (413 Payload Too Large) — after any transcode
+    size_mb = len(data) / (1024 * 1024)
+    if mime.startswith("image/") and size_mb > MAX_IMAGE_MB:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Image too large (> {MAX_IMAGE_MB}MB). Please resize and try again."
+        )
+    if mime == "application/pdf" and size_mb > MAX_PDF_MB:
+        raise HTTPException(
+            status_code=413,
+            detail=f"PDF too large (> {MAX_PDF_MB}MB). Please upload selected pages."
+        )
 
     def sys_prompt(objective: str):
         return build_session_prompt({
@@ -543,15 +855,17 @@ async def analyze_file(
 
     try:
         if mime.startswith("image/"):
+            # Build data URL with a compliant MIME
             b64 = base64.b64encode(data).decode("ascii")
             data_url = f"data:{mime};base64,{b64}"
             messages = [
-                {"role": "system", "content": sys_prompt("image/file tutoring")},
-                {"role": "user", "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": data_url}},
-                ]},
-            ]
+    		{"role": "system", "content": sys_prompt("image/file tutoring")},
+    		{"role": "system", "content": board_guidance(age)},  # NEW
+    		{"role": "user", "content": [
+        	    {"type": "text", "text": prompt},
+        	    {"type": "image_url", "image_url": {"url": data_url}},
+    	        ]},
+        ]
             resp = oai.chat.completions.create(
                 model=FALLBACK_MODEL,
                 messages=messages,
@@ -559,7 +873,8 @@ async def analyze_file(
                 temperature=0.5,
             )
             text = (resp.choices[0].message.content or "").strip()
-            return JSONResponse({"text": clamp2(text)})
+            spoken_text, board = extract_board_from_text(text)   # <-- requires helper from earlier step
+            return JSONResponse({"text": clamp2(spoken_text), "board": board or None})
 
         if mime == "application/pdf":
             if not HAVE_PDF:
@@ -571,13 +886,22 @@ async def analyze_file(
                     pages.append(page.extract_text() or "")
                 except Exception:
                     pages.append("")
-            excerpt = "\n\n---\n\n".join(pages).strip()[:6000]
+            excerpt = "\n\n---\n\n".join(pages)
+
+            # normalize whitespace before we clamp
+            excerpt = excerpt.replace("\r\n", "\n").replace("\r", "\n")
+            excerpt = re.sub(r"[ \t]*\n[ \t]*", "\n", excerpt)  # trim spaces around line breaks
+            excerpt = re.sub(r"[ \t]{2,}", " ", excerpt)        # collapse runs of spaces/tabs
+            excerpt = re.sub(r"\n{3,}", "\n\n", excerpt)        # cap blank lines at 1
+            excerpt = excerpt.strip()[:6000]
+
             if not excerpt:
                 return JSONResponse({"text": "I received the PDF but couldn’t read its text. Please send a screenshot of the page."})
             messages = [
-                {"role": "system", "content": sys_prompt("document tutoring")},
-                {"role": "user", "content": f"{prompt}\n\nDocument excerpt:\n{excerpt}"},
-            ]
+            {"role": "system", "content": sys_prompt("document tutoring")},
+            {"role": "system", "content": board_guidance(age)},  # NEW
+            {"role": "user", "content": f"{prompt}\n\nDocument excerpt:\n{excerpt}"},
+            ]	
             resp = oai.chat.completions.create(
                 model=FALLBACK_MODEL,
                 messages=messages,
@@ -585,7 +909,9 @@ async def analyze_file(
                 temperature=0.5,
             )
             text = (resp.choices[0].message.content or "").strip()
-            return JSONResponse({"text": clamp2(text)})
+            # NEW: split out STUDY_BOARD JSON and return it
+            spoken_text, board = extract_board_from_text(text)   # <-- requires helper from earlier step
+            return JSONResponse({"text": clamp2(spoken_text), "board": board or None})
 
         return JSONResponse({"text": "I got the file. For best results, send an image (jpg/png) or a PDF."})
 

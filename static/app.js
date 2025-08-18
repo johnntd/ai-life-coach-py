@@ -85,14 +85,15 @@ const langEl      = document.getElementById("language") || document.getElementBy
 const loginBtn  = document.getElementById("loginBtn")  || document.getElementById("login");
 const signupBtn = document.getElementById("signupBtn") || document.getElementById("signup");
 let logoutBtn   = document.getElementById("logoutBtn") || document.getElementById("logout");
+let boardPinned = false;   // keep board until the user speaks/types again
 
 const sendBtn     = $("#send");
 const textEl      = $("#text");
 
-const avatarEl     = $("#avatar");
 const audioEl      = $("#ttsAudio");
 const authStatusEl = document.getElementById("authStatus");
 const controlPanel = document.getElementById("controlPanel"); // NEW
+const ECHO_WINDOW_MS = 450; // was 1600
 
 // ---------- Config ----------
 const CONFIG = {
@@ -110,7 +111,6 @@ let userProfile = {}; // persisted Firestore profile (includes memory fields whe
 let studyMode = false;
 let interpreterMode = false;
 let tutorMode = false;
-
 let currentUid  = null;
 let listening   = false;
 let talking     = false;
@@ -162,6 +162,8 @@ async function ensureAudioContext() {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
     ttsGain = audioCtx.createGain();
     ttsGain.connect(audioCtx.destination);
+    ttsGain.gain.value = 1.0;
+    window.__SUNNY_AC__ = audioCtx;
   }
   if (audioCtx.state !== "running") {
     // 10ms silent beep to "unlock" output
@@ -169,9 +171,10 @@ async function ensureAudioContext() {
     osc.connect(ttsGain);
     osc.start();
     osc.stop(audioCtx.currentTime + 0.01);
+    osc.onended = () => { try { osc.disconnect(); } catch {} };
     await audioCtx.resume();
   }
-  return audioCtx.state === "running";
+  return audioCtx?.state === "running";
 }
 
 // Unlock on the first gesture
@@ -182,28 +185,88 @@ async function ensureAudioContext() {
 // ==== SAFE iOS WebAudio TTS (doesn't touch desktop/Android) ====
 // Use WebAudio for TTS on iOS to prevent audio route flips (speaker <-> mic)
 const USE_WEB_AUDIO_TTS = IS_IOS; // set to false to disable quickly
-let AC = null;          // shared AudioContext (set in warmup)
+
 let waSource = null;    // current BufferSource if using WebAudio
 let ttsStartedAt = 0;   // desktop echo guard window
+let ttsEndedAt = 0;     // mark precise end for echo window
 
-// === PATCH: TTS_WEB_AUDIO_PLAYER (WHAT: Decode MP3 bytes and play via WebAudio on iOS; WHY: reliable playback) ===
-async function playTTS_iOS(mp3Bytes) {
-  if (!await ensureAudioContext()) return;
+// Platform-aware TTS cooldown
+const IOS_COOLDOWN_MS = 350;   // enough to avoid iOS self-hear
+const DESKTOP_COOLDOWN_MS = 100; // snappy desktop restart
+
+function getTTSCooldown() {
+  return USE_WEB_AUDIO_TTS ? IOS_COOLDOWN_MS : DESKTOP_COOLDOWN_MS;
+}
+
+// iOS-only WebAudio player for MP3 bytes (ArrayBuffer/Uint8Array/Blob).
+async function playTTS_iOS(mp3Bytes, fallbackText = "") {
+  if (!(await ensureAudioContext())) {
+    setStatus("Tap anywhere to enable sound");
+    return;
+  }
+
+  // Normalize to ArrayBuffer
+  let arrBuf;
+  if (mp3Bytes instanceof ArrayBuffer) {
+    arrBuf = mp3Bytes.slice(0);
+  } else if (mp3Bytes instanceof Uint8Array) {
+    arrBuf = mp3Bytes.buffer.slice(mp3Bytes.byteOffset, mp3Bytes.byteOffset + mp3Bytes.byteLength);
+  } else if (mp3Bytes instanceof Blob) {
+    arrBuf = await mp3Bytes.arrayBuffer();
+  } else {
+    console.warn("[playTTS_iOS] Unsupported mp3Bytes:", typeof mp3Bytes);
+    return;
+  }
+
+  // Cancel any older source
+  if (ttsSource) {
+    try { ttsSource.onended = null; } catch {}
+    try { ttsSource.stop(0); } catch {}
+    try { ttsSource.disconnect(); } catch {}
+    ttsSource = null;
+  }
+
+  const myToken = ++ttsToken;
+
   try {
-    if (ttsSource) { try { ttsSource.stop(0); } catch(e){} ttsSource.disconnect(); ttsSource = null; }
-    const buf = await audioCtx.decodeAudioData(mp3Bytes.slice(0)); // slice() ensures transferable copy
+    // Safari-safe decode
+    let buf;
+    try {
+      buf = await audioCtx.decodeAudioData(arrBuf.slice(0));
+    } catch {
+      buf = await new Promise((res, rej) => audioCtx.decodeAudioData(arrBuf.slice(0), res, rej));
+    }
+    if (ttsToken !== myToken) return;
+
     ttsSource = audioCtx.createBufferSource();
     ttsSource.buffer = buf;
     ttsSource.connect(ttsGain);
+
+    beginTTS();                  // talking=true, stopSR(), echo-guard timestamp
     ttsSource.start(0);
-    ttsSource.onended = () => { ttsSource = null; };
+
+    // ---- Watchdog in case 'onended' never fires on iOS ----
+    const est = Math.max(15000, Math.round((ttsSource.buffer?.duration || 0) * 1000) + 800);
+    let done = false;
+    const endNow = () => {
+      if (done) return;
+      done = true;
+      try { ttsSource && (ttsSource.onended = null); } catch {}
+      try { ttsSource && ttsSource.disconnect(); } catch {}
+      ttsSource = null;
+      if (ttsToken === myToken) finishTTS();  // cooldown + SR resume
+    };
+    const safety = setTimeout(endNow, est);
+
+    ttsSource.onended = () => {
+      clearTimeout(safety);
+      endNow();
+    };
   } catch (e) {
-    console.warn("iOS WebAudio TTS failed, falling back to SpeechSynthesis:", e);
-    try { speakWithWebSpeechFallback(); } catch(_) {}
+    console.warn("[iOS] decode/play failed → Web Speech fallback:", e);
+    try { await speakWeb(fallbackText || " "); } catch {}
   }
 }
-
-
 // --- Silence watchdog (global) ---
 let silenceTimer = null;
 const SILENCE_MS = 30000;                 // from 7000 → 30s
@@ -221,21 +284,42 @@ function clearSilenceTimer() {
 async function startSilenceTimer() {
   clearSilenceTimer();
   if (!voiceEnabled) return;
+
+  const { ms, max } = getSilenceProfile();
+
   silenceTimer = setTimeout(async () => {
     try {
-      if (!listening || talking || document.hidden || nudgesSent >= MAX_NUDGES) return;
-      const data = await callChat({ user_text: "", include_seed: false, no_reply: true, source: "nudge" });
+      if (!listening || talking || document.hidden || nudgesSent >= max) return;
+
+      // Tell the backend we're in proactive-kid-teaching flow
+      const data = await callChat({
+        user_text: "",
+        include_seed: false,
+        no_reply: true,
+        source: "nudge_proactive"
+      });
+
       const reply = (data.reply ?? data.text ?? "").trim();
-      if (reply) {
-        appendBubble("coach", reply);
-        history.push({ sender: "coach", text: reply });
-        lastCoach = reply;
-        nudgesSent++;                                // <= cap
-        if (voiceEnabled) { await speakInChunks(reply); ensureSRStart(40); }
-        startSilenceTimer();
+      if (!reply) return;
+
+      appendBubble("coach", reply);
+      history.push({ sender: "coach", text: reply });
+      lastCoach = reply;
+
+      // Prefer JSON board if provided; otherwise mirror the teaching text
+      if ((data.board && renderBoardFromJSON(data.board)) || shouldUpdateBoard("", reply)) {
+        if (!data.board) renderBoardFromText(reply);
       }
+
+      nudgesSent++;
+      if (voiceEnabled) {
+        await speakInChunks(reply);
+        ensureSRStart(40);
+      }
+      // keep the proactive chain going
+      startSilenceTimer();
     } catch {}
-  }, SILENCE_MS);
+  }, ms);
 }
 
 // pause cost when tab not visible / leaving page
@@ -255,16 +339,26 @@ async function warmupIOSAudio() {
       audioEl.muted = false;
       audioEl.volume = 1.0;
     }
-    const ACx = window.__SUNNY_AC__ || new (window.AudioContext || window.webkitAudioContext)();
-    window.__SUNNY_AC__ = ACx;
-    AC = ACx; // cache in global so WA path can reuse
-    try { await ACx.resume?.(); } catch {}
+
+    await ensureAudioContext();
+
+    // Use the SAME unlocked context created by ensureAudioContext()
+    const ACx = audioCtx || window.__SUNNY_AC__;
+    if (!ACx) {
+      console.warn("[iOS] No unlocked AudioContext yet");
+      return;
+    }
+
+    // brief silent buffer to keep route open
     const frames = Math.max(1, Math.floor(ACx.sampleRate * 0.2));
     const buf = ACx.createBuffer(1, frames, ACx.sampleRate);
     const src = ACx.createBufferSource();
     src.buffer = buf;
     src.connect(ACx.destination);
-    src.start(0);
+    try { src.start(0); } catch {}
+    src.onended = () => { try { src.disconnect(); } catch {} };
+
+    // tiny <audio> prime to satisfy media policy on some iOS versions
     if (audioEl) {
       const SILENCE_MP3 = "data:audio/mpeg;base64,//uQZAAAAAAAAAAAAAAAAAAAAAAAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCABkAGQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGgAAAA";
       const prev = audioEl.src;
@@ -276,13 +370,12 @@ async function warmupIOSAudio() {
       audioEl.src = prev || "";
       audioEl.muted = false;
     }
+
     iosAudioPrimed = true;
-    setTimeout(() => {}, 0);
   } catch (e) {
     console.warn("[iOS] warmup failed (will still try to speak later):", e);
   }
 }
-
 // ---------- Helpers ----------
 function isVisible(el) {
   if (!el) return false;
@@ -310,6 +403,7 @@ function appendBubble(sender, text) {
 
 // ==== PATCH[MODE_TOGGLE_HANDLERS] START ====
 // CHANGE: Minimal toggle UX; no layout changes.
+
 function updateBoardVisibility(){
   const onMobile = MOBILE_MQ.matches;
   if (onMobile) {
@@ -330,9 +424,15 @@ function toggleBtn(btn, onLabel, offLabel, flag) {
 }
 
 studyBtn?.addEventListener("click", () => {
+  const prev = studyMode;                           // ← get old value
   studyMode = toggleBtn(studyBtn, "Study: ON", "Study", studyMode);
   updateBoardVisibility();
   if (isChild()) showBoard(studyMode);
+  const wasOn = studyMode;
+// ...toggle...
+if (!prev && studyMode && lastCoach) {
+  renderBoardFromText(lastCoach);
+}
 });
 
 interpreterBtn?.addEventListener("click", () => {
@@ -354,9 +454,485 @@ function setStatus(s) { if (statusEl) statusEl.textContent = s; }
 function sleep(ms){ return new Promise(r=>setTimeout(r, ms)); }
 
 // ==== PATCH[BOARD_HELPERS] START ====
+// ==== SPELLING DETECTION + BIG BOARD RENDER ====
+// ===== Ten-frame renderer =====================================================
+function renderTenFrame(data = {}) {
+  const { count = 0, second_count = 0, title } = data;
+  const svgNS = "http://www.w3.org/2000/svg";
+  const W = 420, H = 160, PAD = 24;
+  const cols = 5, rows = 2;
+  const cw = (W - PAD*2) / cols, ch = (H - PAD*2) / rows;
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  svg.style.background = "#0f1d46";
+  svg.style.border = "1px solid #283056";
+  svg.style.borderRadius = "8px";
+
+  // grid boxes
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const rect = document.createElementNS(svgNS, "rect");
+      rect.setAttribute("x", PAD + c*cw);
+      rect.setAttribute("y", PAD + r*ch);
+      rect.setAttribute("width", cw);
+      rect.setAttribute("height", ch);
+      rect.setAttribute("fill", "none");
+      rect.setAttribute("stroke", "var(--border)");
+      rect.setAttribute("stroke-width", "2");
+      svg.appendChild(rect);
+    }
+  }
+
+  // dots
+  const putDot = (i, color) => {
+    const r = Math.floor(i / cols);
+    const c = i % cols;
+    const cx = PAD + c*cw + cw/2;
+    const cy = PAD + r*ch + ch/2;
+    const circle = document.createElementNS(svgNS, "circle");
+    circle.setAttribute("cx", cx);
+    circle.setAttribute("cy", cy);
+    circle.setAttribute("r", Math.min(cw, ch) * 0.22);
+    circle.setAttribute("fill", color);
+    svg.appendChild(circle);
+  };
+
+  const a = Math.max(0, Math.min(10, Number(count) || 0));
+  const b = Math.max(0, Math.min(10 - a, Number(second_count) || 0));
+  for (let i = 0; i < a; i++) putDot(i, "#90e0ef");     // first amount
+  for (let i = a; i < a + b; i++) putDot(i, "#f8c555"); // second amount
+
+  return svg;
+}
+
+// ===== Generic shapes scene (multi-part drawings & labels) ====================
+function renderShapesScene(spec = {}) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const W = Number(spec.width ?? 420);
+  const H = Number(spec.height ?? 240);
+  const norm = (v, axis) => {
+    const n = Number(v);
+    return isFinite(n) ? (n <= 1 ? (axis === "x" ? W : H) * n : n) : 0;
+  };
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  svg.style.background = spec.bg || "#0f1d46";
+  svg.style.border = "1px solid #283056";
+  svg.style.borderRadius = "8px";
+
+  if (spec.grid) {
+    const step = Number(spec.grid.step ?? 20);
+    const color = spec.grid.color || "#18224f";
+    for (let x = 0; x <= W; x += step) {
+      const l = document.createElementNS(svgNS, "line");
+      l.setAttribute("x1", x); l.setAttribute("x2", x);
+      l.setAttribute("y1", 0); l.setAttribute("y2", H);
+      l.setAttribute("stroke", color); l.setAttribute("stroke-width", "1");
+      svg.appendChild(l);
+    }
+    for (let y = 0; y <= H; y += step) {
+      const l = document.createElementNS(svgNS, "line");
+      l.setAttribute("x1", 0); l.setAttribute("x2", W);
+      l.setAttribute("y1", y); l.setAttribute("y2", y);
+      l.setAttribute("stroke", color); l.setAttribute("stroke-width", "1");
+      svg.appendChild(l);
+    }
+  }
+
+  const shapes = Array.isArray(spec.shapes) ? spec.shapes : [];
+  const strokeDefault = spec.stroke || "var(--border)";
+  const fillDefault   = spec.fill   || "none";
+  const styleEl = (el, s = {}) => {
+    el.setAttribute("stroke", s.stroke || strokeDefault);
+    el.setAttribute("stroke-width", s.strokeWidth ?? s["stroke-width"] ?? 3);
+    el.setAttribute("fill", s.fill ?? fillDefault);
+    if (s.dash) el.setAttribute("stroke-dasharray", s.dash);
+    if (s.opacity != null) el.setAttribute("opacity", s.opacity);
+    return el;
+  };
+
+  for (const s of shapes) {
+    const t = String(s.type || "").toLowerCase();
+    let el = null;
+
+    if (t === "circle") {
+      el = document.createElementNS(svgNS, "circle");
+      el.setAttribute("cx", norm(s.cx ?? s.x ?? 0.5, "x"));
+      el.setAttribute("cy", norm(s.cy ?? s.y ?? 0.5, "y"));
+      el.setAttribute("r",  norm(s.r  ?? s.radius ?? 40, "x"));
+      styleEl(el, s);
+
+    } else if (t === "ellipse") {
+      el = document.createElementNS(svgNS, "ellipse");
+      el.setAttribute("cx", norm(s.cx ?? 0.5, "x"));
+      el.setAttribute("cy", norm(s.cy ?? 0.5, "y"));
+      el.setAttribute("rx", norm(s.rx ?? 40, "x"));
+      el.setAttribute("ry", norm(s.ry ?? 24, "y"));
+      styleEl(el, s);
+
+    } else if (t === "rect" || t === "rectangle" || t === "square") {
+      el = document.createElementNS(svgNS, "rect");
+      const w = norm(s.w ?? s.width  ?? 80, "x");
+      const h = norm(s.h ?? s.height ?? 60, "y");
+      let x   = norm(s.x ?? 0.5, "x");
+      let y   = norm(s.y ?? 0.5, "y");
+      if (s.anchor === "center") { x -= w/2; y -= h/2; }
+      el.setAttribute("x", x); el.setAttribute("y", y);
+      el.setAttribute("width", w); el.setAttribute("height", h);
+      if (s.rx) el.setAttribute("rx", s.rx);
+      styleEl(el, s);
+
+    } else if (t === "line") {
+      el = document.createElementNS(svgNS, "line");
+      el.setAttribute("x1", norm(s.x1, "x")); el.setAttribute("y1", norm(s.y1, "y"));
+      el.setAttribute("x2", norm(s.x2, "x")); el.setAttribute("y2", norm(s.y2, "y"));
+      styleEl(el, s);
+
+    } else if (t === "arc") {
+      const cx = norm(s.cx ?? 0.5, "x"), cy = norm(s.cy ?? 0.5, "y");
+      const r  = norm(s.r  ?? 40, "x");
+      const a0 = (Number(s.startAngle) || 0)   * Math.PI/180;
+      const a1 = (Number(s.endAngle)   || 180) * Math.PI/180;
+      const large = Math.abs(a1 - a0) > Math.PI ? 1 : 0;
+      const sweep = a1 > a0 ? 1 : 0;
+      const x0 = cx + r * Math.cos(a0), y0 = cy + r * Math.sin(a0);
+      const x1 = cx + r * Math.cos(a1), y1 = cy + r * Math.sin(a1);
+      el = document.createElementNS(svgNS, "path");
+      el.setAttribute("d", `M ${x0} ${y0} A ${r} ${r} 0 ${large} ${sweep} ${x1} ${y1}`);
+      styleEl(el, s);
+      el.setAttribute("fill", "none");
+
+    } else if (t === "path") {
+      el = document.createElementNS(svgNS, "path");
+      el.setAttribute("d", s.d || "");
+      styleEl(el, s);
+
+    } else if (t === "polygon" || t === "polyline") {
+      el = document.createElementNS(svgNS, t);
+      const pts = (s.points || []).map(p => `${norm(p[0], "x")},${norm(p[1], "y")}`).join(" ");
+      el.setAttribute("points", pts);
+      styleEl(el, s);
+      if (t === "polyline" && !s.fill) el.setAttribute("fill", "none");
+
+    } else if (t === "text" || t === "label") {
+      el = document.createElementNS(svgNS, "text");
+      el.setAttribute("x", norm(s.x ?? 0.5, "x"));
+      el.setAttribute("y", norm(s.y ?? 0.5, "y"));
+      el.setAttribute("text-anchor", s.anchorX || "middle");
+      el.setAttribute("dominant-baseline", s.anchorY || "middle");
+      el.setAttribute("fill", s.fill || "var(--text)");
+      el.setAttribute("font-size", s.fontSize || 16);
+      el.textContent = String(s.text ?? s.label ?? "");
+    }
+
+    if (el) svg.appendChild(el);
+  }
+  return svg;
+}
+function isGatekeepingPrompt(text){
+  const t = (text || "").toLowerCase();
+  return /\b(say (yes|ok)|tell me (yes|ok)|are you ready|should we start|do you want to (continue|learn)|give me (a )?thumbs? up|tap ok)\b/.test(t);
+}
+
+let gateAutoTries = 0;
+async function autoContinueGate(){
+  if (!isChild() || !studyMode) return;
+  if (gateAutoTries >= 2) return;        // prevent loops
+  gateAutoTries++;
+
+  try{
+    const data = await callChat({
+      user_text: "yes, please continue.",
+      include_seed: false,
+      source: "auto_yes_child"
+    });
+
+    const reply = (data.reply ?? data.text ?? "").trim();
+    if (!reply) return;
+
+    const didJSON = !!(data.board && renderBoardFromJSON(data.board));
+    if (!didJSON) renderBoardFromText(reply);
+
+    appendBubble("coach", reply);
+    history.push({ sender: "coach", text: reply });
+    lastCoach = reply;
+
+    if (voiceEnabled) await speakInChunks(reply);
+    startSilenceTimer();
+  } catch(e){
+    console.warn("auto-continue failed", e);
+  }
+}
+
+function renderNumberLineSVG(spec){
+  if (!spec) return null;
+  const { min=0, max=10, tick=1, path=[] } = spec;
+  const svgNS = "http://www.w3.org/2000/svg";
+  const W = 420, H = 120, L = 30, R = W-20, Y = 70;
+  const scale = (v) => L + ( (v - min) / (max - min) ) * (R - L);
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  svg.style.background = "#0f1d46";
+  svg.style.border = "1px solid #283056";
+  svg.style.borderRadius = "8px";
+
+  // axis
+  const axis = document.createElementNS(svgNS, "line");
+  axis.setAttribute("x1", L); axis.setAttribute("x2", R);
+  axis.setAttribute("y1", Y); axis.setAttribute("y2", Y);
+  axis.setAttribute("stroke", "var(--border)"); axis.setAttribute("stroke-width", "2");
+  svg.appendChild(axis);
+
+  // ticks + labels
+  for (let v = min; v <= max; v += tick){
+    const x = scale(v);
+    const t = document.createElementNS(svgNS, "line");
+    t.setAttribute("x1", x); t.setAttribute("x2", x);
+    t.setAttribute("y1", Y-8); t.setAttribute("y2", Y+8);
+    t.setAttribute("stroke", "var(--border)");
+    svg.appendChild(t);
+
+    const lab = document.createElementNS(svgNS, "text");
+    lab.setAttribute("x", x); lab.setAttribute("y", Y+24);
+    lab.setAttribute("text-anchor", "middle");
+    lab.setAttribute("fill", "var(--text)");
+    lab.setAttribute("font-size", "12");
+    lab.textContent = String(v);
+    svg.appendChild(lab);
+  }
+
+  // hops (simple arrows)
+  (path || []).forEach((seg, i) => {
+    const x1 = scale(seg.from), x2 = scale(seg.to);
+    const line = document.createElementNS(svgNS, "line");
+    line.setAttribute("x1", x1); line.setAttribute("x2", x2);
+    line.setAttribute("y1", Y-26); line.setAttribute("y2", Y-26);
+    line.setAttribute("stroke", "#90e0ef"); line.setAttribute("stroke-width", "3");
+    svg.appendChild(line);
+
+    // arrow head
+    const ah = document.createElementNS(svgNS, "polygon");
+    const dir = x2 >= x1 ? 1 : -1;
+    const ax = x2, ay = Y-26;
+    ah.setAttribute("points", `${ax},${ay} ${ax-6*dir},${ay-4} ${ax-6*dir},${ay+4}`);
+    ah.setAttribute("fill", "#90e0ef");
+    svg.appendChild(ah);
+
+    if (seg.label){
+      const lab = document.createElementNS(svgNS, "text");
+      lab.setAttribute("x", (x1+x2)/2); lab.setAttribute("y", Y-36);
+      lab.setAttribute("text-anchor", "middle");
+      lab.setAttribute("fill", "#90e0ef"); lab.setAttribute("font-size", "12");
+      lab.textContent = seg.label;
+      svg.appendChild(lab);
+    }
+  });
+
+  return svg;
+}
+// ----------------------------------------------------
+function renderBoardFromJSON(board){
+  if (!board || !boardContent) return false;
+  try {
+    const kind  = String(board.kind || "").toLowerCase();
+    const data  = board.data || {};
+    const items = board.items || [];
+
+    boardContent.innerHTML = "";
+
+    // optional title
+    const title = board.title || data.title;
+    if (title) {
+      const t = document.createElement("div");
+      t.style.fontWeight = "600";
+      t.style.margin = "0 0 8px";
+      t.textContent = String(title);
+      boardContent.appendChild(t);
+    }
+
+    if (kind === "shapes" || kind === "scene" || (Array.isArray(data.shapes) && data.shapes.length)) {
+      boardContent.appendChild(renderShapesScene(data));
+      return true;
+    }
+
+    if (kind === "ten_frame") {
+      boardContent.appendChild(renderTenFrame(data));
+      return true;
+    }
+
+    if (kind === "number_line") {
+      const spec = {
+        min:  Number(data.min ?? 0),
+        max:  Number(data.max ?? 10),
+        tick: Number(data.tick ?? 1),
+        path: Array.isArray(data.path) ? data.path : [],
+      };
+      const svg = renderNumberLineSVG(spec);
+      if (svg) boardContent.appendChild(svg);
+      return true;
+    }
+
+    if (kind === "spelling" && (data.word || data.letters)) {
+      const word = (data.word || (data.letters || []).join("") || "").toUpperCase();
+      const letters = (data.letters || word.split("")).map(x => String(x).toUpperCase());
+      boardContent.appendChild(renderSpellingBoard({ word, letters }));
+      return true;
+    }
+
+    if (kind === "formula" && data.latex) {
+      renderMathToBoard("$$" + data.latex + "$$");
+      return true;
+    }
+
+    if (kind === "math_steps") {
+      const ol = document.createElement("ol");
+      ol.style.margin = "0"; ol.style.paddingLeft = "18px";
+      (data.steps || items || []).forEach(s => { const li=document.createElement("li"); li.textContent=String(s); ol.appendChild(li); });
+      boardContent.appendChild(ol);
+      if (board.number_line) {
+        const svg = renderNumberLineSVG(board.number_line);
+        if (svg) boardContent.appendChild(document.createElement("div")).appendChild(svg);
+      }
+      return true;
+    }
+
+    if (kind === "poem") {
+      boardContent.appendChild(renderPoem((items && items.join("\n")) || data.text || ""));
+      return true;
+    }
+
+    if (kind === "list") {
+      const ul = document.createElement("ul");
+      ul.style.margin = "0"; ul.style.paddingLeft = "18px";
+      items.forEach(s => { const li=document.createElement("li"); li.textContent=String(s); ul.appendChild(li); });
+      boardContent.appendChild(ul);
+      return true;
+    }
+
+    // Fallback: show JSON as formatted text (debug)
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(board, null, 2);
+    boardContent.appendChild(pre);
+    return true;
+
+  } catch (e) {
+    console.warn("[board] JSON render failed:", e);
+    return false;
+  }
+}
+//-----------------------------------------------------------------
+function parseSpellingFromText(text){
+  const s = (text || "").trim();
+
+  // 1) Try: “let’s spell 'cat'” / “spell: cat”
+  let m = s.match(/spell(?:ing)?[^A-Za-z]*["'“”]?([A-Za-z]{2,})["'“”]?/i);
+  let word = m ? m[1] : null;
+
+  // 2) Try: letter sequences like "C - A - T" or "C A T"
+  let letters = null;
+  const lines = s.split(/\r?\n|(?<=\.)\s+/); // scan by line/sentence
+  for (const line of lines) {
+    const parts = line
+      .trim()
+      .split(/[-–—,\s]+/g)
+      .filter(Boolean);
+    if (parts.length >= 3 && parts.every(p => /^[A-Za-z]$/.test(p))) {
+      letters = parts.map(ch => ch.toUpperCase());
+      break;
+    }
+  }
+
+  if (!word && letters) word = letters.join("");
+  if (word && !letters) letters = word.toUpperCase().split("");
+
+  if (!word || !letters) return null;
+  return { word: word.toUpperCase(), letters };
+}
+
+function renderSpellingBoard(spell){
+  const { word, letters } = spell;
+
+  const wrap = document.createElement("div");
+  wrap.className = "spell-board";
+
+  // Title
+  const title = document.createElement("div");
+  title.className = "spell-title";
+  title.textContent = `Let’s spell: ${word}`;
+  wrap.appendChild(title);
+
+  // SVG trace board
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", "0 0 1000 260");
+  svg.classList.add("spell-trace");
+
+  // Ruled lines (top/mid/baseline)
+  const linesY = [70, 120, 170];
+  linesY.forEach((y, i) => {
+    const ln = document.createElementNS(svgNS, "line");
+    ln.setAttribute("x1", "40"); ln.setAttribute("x2", "960");
+    ln.setAttribute("y1", y);    ln.setAttribute("y2", y);
+    ln.setAttribute("stroke", i === 2 ? "#90e0ef" : "#283056");
+    ln.setAttribute("stroke-width", i === 2 ? "3" : "2");
+    if (i === 1) ln.setAttribute("stroke-dasharray", "6 6");
+    svg.appendChild(ln);
+  });
+
+  // Filled text (under)
+  const fill = document.createElementNS(svgNS, "text");
+  fill.setAttribute("x","500"); fill.setAttribute("y","165");
+  fill.setAttribute("text-anchor","middle");
+  fill.setAttribute("dominant-baseline","middle");
+  fill.setAttribute("font-size","180");
+  fill.setAttribute("font-family","system-ui, -apple-system, Segoe UI, Roboto, sans-serif");
+  fill.setAttribute("fill","#0b1231"); // board-ish fill
+  fill.style.letterSpacing = "14px";
+  fill.textContent = word;
+  svg.appendChild(fill);
+
+  // Stroke outline (over)
+  const outline = document.createElementNS(svgNS, "text");
+  outline.setAttribute("x","500"); outline.setAttribute("y","165");
+  outline.setAttribute("text-anchor","middle");
+  outline.setAttribute("dominant-baseline","middle");
+  outline.setAttribute("font-size","180");
+  outline.setAttribute("font-family","system-ui, -apple-system, Segoe UI, Roboto, sans-serif");
+  outline.setAttribute("fill","none");
+  outline.setAttribute("stroke","var(--border)");
+  outline.setAttribute("stroke-width","6");
+  outline.setAttribute("paint-order","stroke");
+  outline.style.letterSpacing = "14px";
+  outline.textContent = word;
+  svg.appendChild(outline);
+
+  wrap.appendChild(svg);
+
+  // Letter tiles row
+  const tiles = document.createElement("div");
+  tiles.className = "spell-tiles";
+  letters.forEach(L => {
+    const t = document.createElement("div");
+    t.className = "tile";
+    t.innerHTML = `<div class="tile-letter">${L}</div>`;
+    tiles.appendChild(t);
+  });
+  wrap.appendChild(tiles);
+
+  return wrap;
+}
 function showBoard(on){
   if (!studyBoard) return;
-  studyBoard.hidden = !on;
+  studyBoard.hidden = !on; // show when true, hide when false
 }
 
 function showAvatar(on){
@@ -368,11 +944,57 @@ function renderBoardFromText(text){
   if (!boardContent) return;
   const s = (text || "").trim();
   if (!s) return;
-  const bits = s.split(/(?<=[.!?])\s+/).filter(Boolean).slice(0, 8);
+
+  // Pictures (also hides preview if none)
+  const img = parseImageFromText(s);
+  setBoardImageFromURL(img);
+
+  // Math / LaTeX
+  if (containsMath(s)) {
+    renderMathToBoard(s);
+    return;
+  }
+
+  // Shapes / simple drawings
+  const shape = parseShapeInstruction(s);
+  if (shape) {
+    boardContent.innerHTML = "";
+    boardContent.appendChild(renderShapeSVG(shape));
+    return;
+  }
+
+  // Spelling (big board)
+  const spell = parseSpellingFromText(s);
+  if (spell) {
+    boardContent.innerHTML = "";
+    boardContent.appendChild(renderSpellingBoard(spell));
+    return;
+  }
+
+  // Poem / verse
+  if (looksLikePoem(s)) {
+    boardContent.innerHTML = "";
+    boardContent.appendChild(renderPoem(s));
+    return;
+  }
+
+  // Fallbacks:
+  // (A) Preserve multi-line structure if present
+  if (/\n/.test(s)) {
+    const pre = document.createElement("pre");
+    pre.style.margin = "0";
+    pre.style.whiteSpace = "pre-wrap";
+    pre.textContent = s;
+    boardContent.innerHTML = "";
+    boardContent.appendChild(pre);
+    return;
+  }
+  // (B) Bullet steps (sentences)
+  const bits = s.split(/(?<=[.!?])\s+/).filter(Boolean).slice(0, 12);
   const ol = document.createElement("ol");
   ol.style.margin = "0";
   ol.style.paddingLeft = "18px";
-  bits.forEach(b=>{
+  bits.forEach(b => {
     const li = document.createElement("li");
     li.textContent = b;
     ol.appendChild(li);
@@ -394,6 +1016,186 @@ function setBoardPreviewFromFile(file){
   }
 }
 // ==== PATCH[BOARD_HELPERS] END ====
+// ==== TEACHING RENDERERS (images, math, shapes, poems) ====
+
+// -- Images (Markdown ![](...), data:image, or plain URL ending with .png/.jpg/.gif/.webp/.svg)
+function parseImageFromText(text){
+  if (!text) return null;
+  const s = String(text);
+  const md = s.match(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/);
+  if (md) return md[1];
+  const data = s.match(/data:image\/(?:png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=]+/i);
+  if (data) return data[0];
+  const url = s.match(/https?:\/\/[^\s)]+?\.(?:png|jpe?g|gif|webp|svg)(\?[^\s)]*)?/i);
+  if (url) return url[0];
+  return null;
+}
+function setBoardImageFromURL(url){
+  if (!boardPreview || !boardPreviewWrap) return;
+  if (!url || !/^https?:\/\/|^data:image\//i.test(url)) {
+    boardPreviewWrap.style.display = "none";
+    boardPreview.removeAttribute("src");
+    return;
+  }
+  boardPreview.src = url;
+  boardPreviewWrap.style.display = "block";
+}
+
+// -- Math / LaTeX (supports $...$, $$...$$, \[...\], \(...\))
+let __katexLoading = null;
+async function ensureKatexLoaded(){
+  if (window.katex && window.renderMathInElement) return true;
+  if (__katexLoading) { await __katexLoading; return !!(window.katex && window.renderMathInElement); }
+  __katexLoading = new Promise((resolve) => {
+    const css = document.createElement("link");
+    css.rel = "stylesheet";
+    css.href = "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css";
+    document.head.appendChild(css);
+
+    const js = document.createElement("script");
+    js.src = "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.js";
+    js.defer = true;
+
+    const auto = document.createElement("script");
+    auto.src = "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/contrib/auto-render.min.js";
+    auto.defer = true;
+
+    auto.onload = () => resolve(true);
+    auto.onerror = () => resolve(false);
+    js.onload = () => document.head.appendChild(auto);
+    js.onerror = () => resolve(false);
+
+    document.head.appendChild(js);
+  });
+  await __katexLoading;
+  return !!(window.katex && window.renderMathInElement);
+}
+function containsMath(text){
+  return /(\$\$[\s\S]+?\$\$)|(\$[^$]+?\$)|\\\[|\\\(|\\begin\{(align|equation|gather)\}/.test(text || "");
+}
+function renderMathToBoard(text){
+  boardContent.innerHTML = "";
+  const block = document.createElement("div");
+  block.className = "math-block";
+  block.textContent = text;            // keep delimiters for auto-render
+  boardContent.appendChild(block);
+  ensureKatexLoaded().then((ok) => {
+    if (ok && window.renderMathInElement) {
+      try {
+        window.renderMathInElement(boardContent, {
+          delimiters: [
+            { left: "$$", right: "$$", display: true },
+            { left: "\\[", right: "\\]", display: true },
+            { left: "\\(", right: "\\)", display: false },
+            { left: "$",  right: "$",  display: false }
+          ],
+          throwOnError: false
+        });
+      } catch {}
+    }
+  });
+}
+
+// -- Shapes / Drawing (basic: circle, square, rectangle, triangle + optional sizes)
+function parseShapeInstruction(text){
+  const t = (text || "").toLowerCase();
+  let type = null;
+  if (/\bdraw\b/.test(t) || /\bshape\b/.test(t) || /\bdiagram\b/.test(t)) {
+    if (/\bcircle\b/.test(t))     type = "circle";
+    else if (/\bsquare\b/.test(t))    type = "square";
+    else if (/\brectangle\b/.test(t)) type = "rectangle";
+    else if (/\btriangle\b/.test(t))  type = "triangle";
+  }
+  if (!type) return null;
+
+  const num = (m, d) => (m && parseFloat(m[1])) || d;
+  const r    = num(t.match(/radius\s+(\d{1,3})/), 60);
+  const side = num(t.match(/side\s+(\d{1,3})/), 120);
+  const w    = num(t.match(/width\s+(\d{1,3})/), 160);
+  const h    = num(t.match(/height\s+(\d{1,3})/), 100);
+  return { type, r, side, w, h };
+}
+function renderShapeSVG(spec){
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", "0 0 400 240");
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  svg.style.background = "#0f1d46";
+  svg.style.border = "1px solid #283056";
+  svg.style.borderRadius = "8px";
+
+  // grid
+  const grid = document.createElementNS(svgNS, "g");
+  for (let x = 0; x <= 400; x += 20) {
+    const line = document.createElementNS(svgNS, "line");
+    line.setAttribute("x1", x); line.setAttribute("y1", 0);
+    line.setAttribute("x2", x); line.setAttribute("y2", 240);
+    line.setAttribute("stroke", "#18224f"); line.setAttribute("stroke-width", "1");
+    grid.appendChild(line);
+  }
+  for (let y = 0; y <= 240; y += 20) {
+    const line = document.createElementNS(svgNS, "line");
+    line.setAttribute("x1", 0); line.setAttribute("y1", y);
+    line.setAttribute("x2", 400); line.setAttribute("y2", y);
+    line.setAttribute("stroke", "#18224f"); line.setAttribute("stroke-width", "1");
+    grid.appendChild(line);
+  }
+  svg.appendChild(grid);
+
+  const draw = document.createElementNS(svgNS, "g");
+  draw.setAttribute("stroke", "var(--border)");
+  draw.setAttribute("fill", "none");
+  draw.setAttribute("stroke-width", "3");
+  const cx = 200, cy = 120;
+  const { type, r, side, w, h } = spec;
+  let shape;
+  if (type === "circle") {
+    shape = document.createElementNS(svgNS, "circle");
+    shape.setAttribute("cx", cx); shape.setAttribute("cy", cy); shape.setAttribute("r", r);
+  } else if (type === "square") {
+    shape = document.createElementNS(svgNS, "rect");
+    shape.setAttribute("x", cx - side/2); shape.setAttribute("y", cy - side/2);
+    shape.setAttribute("width", side); shape.setAttribute("height", side);
+  } else if (type === "rectangle") {
+    shape = document.createElementNS(svgNS, "rect");
+    shape.setAttribute("x", cx - w/2); shape.setAttribute("y", cy - h/2);
+    shape.setAttribute("width", w); shape.setAttribute("height", h);
+  } else if (type === "triangle") {
+    const s = side, hh = s * Math.sqrt(3) / 2;
+    const p1 = `${cx},${cy - hh/2}`, p2 = `${cx - s/2},${cy + hh/2}`, p3 = `${cx + s/2},${cy + hh/2}`;
+    shape = document.createElementNS(svgNS, "polygon");
+    shape.setAttribute("points", `${p1} ${p2} ${p3}`);
+  }
+  if (shape) draw.appendChild(shape);
+  svg.appendChild(draw);
+
+  const label = document.createElementNS(svgNS, "text");
+  label.setAttribute("x", 12); label.setAttribute("y", 24);
+  label.setAttribute("fill", "var(--text)"); label.setAttribute("font-size", "14");
+  label.textContent = spec.type.toUpperCase();
+  svg.appendChild(label);
+
+  return svg;
+}
+
+// -- Poems (haiku/poem/limerick — or multiple short lines)
+function looksLikePoem(text){
+  const t = (text || "");
+  if (/haiku|poem|poetry|limerick|acrostic|couplet/i.test(t)) return true;
+  const lines = t.split(/\n/).filter(x => x.trim());
+  const shortLines = lines.filter(l => l.trim().length <= 60);
+  return lines.length >= 3 && (shortLines.length / lines.length) >= 0.6;
+}
+function renderPoem(text){
+  const wrap = document.createElement("div");
+  wrap.style.whiteSpace = "pre-wrap";
+  wrap.style.fontStyle = "italic";
+  wrap.style.lineHeight = "1.5";
+  wrap.style.fontSize = "16px";
+  wrap.textContent = (text || "").trim();
+  return wrap;
+}
 
 // ==== PATCH[MODE_APPLY] START ====
 // Helpers to classify mode by age
@@ -428,13 +1230,17 @@ function initDefaultsForAge(ageVal){
     else setVoiceEnabled(true); // adult default ON
   }
   if (isChild()){
-    showAvatar(true);
-    showBoard(studyMode); // only when Study toggled
+    studyMode = true;
+    showBoard(true);      
+    if (studyBtn) {
+    studyBtn.textContent = "Study: ON";
+    studyBtn.setAttribute("aria-pressed", "true");
+    }
   } else if (isTeen()){
-    showAvatar(false);
+    studyMode = true;
     showBoard(true);
   } else {
-    showAvatar(false);
+    studyMode = true;
     showBoard(true);      // ADULT board ON by default (desktop)
   }
 }
@@ -503,6 +1309,8 @@ function dataURLToBlob(dataURL) {
 }
 
 async function sendFileToAnalyze(file, userPrompt = "Please help me with this.") {
+  nudgesSent = 0;
+  lastUserAction = Date.now();   // add this line
   const form = new FormData();
   form.append("file", file);
   const uid = auth.currentUser?.uid || "";
@@ -528,9 +1336,10 @@ async function sendFileToAnalyze(file, userPrompt = "Please help me with this.")
     history.push({ sender: "coach", text: reply });
     lastCoach = reply;
 
-    // Update Study Board with steps (only when appropriate)
-    if (shouldUpdateBoard(userPrompt, reply)) {
-      renderBoardFromText(reply);
+    // ✅ prefer JSON board from backend
+    if ((data.board && renderBoardFromJSON(data.board)) ||
+        shouldUpdateBoard(userPrompt, reply)) {
+     if (!data.board) renderBoardFromText(reply); // fallback
     }
 
     if (voiceEnabled){
@@ -548,6 +1357,13 @@ async function sendFileToAnalyze(file, userPrompt = "Please help me with this.")
 }
 
 // ==== PATCH[BOARD_HEURISTICS] START ====
+
+function getSilenceProfile(){
+  if (isChild())   return { ms: 6000,  max: 6 };  // fast follow-ups, more tries
+  if (isTeen())    return { ms: 10000, max: 4 };
+  return            { ms: 16000, max: 3 };
+}
+
 // Only update the Study Board when we are likely teaching/structuring steps
 function looksLikeTeachingText(s){
   if (!s) return false;
@@ -556,29 +1372,35 @@ function looksLikeTeachingText(s){
   if (t.length < 120 && /\b(hi|hello|hey)\b/.test(t)) return false;
 
   const numbered = /(^|\s)(\d+[\.\)]|•|-)\s/.test(s);
-  const stepWords = /\b(step|steps|first,|next,|then,|finally|plan|checkpoints|practice|homework|exercise|solve|how to|study)\b/i.test(s);
+  const stepWords = /\b(step|steps|first,|next,|then,|finally|plan|checkpoints|practice|homework|exercise|solve|how to|study|spell|spelling|letters|phonics|blend|segment|syllable|sound it out)\b/i.test(t);
   const multi = (s.match(/[\.\?\!]\s/g)||[]).length >= 2 || s.includes('\n');
 
   return numbered || stepWords || multi;
 }
 
 function shouldUpdateBoard(userText, reply){
-  if (studyMode || tutorMode) return true;
-  if (isTeen() || isAdult()) return looksLikeTeachingText(userText) || looksLikeTeachingText(reply);
-  if (isChild()) return looksLikeTeachingText(userText) || looksLikeTeachingText(reply);
-  return false;
+  if (interpreterMode) return true;
+  // 👶 Always mirror to the board for young kids in Study mode
+  if (isChild() && studyMode) return true;
+  return looksLikeTeachingText(userText) || looksLikeTeachingText(reply);
 }
+
 // ==== PATCH[BOARD_HEURISTICS] END ====
 
-
 // ---------- Backend calls ----------
-async function callChat({ user_text = "", include_seed = false, no_reply = false }) {
+async function callChat({ user_text = "", include_seed = false, no_reply = false, source } = {}) {
   const user = auth.currentUser;
 
   const name = `${firstNameEl?.value || ""} ${lastNameEl?.value || ""}`.trim() || "Emily";
   const age = Number(ageEl?.value || 5);
   const mode = age < 13 ? "child" : age < 18 ? "teen" : "adult";
   const sex  = (sexEl?.value || "").trim() || "unknown";
+
+  // NEW: proactive objective + flags for young learners in Study mode
+  const proactive = age <= 7 && studyMode;
+  const objective = proactive
+    ? "Proactive, step-by-step teaching for a 4–6 year old. Do NOT wait for verbal confirmation; keep going with tiny steps, visuals, and board-friendly content."
+    : "gentle warm-up assessment";
 
   const payload = {
     user_text,
@@ -587,14 +1409,20 @@ async function callChat({ user_text = "", include_seed = false, no_reply = false
     name,
     age,
     mode,
-    objective: "gentle warm-up assessment",
+    objective,
     history,
     no_reply,
+    source,
     lang: currentLang,
     sex,
     study: studyMode,
     interpreter: interpreterMode,
     tutor: tutorMode,
+
+    // NEW: explicit intents the backend can key off
+    proactive_teach: proactive,
+    no_wait_confirm: proactive,
+
     // --- memory carried by the client (no extra server reads)
     memory: userProfile.memory_summary || "",
     goals:  userProfile.goals || [],
@@ -612,6 +1440,24 @@ async function callChat({ user_text = "", include_seed = false, no_reply = false
 }
 
 // ---------- TTS helpers ----------
+// once, near your TTS helpers
+// Put near the top of app.js (once)
+let __voicesReady = false;
+function ensureVoicesReady(timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const have = window.speechSynthesis?.getVoices?.();
+    if (have && have.length) { __voicesReady = true; return resolve(); }
+    const timer = setTimeout(() => resolve(), timeoutMs);
+    window.speechSynthesis?.addEventListener?.("voiceschanged", () => {
+      clearTimeout(timer);
+      __voicesReady = true;
+      resolve();
+    }, { once: true });
+    // Nudge voices enumeration on Safari
+    try { window.speechSynthesis?.getVoices?.(); } catch {}
+  });
+}
+
 function detectVietnamese(text) {
   if (/[ạảãáàâấầẩẫậăắằẳẵặđêếềểễệôốồổỗộơớờởỡợưứừửữự]/i.test(text)) return true;
   const t = (text || "").toLowerCase();
@@ -619,10 +1465,10 @@ function detectVietnamese(text) {
 }
 
 // CHANGE: TTS mutex / cancellation primitives
+// CHANGE: TTS mutex / cancellation primitives
+let ttsToken = 0;          // increments on each new playback
 let ttsController = null;
 let ttsUrl = null;
-let ttsToken = 0; // NEW: increments on each new playback
-
 function cancelSpeech() {
   ttsToken++; // invalidate any in-flight onended callbacks
 
@@ -633,7 +1479,13 @@ function cancelSpeech() {
     try { waSource.disconnect(); } catch {}
     waSource = null;
   }
-
+  // Also stop the legacy iOS WebAudio source if it exists
+  if (typeof ttsSource !== "undefined" && ttsSource) {
+    try { ttsSource.onended = null; } catch {}
+    try { ttsSource.stop(0); } catch {}
+    try { ttsSource.disconnect(); } catch {}
+    ttsSource = null;
+  }
   try { window.speechSynthesis?.cancel?.(); } catch {}
   try {
     const el = document.getElementById("ttsAudio");
@@ -647,25 +1499,55 @@ function cancelSpeech() {
   talking = false;
 }
 
-function speakWeb(text) {
+// Replace your speakWeb with this async version
+// Drop-in replacement
+async function speakWeb(text) {
+  if (!voiceEnabled) return;                         // respect global toggle
+  const t = (text ?? "").trim();
+  if (!t) return;
+  if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
+    // No Web Speech available—nothing more we can do here.
+    return;
+  }
+
   try {
-    const u = new SpeechSynthesisUtterance(text);
+    await ensureVoicesReady();
+
+    const u = new SpeechSynthesisUtterance(t);
     u.lang = (typeof currentLang === "string" && currentLang) ? currentLang : "en-US";
+
+    // Pick a matching voice if possible
     const voices = window.speechSynthesis.getVoices?.() || [];
-    const match = voices.find(v => v.lang === u.lang) || voices.find(v => v.lang?.startsWith(u.lang.split("-")[0]));
+    const base   = u.lang.split("-")[0];
+    const match  = voices.find(v => v.lang === u.lang) || voices.find(v => v.lang?.startsWith(base));
     if (match) u.voice = match;
 
-    return new Promise((resolve) => {
-      u.onend = resolve;
-      window.speechSynthesis.cancel();
-      window.speechSynthesis.speak(u);
+    // Keep SR/duplex state in sync with the other TTS paths
+    talking = true;
+    if (USE_WEB_AUDIO_TTS) stopSR();                 // iOS: hard pause SR while speaking
+    setStatus?.("Speaking…");
+
+    await new Promise((resolve) => {
+      const finish = () => resolve();
+      const safety = setTimeout(finish, 12000);      // safety for iOS not firing onend
+
+      u.onend   = () => { clearTimeout(safety); finish(); };
+      u.onerror = () => { clearTimeout(safety); finish(); };
+
+      try { window.speechSynthesis.cancel(); } catch {}
+      try { window.speechSynthesis.speak(u); } catch { clearTimeout(safety); finish(); }
     });
   } catch (e) {
     console.error("Web Speech fallback failed:", e);
-    return Promise.resolve();
+  } finally {
+    // Cooldown + SR resume mirror other paths
+    talking = false;
+    cooldown = true;
+    const cd = getTTSCooldown();
+    setTimeout(() => { cooldown = false; ensureSRStart?.(0); }, cd);
+    setStatus?.(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
   }
 }
-
 // speak function (requires: let ttsController=null, let ttsUrl=null, let ttsToken=0)
 async function speak(text) {
   if (!voiceEnabled) return;                      // respect global voice toggle
@@ -681,7 +1563,7 @@ async function speak(text) {
     const res = await fetch("/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: t, voice: "alloy", format: "mp3" }),
+      body: JSON.stringify({ text: t, voice: "alloy"}),
       signal: ttsController.signal
     });
 
@@ -721,17 +1603,27 @@ async function speak(text) {
         return;
       }
 
-      await new Promise((resolve) => {
-        const onEnd = () => {
-          audioNode.onended = null;
-          if (myToken === ttsToken) {
-            try { URL.revokeObjectURL(url); } catch {}
-            if (ttsUrl === url) ttsUrl = null;
-          }
-          resolve();
-        };
-        audioNode.onended = onEnd;
-      });
+await new Promise((resolve) => {
+  const onDone = () => {
+    audioNode.removeEventListener("ended", onDone);
+    audioNode.removeEventListener("pause", onDone);
+    audioNode.removeEventListener("emptied", onDone);
+    audioNode.removeEventListener("error", onDone);
+    if (myToken === ttsToken) {
+      try { URL.revokeObjectURL(url); } catch {}
+      if (ttsUrl === url) ttsUrl = null;
+    }
+    resolve();
+  };
+  const timer = setTimeout(onDone, 15000); // safety timeout in case Safari never fires 'ended'
+  const wrap = (fn) => (...a) => { clearTimeout(timer); fn(...a); };
+
+  audioNode.addEventListener("ended",   wrap(onDone), { once:true });
+  audioNode.addEventListener("pause",   wrap(onDone), { once:true });
+  audioNode.addEventListener("emptied", wrap(onDone), { once:true });
+  audioNode.addEventListener("error",   wrap(onDone), { once:true });
+});
+
 // start of Else
 } else {
   await new Promise((resolve) => {
@@ -749,14 +1641,14 @@ async function speak(text) {
 
     a.onplay = () => {           // NEW: mirror audioEl listeners
       talking = true;
-      stopSR();
+      if (USE_WEB_AUDIO_TTS) stopSR();   // only pause mic on iOS
       setStatus("Speaking…");
     };
     a.onended = async () => {     // NEW: mirror cooldown + restart
       cleanup();
       talking = false;
       cooldown = true;
-      const cd = CONFIG.COOLDOWN_TTS || 700;
+      const cd = getTTSCooldown();
       setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
       resolve();
     };
@@ -801,16 +1693,15 @@ async function warmupMicOnce() {
     setStatus("Mic blocked — click the lock icon → Site settings → Microphone: Allow");
   }
 }
+
+// speakWA
 async function speakWA(text) {
   if (!voiceEnabled) return;
   const t = (text ?? "").trim();
   if (!t) return;
 
-  await warmupIOSAudio();
-  AC = window.__SUNNY_AC__ || AC || new (window.AudioContext || window.webkitAudioContext)();
-  try { await AC.resume?.(); } catch {}
-
-  cancelSpeech();                // stop anything older
+  await ensureAudioContext();   // must be the unlocked one
+  cancelSpeech();
   const myToken = ++ttsToken;
   ttsController = new AbortController();
 
@@ -818,48 +1709,30 @@ async function speakWA(text) {
     const res = await fetch("/tts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: t, voice: "alloy" }),
+      body: JSON.stringify({ text: t, voice: "alloy"}),
       signal: ttsController.signal
     });
+
     if (!res.ok) {
-      const msg = await res.text().catch(()=>"");
+      const msg = await res.text().catch(() => "");
       throw new Error(`TTS HTTP ${res.status}${msg ? `: ${msg}` : ""}`);
     }
 
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (!ct.includes("audio/")) {
+      const txt = await res.text().catch(() => "");
+      throw new Error("Non-audio TTS response: " + txt.slice(0, 120));
+    }
+
     const abuf = await res.arrayBuffer();
-    const audioBuf = await new Promise((resolve, reject) => {
-      const done = (buf) => resolve(buf);
-      const fail = (e) => reject(e);
-      try {
-        const p = AC.decodeAudioData(abuf, done, fail);
-        if (p && typeof p.then === "function") p.then(resolve, reject);
-      } catch (e) { reject(e); }
-    });
-
-    if (ttsToken !== myToken) return; // canceled or superseded
-
-    waSource = AC.createBufferSource();
-    waSource.buffer = audioBuf;
-    waSource.connect(AC.destination);
-
-    beginTTS();
-
-    await new Promise((resolve) => {
-      waSource.onended = () => {
-        waSource = null;
-        if (ttsToken === myToken) finishTTS();
-        resolve();
-      };
-      try { waSource.start(0); } catch { resolve(); }
-    });
-
+    if (ttsToken !== myToken) return;
+    await playTTS_iOS(abuf, t);  // <-- uses audioCtx + ttsGain
   } catch (err) {
     if (err?.name === "AbortError") return;
-    console.warn("[WA-TTS] falling back to Web Speech:", err);
-    await speakWeb(t);
+    console.warn("[WA-TTS] fetch/decode failed; fallback to Web Speech:", err);
+    await speakWeb(t);           // may still be muted without a gesture, but better than silence
   }
 }
-
 // Decide which speaker to use (keeps all existing call sites)
 async function speakSmart(text) {
   if (USE_WEB_AUDIO_TTS) return speakWA(text);
@@ -898,9 +1771,11 @@ function beginTTS() {
 }
 function finishTTS() {
   talking = false;
+  ttsEndedAt = Date.now();  
   cooldown = true;
-  const cd = CONFIG.COOLDOWN_TTS || 700;
-  setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
+  const cd = getTTSCooldown();
+  setTimeout(() => { cooldown = false; }, cd);
+  ensureSRStart(0);                                    // ✅ try immediately
 }
 
 async function speakInChunks(text) {
@@ -913,15 +1788,19 @@ async function speakInChunks(text) {
 
 // ---------- Chat turn ----------
 async function chatTurn(userText){
-  try{
+  try {
     setStatus("Thinking…");
-    const data  = await callChat({ user_text: userText, include_seed: false });
 
-    if (data.memory_update) {
+    const data = await callChat({ user_text: userText, include_seed: false });
+
+    // Merge memory updates (unchanged)
+    if (data && data.memory_update) {
       const mu = data.memory_update;
 
-      // Merge in-memory
-      userProfile.memory_summary = mu.memory_summary || userProfile.memory_summary || "";
+      // In-memory merge
+      if (mu.memory_summary) {
+        userProfile.memory_summary = mu.memory_summary;
+      }
       if (mu.goals_add && mu.goals_add.length) {
         const existing = new Set((userProfile.goals || []).map(String));
         mu.goals_add.forEach(g => existing.add(String(g)));
@@ -931,7 +1810,7 @@ async function chatTurn(userText){
         userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
       }
 
-      // Persist (one write per meaningful change)
+      // Persist to Firestore when signed in
       try {
         const uid = auth.currentUser?.uid;
         if (uid) {
@@ -947,34 +1826,46 @@ async function chatTurn(userText){
       }
     }
 
-    const reply = (data.reply ?? data.text ?? "").trim();
-    modelEl.textContent = `Model: ${data.model_used || data.model || "?"}`;
+    // ✅ Define reply BEFORE it’s referenced anywhere
+    const reply = ((data && (data.reply ?? data.text)) || "").trim();
+    modelEl.textContent = `Model: ${data?.model_used || data?.model || "?"}`;
 
-    if (reply){
+    
+
+    const didJSONBoard = !!(data.board && renderBoardFromJSON(data.board));
+    if (didJSONBoard) boardPinned = true;
+
+    if (!didJSONBoard && shouldUpdateBoard(userText, reply)) {
+      renderBoardFromText(reply);
+      boardPinned = true;   // we drew something meaningful; keep it until the user acts
+    }
+
+    if (reply) {
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
 
-      if (shouldUpdateBoard(userText, reply)) {
-        renderBoardFromText(reply);
-      }
       cancelSpeech();
-      if (voiceEnabled){
+      if (voiceEnabled) {
         await speakInChunks(reply);
         startSilenceTimer();
       }
     } else {
       appendBubble("coach", "Sorry, I didn’t get a reply.");
     }
+    
+    if (isChild() && studyMode && isGatekeepingPrompt(reply)) {
+       setTimeout(autoContinueGate, 1200);
+    }
+
     setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
-  } catch(err){
+  } catch (err) {
     console.error(err);
     appendBubble("coach", "Network hiccup. Let's try again?");
     setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
     if (voiceEnabled) ensureSRStart(140);
   }
 }
-
 // ==================================================================
 // ROBUST SpeechRecognition with debounced start + clean state machine
 // ==================================================================
@@ -994,6 +1885,7 @@ async function sendInterpreterChunk(text, isFinal = false) {
   try {
     const data = await callChat({ user_text: text, include_seed: false });
     const translated = (data.reply ?? data.text ?? "").trim();
+    if (isFinal && studyMode) { renderBoardFromText(translated); }
     if (!translated) return;
 
     // Only bubble finals to reduce spam; still speak both
@@ -1036,16 +1928,15 @@ function looksLikeEcho(txt, coach){
   const overlap = hit / aWords.length;
 
   // treat as echo if ≥55% overlap OR long substring match
-  return overlap >= 0.55 || (A.length >= 12 && B.includes(A));
+  return overlap >= 0.70 || (A.length >= 16 && B.includes(A));
 }
 
-function ensureSRStart(delay = 100){
+function ensureSRStart(delay = 40){
   if (!SRCls) return;
   if (!listening) return;
   if (!voiceEnabled) return;
-
-  if (talking || cooldown) {
-  if (!srStartTimer) srStartTimer = setTimeout(()=>{ srStartTimer=null; ensureSRStart(60); }, 120);
+  if (USE_WEB_AUDIO_TTS && talking) {                 // ✅ only block while speaking
+    if (!srStartTimer) srStartTimer = setTimeout(()=>{ srStartTimer=null; ensureSRStart(40); }, 80);
   return;
   }
 
@@ -1062,7 +1953,7 @@ function cycleSRSoon(ms = 50){
   if (!recognizer) return;
   if (!listening) return;
   if (!voiceEnabled) return;
-  if (talking || cooldown) return; // gate everywhere to prevent echo
+  if (USE_WEB_AUDIO_TTS && (talking || cooldown)) return; // iOS only
   setTimeout(() => {
     try { recognizer.stop(); } catch {}
     // onend -> ensureSRStart()
@@ -1073,7 +1964,7 @@ function realStartSR(){
   if (!SRCls || !listening || !voiceEnabled) return;
 
   // iOS-only gate if speaking/cooldown
-  if (talking || cooldown) return;
+  if (USE_WEB_AUDIO_TTS && (talking || cooldown)) return;
 
   if (srRunning || srStarting) return;
 
@@ -1110,33 +2001,25 @@ for (let i = ev.resultIndex; i < ev.results.length; i++) {
 
 if (!finalTxt) {
   setASRHUD((interimTxt || "").trim());
-
-  // Live Interpreter: trickle interims
-  // in recognizer.onresult interim block, DELETE the network call.
-// Keep the HUD if you like, but don't call sendInterpreterChunk() for interims.
-
-// Live Interpreter finals:
-if (interpreterMode) {
-  history.push({ sender: "you", text: txt });
-  cycleSRSoon(40);
-  await sendInterpreterChunk(txt, /* isFinal= */ true);
-  return;
-}
-  return;
+  return; // no network calls on interims
 }
     setASRHUD("");
 
     const txt = finalTxt.trim();
+    const speakingNow = talking || (audioEl && !audioEl.paused);
     lastUserAction = Date.now();
+    nudgesSent = 0;               // reset nudge budget on speech
     if (!txt) { cycleSRSoon(40); return; }
     setStatus("Heard you…");
 
     // iOS duplex gate: if we (unexpectedly) get a result while talking/cooldown, recycle SR
-    if (talking || cooldown) { cycleSRSoon(60); return; }
+    if (USE_WEB_AUDIO_TTS && talking) { cycleSRSoon(60); return; }   // ✅ allow during cooldown
 
     // Desktop echo guard: drop if similar to coach and very close to TTS start
-    const withinEchoWindow = (Date.now() - ttsStartedAt) < 1600;
-    if (!IS_IOS && talking && withinEchoWindow && looksLikeEcho(txt, lastCoach)) {
+     const ref = ttsEndedAt || ttsStartedAt;
+     const withinEchoWindow = (Date.now() - ref) < ECHO_WINDOW_MS;     // ✅ tighter to the real end
+
+    if (!IS_IOS && speakingNow && withinEchoWindow && looksLikeEcho(txt, lastCoach)) {
       if (AUDIO_DEBUG) console.log("[SR] dropped echo during TTS window");
       cycleSRSoon(40);
       return;
@@ -1165,6 +2048,7 @@ if (interpreterMode) {
     }
 
     // ✅ Always append the user's bubble before sending to the model
+    boardPinned = false; 
     appendBubble("you", txt);
     history.push({ sender: "you", text: txt });
     if (interpreterMode) {
@@ -1198,7 +2082,7 @@ if (interpreterMode) {
     srRunning = false;
     srStarting = false;
     if (!listening || !voiceEnabled) return;
-    ensureSRStart(120);
+    ensureSRStart(60);
   };
 
   try {
@@ -1212,7 +2096,7 @@ if (interpreterMode) {
   clearInterval(srKeepAlive);
   srKeepAlive = setInterval(() => {
     if (!recognizer || !listening || !voiceEnabled) return;
-    if ((talking || cooldown || !srRunning)) return; // iOS: don't poke while speaking
+    if (((IS_IOS || USE_WEB_AUDIO_TTS) && (talking || cooldown)) || !srRunning) return;
     const idle = performance.now() - srLastHeardAt;
     if (idle > 10000) {
       try { recognizer.abort(); } catch {}
@@ -1233,18 +2117,28 @@ function stopSR(){
 // ===== iOS-only mic pause for <audio> playback (duplex elsewhere) =====
 audioEl?.addEventListener("play", () => {
   talking = true;                 // flip for ALL platforms
-  stopSR();                       // hard-pause SR while speaking
+  if (USE_WEB_AUDIO_TTS) stopSR();                       // hard-pause SR while speaking
   setStatus("Speaking…");
 });
 audioEl?.addEventListener("ended", () => {
   talking = false;
+  ttsEndedAt = Date.now();                             // ✅ record end
   cooldown = true;                // small buffer after TTS everywhere
-  const cd = CONFIG.COOLDOWN_TTS || 700;
-  setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
+  const cd = getTTSCooldown();
+  setTimeout(() => { cooldown = false; }, cd);
+  ensureSRStart(0);                                    // ✅ try immediately
+});
+
+audioEl?.addEventListener("error", () => {
+  talking = false;
+  cooldown = true;
+  const cd = getTTSCooldown();
+  setTimeout(() => { cooldown = false; ensureSRStart(0); }, cd);
 });
 // ---------- Start/Stop flow ----------
 async function startFlow(){
   if (listening) return;
+  await ensureAudioContext();  // iOS: guarantee we use the unlocked context
   listening = true;
   running   = true;
 
@@ -1252,6 +2146,8 @@ async function startFlow(){
   applyModeUI();
 
   setStatus("Starting…");
+
+  
 
   try{
     const seed = await callChat({ include_seed: true });
@@ -1262,7 +2158,12 @@ async function startFlow(){
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
-
+      
+      if (seed.board && renderBoardFromJSON(seed.board)) {
+      // ok
+      } else if (studyMode) {
+        renderBoardFromText(reply);
+      }
       cancelSpeech();
       if (voiceEnabled){
         await speakInChunks(reply);
@@ -1270,6 +2171,9 @@ async function startFlow(){
       }
     } else {
       appendBubble("coach", "I had trouble starting. Try again?");
+    }
+    if (isChild() && studyMode && isGatekeepingPrompt(reply)) {
+      setTimeout(autoContinueGate, 1200);
     }
 
     setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
@@ -1295,6 +2199,8 @@ function stopFlow(){
 // Send typed message
 async function sendTypedMessage(){
   const txt = (textEl?.value || "").trim();
+  lastUserAction = Date.now();
+  nudgesSent = 0;
   if (!txt) return;
 
   if (detectVietnamese(txt) && currentLang !== "vi-VN") {
@@ -1306,7 +2212,7 @@ async function sendTypedMessage(){
       try { recognizer?.abort?.(); } catch {}
     }
   }
-
+  boardPinned = false;
   appendBubble("you", txt);
   history.push({ sender: "you", text: txt });
   textEl.value = "";
@@ -1441,9 +2347,10 @@ function injectMobileUIOnce(){
   /* Sticky control panel so buttons don't hide under Safari bar */
   #controlPanel{ position:sticky; bottom:0; z-index:10; padding-bottom:env(safe-area-inset-bottom); }
   /* Mode popover */
+  /* Popover sits just above the toolbar, anchored to controlPanel */
   #modeMenu{
-    position:fixed; left:12px; right:12px;
-    bottom:calc(120px + env(safe-area-inset-bottom));
+    position:absolute; left:12px; right:12px;
+    bottom:56px;
     background:#0b1231; border:1px solid #283056; border-radius:12px; padding:10px;
     display:none; z-index:1001; box-shadow:0 10px 24px rgba(0,0,0,.35);
   }
@@ -1453,6 +2360,7 @@ function injectMobileUIOnce(){
     height:60px; border-radius:10px; border:1px solid #283056; background:#132048; color:#e0f7fa; font-size:12px;
   }
   #modeMenu .toggle[aria-pressed="true"]{ outline:2px solid #90e0ef; }
+  #logoutBtn{ display:none !important; }
   /* Ensure last content never hides under sticky CP */
   #bottomSafeSpacer{height:calc(80px + env(safe-area-inset-bottom));}
 }
@@ -1489,7 +2397,7 @@ function injectMobileUIOnce(){
       <button id="toggleTutor"       class="toggle" aria-pressed="${tutorMode}">📘<span>Tutor</span></button>
       <button id="toggleVoice"       class="toggle" aria-pressed="${voiceEnabled}">🔊<span>Voice</span></button>
     `;
-    document.body.appendChild(pop);
+    (controlPanel || document.body).appendChild(pop);
   }
 
   // Spacer to keep bottom controls above Safari toolbar
