@@ -1,37 +1,97 @@
-// ============================================================================
-// app.js — Main Frontend Module (Firebase + Auth + Chat + SR/TTS + StudyMode)
-// ============================================================================
-// File layout: replaceable "BLOCK" sections for surgical patches.
-// Search for ===== [BLOCK X] ===== to jump to a section.
-//
-// Requires: /static/studymode.js
-// ----------------------------------------------------------------------------
+// static/app.js
+// Miss Sunny – client app (kid/teen coach UI + fast SR + TTS handoff)
+// BASELINE-PRESERVING: All IDs, handlers, and previously working logic are retained.
+/*
+iBASELINE-PRESERVING CONTRACT (Miss Sunny)
 
-// ===== [BLOCK 0] IMPORTS & FIREBASE INIT ====================================
-import {
-  initStudyMode,
-  // DOM-driven board API
-  renderBoardFromJSON, renderBoardFromText,
-  setBoardPreviewFromFile,
-  // mode state & pacing helpers
-  setEnabled as setStudyEnabled, isEnabled as isStudyEnabled,
-  setAge as setStudyAge,
-  shouldUpdateBoard, startSilenceTimer, clearSilenceTimer,
-  isGatekeepingPrompt, autoContinueGate,
-  updateBoardVisibility
-} from "./studymode.js";
+- Scope: Only fix the described bug(s) or add the described feature(s). No refactors unless explicitly requested.
+- Invariants (MUST NOT BREAK):
+  • DOM IDs, event listeners, and function signatures used by the app
+  • SpeechRecognition lifecycle (ensureSRStart/stopSR), TTS cooldown, echo-guard
+  • Study Board renderers (JSON + text), boardPinned logic, auto-continue gate
+  • Mode toggles (Study/Interpreter/Tutor) + Voice toggle behavior
+  • Inactivity auto-pause watchdog
+- Allowed edits: Inside clearly marked PATCH blocks or new functions. If edit outside is necessary, propose first.
+- Output format required:
+  1) PLAN: what will change and what will not
+  2) PATCHES: unified diffs or copy-paste blocks with PATCH tags
+  3) WHY SAFE: how invariants are preserved
+  4) REGRESSION CHECKS: how to manually verify the majors still work
+- No deletions of working code without explicit approval. Prefer additive changes or narrow replacements inside PATCH markers.
 
-// ---- Firebase (same versions you used) ----
+RESPONSE TEMPLATE REQUIRED
+- PLAN
+- PATCHES
+- WHY SAFE
+- REGRESSION CHECKS
+- ROLLBACK INSTRUCTIONS (how to revert to previous behavior)
+
+CONTEXT: (brief)
+BUG/FEATURE: (what’s wrong / what to add)
+NON-GOALS: (things we must not change)
+FILES: (exact paths allowed to change)
+CONTRACT: Use the BASELINE-PRESERVING CONTRACT.
+INVARIANTS: (paste or reference the list above)
+ACCEPTANCE CRITERIA:
+  - [ ] (behavior) still works
+  - [ ] (bug) is gone
+  - [ ] No console errors/warnings introduced
+OUTPUT: Use the RESPONSE TEMPLATE REQUIRED.
+*/
+
+/* =========================================================
+   BLOCK MAP (for quick navigation)
+   B01. Firebase imports & init
+   B02. DOM refs (camera/upload, mode buttons, board, general)
+   B03. Config constants
+   B04. Global state (modes, flags, timers)
+   B05. Inactivity auto-pause watchdog
+   B06. Platform detect & AudioContext (iOS unlock)
+   B07. iOS WebAudio TTS support (player & cooldown)
+   B08. Silence watchdog (proactive nudges)
+   B09. Small helpers (visibility, HTML escape, chat bubbles)
+   B10. Mode toggles & voice toggle
+   B11. Study Board helpers & renderers (ten-frame, shapes scene, etc.)
+   B12. Teaching renderers (images, math/LaTeX, simple shapes, poems)
+   B13. Mode application (age-based defaults & board visibility)
+   B14. Camera / File helpers (open, capture, analyze)
+   B15. Board heuristics (when to update board, silence profiles)
+   B16. Backend call wrapper (callChat)
+   B17. TTS helpers (voices, cancel, web speech, server TTS, WA path, chunking)
+   B18. Chat turn pipeline (merge memory, board, TTS)
+   B19. SpeechRecognition engine (robust lifecycle + interpreter mode)
+   B20. <audio> element hooks (duplex coordination)
+   B21. Start/Stop flow & typed message send
+   B22. Auth state wiring (sign-in/out UI + auto-start)
+   B23. Mobile UI injections & DOM ready wiring
+   B24. Final status seed
+   ========================================================= */
+
+/* ===========================
+   B01. Firebase imports & init
+   =========================== */
+
+// ✅ Firebase core
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+
+// ✅ Firebase Auth
 import {
-  getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword,
-  signOut, onAuthStateChanged
+  getAuth,
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+
+// ✅ Firebase Firestore
 import {
-  getFirestore, doc, setDoc, getDoc
+  getFirestore,
+  doc,
+  setDoc,
+  getDoc
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 
-// Your Firebase project config
+// ✅ Your Firebase project config
 const firebaseConfig = {
   apiKey: "AIzaSyAJqZ04ON-lsX2_08ET6CMUAZzxvbHsUpc",
   authDomain: "ai-life-coach-694f9.firebaseapp.com",
@@ -42,99 +102,516 @@ const firebaseConfig = {
   measurementId: "G-K75Q06YF6X"
 };
 
+// ✅ Initialize Firebase app, auth, and firestore
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
-const db   = getFirestore(app);
+const db = getFirestore(app);
 
-// ===== [BLOCK 1] DOM REFS ====================================================
-const $ = (s) => document.querySelector(s);
+/* ==================================================
+   B02. DOM refs (camera/upload, mode, board, general)
+   ================================================== */
 
-// Core UI
-const statusEl = $("#status");
-const modelEl  = $("#model");
-const logEl    = $("#log");
-const messagesEl = $("#messages");
+// Camera / Upload elements
+const cameraBtn       = document.getElementById("cameraBtn");
+const uploadBtn       = document.getElementById("uploadBtn");
+const fileInput       = document.getElementById("fileInput");
+const cameraModal     = document.getElementById("cameraModal");
+const cameraVideo     = document.getElementById("cameraVideo");
+const cameraCanvas    = document.getElementById("cameraCanvas");
+const captureBtn      = document.getElementById("captureBtn");
+const retakeBtn       = document.getElementById("retakeBtn");
+const sendSnapshotBtn = document.getElementById("sendSnapshotBtn");
+const closeCameraBtn  = document.getElementById("closeCamera");
 
-// Auth/login UI
-const emailEl = $("#email");
-const passEl  = $("#password");
-const loginBtn  = $("#loginBtn")  || $("#login");
-const signupBtn = $("#signupBtn") || $("#signup");
-let   logoutBtn = $("#logoutBtn") || $("#logout");
+// ==== PATCH[ADD_MODE_BUTTON_REFS] START ====
+// CHANGE: Only wire Study / Interpreter / Tutor, plus global Voice toggle.
+const studyBtn       = document.getElementById("studyBtn");
+const interpreterBtn = document.getElementById("interpreterBtn");
+const tutorBtn       = document.getElementById("tutorBtn");
+const voiceBtn       = document.getElementById("voiceBtn");          // NEW
+// ==== PATCH[ADD_MODE_BUTTON_REFS] END ====
+
+// ==== PATCH[BOARD_DOM_REFS] START ====
+// CHANGE: references for Study Board & preview
+const studyBoard       = document.getElementById("studyBoard");      // overlay board
+const boardContent     = document.getElementById("boardContent");
+const boardPreviewWrap = document.getElementById("boardPreviewWrap");
+const boardPreview     = document.getElementById("boardPreview");
+const avatarCanvas     = document.getElementById("avatarCanvas");
+// ==== PATCH[BOARD_DOM_REFS] END ====
+
+// ---------- Elements ----------
+const $           = (s) => document.querySelector(s);
+const logEl       = $("#log");
+const statusEl    = $("#status");
+const modelEl     = $("#model");
+const emailEl     = $("#email");
+const passEl      = $("#password");
 const signupExtra = $("#signupExtra");
 
 const firstNameEl = $("#firstName");
 const lastNameEl  = $("#lastName");
 const ageEl       = $("#age");
 const sexEl       = $("#sex");
-const langEl      = $("#language") || $("#lang");
-const authStatusEl = $("#authStatus");
+const langEl      = document.getElementById("language") || document.getElementById("lang");
 
-// Chat UI
-const sendBtn = $("#send");
-const textEl  = $("#text");
+const loginBtn  = document.getElementById("loginBtn")  || document.getElementById("login");
+const signupBtn = document.getElementById("signupBtn") || document.getElementById("signup");
+let logoutBtn   = document.getElementById("logoutBtn") || document.getElementById("logout");
+let boardPinned = false;   // keep board until the user speaks/types again
 
-// File/Camera UI
-const cameraBtn       = $("#cameraBtn");
-const uploadBtn       = $("#uploadBtn");
-const fileInput       = $("#fileInput");
-const cameraModal     = $("#cameraModal");
-const cameraVideo     = $("#cameraVideo");
-const cameraCanvas    = $("#cameraCanvas");
-const captureBtn      = $("#captureBtn");
-const retakeBtn       = $("#retakeBtn");
-const sendSnapshotBtn = $("#sendSnapshotBtn");
-const closeCameraBtn  = $("#closeCamera");
+const sendBtn     = $("#send");
+const textEl      = $("#text");
 
-// Audio
-const audioEl  = $("#ttsAudio");
-const voiceBtn = $("#voiceBtn"); // NEW: global voice toggle
+const audioEl      = $("#ttsAudio");
+const authStatusEl = document.getElementById("authStatus");
+const controlPanel = document.getElementById("controlPanel"); // NEW
+const ECHO_WINDOW_MS = 900; // was 1600
 
-// Study board DOM (owned by StudyMode module)
-const studyBoard       = $("#studyBoard");
-const boardContent     = $("#boardContent");
-const boardPreviewWrap = $("#boardPreviewWrap");
-const boardPreview     = $("#boardPreview");
-const avatarCanvas     = $("#avatarCanvas");
-const studyBtn         = $("#studyBtn");
+/* =====================
+   B03. Config constants
+   ===================== */
 
-const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
-// ===== [BLOCK 2] GLOBAL STATE =================================================
 const CONFIG = {
-  ECHO_WINDOW_MS : 450,   // desktop echo window after/before TTS end
-  SR_RESTART_MS  : 60,
-  SR_INTERIM_DEBOUNCE_MS: 300, // NEW: send speech ~300ms after last interim
+  SILENCE_HOLD : 350,
+  MAX_UTT      : 5000,
+  MIN_TALK     : 300,
+  TIMESLICE    : 200,
+  COOLDOWN_TTS : 700 // ==== PATCH[TTS_COOLDOWN_700] ====
 };
 
-let userProfile = {};      // Firestore user document
-let history     = [];      // chat history (objects: {sender,text})
-let lastCoach   = "";      // last assistant message (for echo guard)
+const AUDIO_DEBUG = false;
 
+/* =================
+   B04. Global state
+   ================= */
+
+let userProfile = {}; 
+let studyMode = false;
+let interpreterMode = false;
+let tutorMode = false;
 let currentUid  = null;
+let listening   = false;
+let talking     = false;
+let cooldown    = false;
+let history     = [];
+let lastCoach   = "";
+let running     = false;
 let currentLang = (langEl?.value || "en-US");
 
-let listening = false;     // SR state (desired)
-let talking   = false;     // TTS currently speaking
-let cooldown  = false;     // small buffer after TTS
-let voiceEnabled = true;   // global voice toggle
-let boardPinned = false;   // keep board until user acts
-
-// Inactivity pause
+// ==== INACTIVITY AUTO-PAUSE (2 min) ====
 let lastUserAction = Date.now();
-["click","keydown","touchstart","pointerdown","focus"].forEach(ev =>
+
+/* =============================
+   B05. Inactivity auto-pause UI
+   ============================= */
+
+// Count real user gestures as “activity”
+['click','keydown','touchstart','pointerdown','focus'].forEach(ev =>
   window.addEventListener(ev, () => { lastUserAction = Date.now(); }, { passive: true })
 );
-// ===== [BLOCK 3] UI HELPERS ===================================================
-function setStatus(s){ if (statusEl) statusEl.textContent = s || ""; }
+
+// When tab becomes visible again, reset the timer
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) lastUserAction = Date.now();
+});
+
+// Check every 15s; pause only if we’re actively “listening” and not speaking
+const INACTIVITY_MS   = 2 * 60 * 1000;  // 2 minutes
+const INACTIVITY_TICK = 15000;          // 15 seconds
+setInterval(() => {
+  if (listening && !talking && (Date.now() - lastUserAction) > INACTIVITY_MS) {
+    stopFlow();
+    setStatus("Paused for inactivity");
+  }
+}, INACTIVITY_TICK);
+
+// ==== PATCH[MODE_STATE] START ====
+// CHANGE: mode-aware UI + voice toggle defaults
+let currentAge = Number(ageEl?.value || 18);
+let voiceEnabled = true;          // global voice state (all modes)
+let userToggledVoice = false;     // track manual override to not clobber later
+
+function needsAssessment() {
+  const a = Number(userProfile.age ?? ageEl?.value ?? 18);
+  const needed = a < 13 && !userProfile.assessed_v1;
+  console.debug("[needsAssessment]", {
+    age: a,
+    assessed_v1: !!userProfile.assessed_v1,
+    result: needed
+  });
+  return needed;
+}
+
+// ==== PATCH[MODE_STATE] END ====
+const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
+
+/* ==========================================================
+   B06. Platform detection & AudioContext unlock (iOS Safari)
+   ========================================================== */
+
+// === PATCH: AUDIO_INIT_IOS (WHAT: One-time WebAudio unlock on iOS; WHY: iOS blocks audio until a user gesture) ===
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+               (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+
+let audioCtx = null, ttsGain = null, ttsSource = null;
+
+async function ensureAudioContext() {
+  if (!IS_IOS) return true;
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: "interactive" });
+    ttsGain = audioCtx.createGain();
+    ttsGain.connect(audioCtx.destination);
+    ttsGain.gain.value = 1.0;
+    window.__SUNNY_AC__ = audioCtx;
+  }
+  if (audioCtx.state !== "running") {
+    // 10ms silent beep to "unlock" output
+    const osc = audioCtx.createOscillator();
+    osc.connect(ttsGain);
+    osc.start();
+    osc.stop(audioCtx.currentTime + 0.01);
+    osc.onended = () => { try { osc.disconnect(); } catch {} };
+    await audioCtx.resume();
+  }
+  return audioCtx?.state === "running";
+}
+
+// Unlock on the first gesture
+["pointerdown","touchstart","click","keydown"].forEach(ev => {
+  window.addEventListener(ev, () => { ensureAudioContext(); }, { once:true, passive:true });
+});
+
+/* ===============================================
+   B07. iOS WebAudio TTS support (player & cooldown)
+   =============================================== */
+
+// ==== SAFE iOS WebAudio TTS (doesn't touch desktop/Android) ====
+// Use WebAudio for TTS on iOS to prevent audio route flips (speaker <-> mic)
+const USE_WEB_AUDIO_TTS = IS_IOS; // set to false to disable quickly
+
+let waSource = null;    // current BufferSource if using WebAudio
+let ttsStartedAt = 0;   // desktop echo guard window
+let ttsEndedAt = 0;     // mark precise end for echo window
+
+// Platform-aware TTS cooldown
+const IOS_COOLDOWN_MS = 350;   // enough to avoid iOS self-hear
+const DESKTOP_COOLDOWN_MS = 100; // snappy desktop restart
+
+function getTTSCooldown() {
+  return USE_WEB_AUDIO_TTS ? IOS_COOLDOWN_MS : DESKTOP_COOLDOWN_MS;
+}
+
+// iOS-only WebAudio player for MP3 bytes (ArrayBuffer/Uint8Array/Blob).
+async function playTTS_iOS(mp3Bytes, fallbackText = "") {
+  if (!(await ensureAudioContext())) {
+    setStatus("Tap anywhere to enable sound");
+    return;
+  }
+
+  // Normalize to ArrayBuffer
+  let arrBuf;
+  if (mp3Bytes instanceof ArrayBuffer) {
+    arrBuf = mp3Bytes.slice(0);
+  } else if (mp3Bytes instanceof Uint8Array) {
+    arrBuf = mp3Bytes.buffer.slice(mp3Bytes.byteOffset, mp3Bytes.byteOffset + mp3Bytes.byteLength);
+  } else if (mp3Bytes instanceof Blob) {
+    arrBuf = await mp3Bytes.arrayBuffer();
+  } else {
+    console.warn("[playTTS_iOS] Unsupported mp3Bytes:", typeof mp3Bytes);
+    return;
+  }
+
+  // Cancel any older source
+  if (ttsSource) {
+    try { ttsSource.onended = null; } catch {}
+    try { ttsSource.stop(0); } catch {}
+    try { ttsSource.disconnect(); } catch {}
+    ttsSource = null;
+  }
+
+  const myToken = ++ttsToken;
+
+  try {
+    // Safari-safe decode
+    let buf;
+    try {
+      buf = await audioCtx.decodeAudioData(arrBuf.slice(0));
+    } catch {
+      buf = await new Promise((res, rej) => audioCtx.decodeAudioData(arrBuf.slice(0), res, rej));
+    }
+    if (ttsToken !== myToken) return;
+
+    ttsSource = audioCtx.createBufferSource();
+    ttsSource.buffer = buf;
+    ttsSource.connect(ttsGain);
+
+    beginTTS();                  // talking=true, stopSR(), echo-guard timestamp
+    ttsSource.start(0);
+
+    // ---- Watchdog in case 'onended' never fires on iOS ----
+    const est = Math.max(15000, Math.round((ttsSource.buffer?.duration || 0) * 1000) + 800);
+    let done = false;
+    const endNow = () => {
+      if (done) return;
+      done = true;
+      try { ttsSource && (ttsSource.onended = null); } catch {}
+      try { ttsSource && ttsSource.disconnect(); } catch {}
+      ttsSource = null;
+      if (ttsToken === myToken) finishTTS();  // cooldown + SR resume
+    };
+    const safety = setTimeout(endNow, est);
+
+    ttsSource.onended = () => {
+      clearTimeout(safety);
+      endNow();
+    };
+  } catch (e) {
+    console.warn("[iOS] decode/play failed → Web Speech fallback:", e);
+    try { await speakWeb(fallbackText || " "); } catch {}
+  }
+}
+
+/* ====================================
+   B08. Silence watchdog (proactive T&L)
+   ==================================== */
+
+// --- Silence watchdog (global) ---
+let silenceTimer = null;
+const SILENCE_MS = 30000;                 // from 7000 → 30s
+const MAX_NUDGES = 2;
+let nudgesSent = 0;
+
+function clearSilenceTimer() {
+  if (silenceTimer) {
+    clearTimeout(silenceTimer);
+    silenceTimer = null;
+  }
+}
+
+// replace startSilenceTimer():
+async function startSilenceTimer() {
+  clearSilenceTimer();
+  if (!voiceEnabled) return;
+
+  const { ms, max } = getSilenceProfile();
+  silenceTimer = setTimeout(async () => {
+    try {
+      if (!listening || talking || document.hidden || nudgesSent >= max) return;
+
+      // Kid mode adaptivity
+      if (isChild() && studyMode) {
+        if (childFlow.phase === "explaining") { startSilenceTimer(); return; }
+        if (childFlow.awaiting) {
+          const prompt = "Your turn—what do you think?";
+          appendBubble("coach", prompt);
+          history.push({ sender: "coach", text: prompt });
+          lastCoach = prompt;
+          nudgesSent++;
+          if (voiceEnabled) await speakInChunks(prompt);
+          startSilenceTimer();
+          return;
+        }
+      }
+
+      // Normal proactive nudge
+      const data = await callChat({ user_text: "", include_seed: false, no_reply: true, source: "nudge_proactive" });
+      const reply = (data.reply ?? data.text ?? "").trim();
+      if (!reply) return;
+
+      appendBubble("coach", reply);
+      history.push({ sender: "coach", text: reply });
+      lastCoach = reply;
+      if ((data.board && renderBoardFromJSON(data.board)) || shouldUpdateBoard("", reply)) {
+        if (!data.board) renderBoardFromText(reply);
+      }
+
+      nudgesSent++;
+      if (voiceEnabled){
+       await speakInChunks(reply);
+       startSilenceTimer();
+      }
+
+    } catch {}
+  }, ms);
+}
+// pause cost when tab not visible / leaving page
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { stopFlow(); } else if (!listening && voiceEnabled) { /* optional: require a tap */ }
+});
+window.addEventListener("beforeunload", () => { try { stopFlow(); } catch {} });
+
+// ---- iOS audio unlock + WebAudio resume ----
+let iosAudioPrimed = false;
+async function warmupIOSAudio() {
+  if (iosAudioPrimed) return;
+  try {
+    if (audioEl) {
+      audioEl.setAttribute?.("playsinline", "");
+      audioEl.preload = "auto";
+      audioEl.muted = false;
+      audioEl.volume = 1.0;
+    }
+
+    await ensureAudioContext();
+
+    // Use the SAME unlocked context created by ensureAudioContext()
+    const ACx = audioCtx || window.__SUNNY_AC__;
+    if (!ACx) {
+      console.warn("[iOS] No unlocked AudioContext yet");
+      return;
+    }
+
+    // brief silent buffer to keep route open
+    const frames = Math.max(1, Math.floor(ACx.sampleRate * 0.2));
+    const buf = ACx.createBuffer(1, frames, ACx.sampleRate);
+    const src = ACx.createBufferSource();
+    src.buffer = buf;
+    src.connect(ACx.destination);
+    try { src.start(0); } catch {}
+    src.onended = () => { try { src.disconnect(); } catch {} };
+
+    // tiny <audio> prime to satisfy media policy on some iOS versions
+    if (audioEl) {
+      const SILENCE_MP3 = "data:audio/mpeg;base64,//uQZAAAAAAAAAAAAAAAAAAAAAAAAD/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wAARCABkAGQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAGgAAAA";
+      const prev = audioEl.src;
+      audioEl.muted = true;
+      audioEl.src = SILENCE_MP3;
+      try { await audioEl.play(); } catch {}
+      try { audioEl.pause(); } catch {}
+      audioEl.currentTime = 0;
+      audioEl.src = prev || "";
+      audioEl.muted = false;
+    }
+
+    iosAudioPrimed = true;
+  } catch (e) {
+    console.warn("[iOS] warmup failed (will still try to speak later):", e);
+  }
+}
+
+/* ======================================
+   B09. Small helpers & message rendering
+   ====================================== */
+function learnerKey() {
+  const first = (firstNameEl?.value || "anon").trim().toLowerCase();
+  const age   = Number(ageEl?.value || 0);
+  return `${first || "anon"}_${age || 0}`;
+}
+
+// ==== PATCH[AUTH_GUARDS_FIRESTORE] START ====
+
+// Load the learner profile ONLY if the caller is the signed-in user.
+// Falls back to an in-memory default profile when not signed in or blocked by rules.
+async function loadLearnerProfile(uid) {
+  const authUid = auth.currentUser?.uid || null;
+
+  if (!uid || !authUid || uid !== authUid) {
+    console.warn("[profile] Skipping load — not signed in or UID mismatch", { uid, authUid });
+    userProfile = {
+      age: Number(ageEl?.value || 0),
+      assessed_v1: false,
+      mastery: {},
+      goals: [],
+      prefs: {}
+    };
+    return;
+  }
+
+  try {
+    const key = learnerKey();
+    const ref = doc(db, "users", uid, "learners", key);
+    const snap = await getDoc(ref);
+
+    userProfile = snap.exists()
+      ? snap.data()
+      : { age: Number(ageEl?.value || 0), assessed_v1: false, mastery: {}, goals: [], prefs: {} };
+
+    console.debug("[profile] Loaded", { path: `users/${uid}/learners/${key}`, exists: snap.exists() });
+  } catch (e) {
+    // Most common: permission-denied when rules don’t allow this user
+    console.error("[profile] getDoc failed", { code: e?.code, message: e?.message, uid: authUid });
+    if (e?.code === "permission-denied") {
+      setStatus("Can’t load profile (permissions). Check Firestore rules.");
+    }
+    // fall back to a safe in-memory profile
+    userProfile = {
+      age: Number(ageEl?.value || 0),
+      assessed_v1: false,
+      mastery: {},
+      goals: [],
+      prefs: {}
+    };
+  }
+}
+
+// Save the learner profile ONLY if signed in; no-op otherwise.
+// Logs permission issues but does not crash the app.
+async function saveLearnerProfile() {
+  const uid = auth.currentUser?.uid || null;
+  if (!uid) {
+    console.warn("[profile] Skipping save — no signed-in user");
+    return;
+  }
+  try {
+    const key = learnerKey();
+    await setDoc(doc(db, "users", uid, "learners", key), userProfile, { merge: true });
+    console.debug("[profile] Saved", { path: `users/${uid}/learners/${key}` });
+  } catch (e) {
+    console.error("[profile] setDoc failed", { code: e?.code, message: e?.message });
+    if (e?.code === "permission-denied") {
+      setStatus("Can’t save profile (permissions). Check Firestore rules.");
+    }
+  }
+}
+
+// ==== PATCH[AUTH_GUARDS_FIRESTORE] END ====
+
+// userProfile.mastery = {
+//   "<topic-slug>": { seen: 3, correct_streak: 2, mastered: true, last: 1712345678901 }
+// }
+function slugTopic(s="") {
+  return String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+function currentTopicFromBoard(board, reply) {
+  if (board?.title) return slugTopic(board.title);
+  const m = String(reply || "").match(/\b(addition to 10|counting to 20|phonics|letter sounds|shapes|fractions|cvc words?)\b/i);
+  return m ? slugTopic(m[0]) : null;
+}
+
+function updateMastery(topic, outcome) {
+  if (!topic) return;
+  const m = userProfile.mastery || {};
+  const entry = m[topic] || { seen: 0, correct_streak: 0, mastered: false, last: 0 };
+  entry.seen += 1;
+  entry.last = Date.now();
+  if (outcome === "correct") entry.correct_streak += 1;
+  if (outcome === "wrong")   entry.correct_streak  = 0;
+  entry.mastered = entry.mastered || (entry.correct_streak >= 2); // 2-in-a-row => mastered
+  m[topic] = entry;
+  userProfile.mastery = m;
+  saveLearnerProfile().catch(()=>{});
+}
+
+// ---------- Helpers ----------
+function isVisible(el) {
+  if (!el) return false;
+  const s = window.getComputedStyle(el);
+  return s.display !== "none" && s.visibility !== "hidden" && s.opacity !== "0";
+}
 
 function escapeHtml(s) {
   return String(s ?? "")
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;");
 }
 
-function appendBubble(sender, text){
-  let container = document.getElementById("messages") || logEl;
+// ==== REPLACED: APPEND_BUBBLE picks a visible container ====
+function appendBubble(sender, text) {
+  let container = document.getElementById("messages");
+  if (!container || container.offsetParent === null) container = logEl;
   const div = document.createElement("div");
   div.className = `bubble ${sender === "you" ? "you" : "coach"}`;
   div.innerHTML = `<b>${sender === "you" ? "You" : "Sunny"}:</b> ${escapeHtml(text)}`;
@@ -142,35 +619,1768 @@ function appendBubble(sender, text){
   container.scrollTop = container.scrollHeight;
 }
 
-function addToHistory(entry){
-  history.push(entry);
+/* ===========================================
+   B10. Mode toggles (Study/Interpreter/Tutor)
+        + Voice toggle and board visibility
+   =========================================== */
+
+// ==== PATCH[MODE_TOGGLE_HANDLERS] START ====
+// CHANGE: Minimal toggle UX; no layout changes.
+
+function updateBoardVisibility(){
+  const onMobile = MOBILE_MQ.matches;
+  if (onMobile) {
+    showBoard(!!studyMode);
+  } else {
+    if (isChild())   showBoard(!!studyMode);
+    else             showBoard(true);
+  }
+}
+MOBILE_MQ.addEventListener?.("change", updateBoardVisibility);
+
+function toggleBtn(btn, onLabel, offLabel, flag) {
+  if (!btn) return flag;
+  flag = !flag;
+  btn.textContent = flag ? onLabel : offLabel;
+  btn.setAttribute("aria-pressed", flag ? "true" : "false");
+  return flag;
 }
 
-function setLastCoachText(txt){ lastCoach = txt; }
+studyBtn?.addEventListener("click", () => {
+  const prev = studyMode;                           // ← get old value
+  studyMode = toggleBtn(studyBtn, "Study: ON", "Study", studyMode);
+  updateBoardVisibility();
+  if (isChild()) showBoard(studyMode);
+  const wasOn = studyMode;
+// ...toggle...
+if (!prev && studyMode && lastCoach) {
+  renderBoardFromText(lastCoach);
+}
+});
 
-function getState(){
-  return { listening, talking, voiceEnabled };
+interpreterBtn?.addEventListener("click", () => {
+  interpreterMode = toggleBtn(interpreterBtn, "Interpreter: ON", "Interpreter", interpreterMode);
+});
+
+tutorBtn?.addEventListener("click", () => {
+  tutorMode = toggleBtn(tutorBtn, "Tutor: ON", "Tutor", tutorMode);
+});
+
+voiceBtn?.addEventListener("click", () => {
+  userToggledVoice = true;
+  setVoiceEnabled(!voiceEnabled);
+});
+// ==== PATCH[MODE_TOGGLE_HANDLERS] END ====
+
+
+function setStatus(s) { if (statusEl) statusEl.textContent = s; }
+function sleep(ms){ return new Promise(r=>setTimeout(r, ms)); }
+
+/* =================================================================
+   B11. Study Board helpers & renderers (ten-frame, scenes, spelling)
+   ================================================================= */
+
+// ==== PATCH[BOARD_SNAPSHOT_TOOLBAR_HISTORY] START ====
+// Snapshots, Toolbar, and History panel for Study Board
+
+function snapshotBoardIfAny(label = "") {
+  if (!boardContent) return;
+  const html = (boardContent.innerHTML || "").trim();
+  if (!html) return;
+  const wrap = document.createElement("div");
+  wrap.innerHTML = html;
+  const title = label || (window.__CURRENT_TOPIC__ ? window.__CURRENT_TOPIC__.replace(/-/g, " ") : "Board Snapshot");
+  recordLessonSection(title, wrap);
 }
 
-// ===== [BLOCK 4] NETWORK: CALL CHAT BACKEND ================================
+function clearBoardOnly() {
+  if (!boardContent) return;
+  boardContent.innerHTML = "";
+  if (boardPreviewWrap) { boardPreviewWrap.style.display = "none"; }
+  if (boardPreview) { boardPreview.removeAttribute("src"); }
+  boardPinned = false;
+}
+
+function exportAllSectionsPDF() {
+  try {
+    const w = window.open("", "_blank", "noopener");
+    if (!w) { alert("Popup blocked — allow popups to save PDF."); return; }
+    const items = Array.isArray(__lessonLog) ? __lessonLog.slice() : [];
+    const blocks = items.map(sec => {
+      const when = new Date(sec.ts || Date.now()).toLocaleString();
+      const h    = String(sec.title || "Lesson");
+      const html = String(sec.html || "");
+      return `<section style="page-break-inside:avoid;margin:0 0 24px">
+        <h2 style="font:600 18px system-ui;margin:0 0 8px">${escapeHtml(h)}</h2>
+        <div style="font:14px system-ui;color:#000">${html}</div>
+        <div style="font:12px system-ui;color:#666;margin-top:6px">${escapeHtml(when)}</div>
+      </section>`;
+    }).join("\n");
+
+    const full = `
+      <html><head><title>Sunny Lesson (Session)</title>
+      <style>
+        @media print{@page{margin:14mm}}
+        body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:24px;background:#fff;color:#000}
+        h1{font-size:20px;margin:0 0 12px}
+        h2{font-size:18px}
+        svg{max-width:100%}
+        .muted{color:#666;font-size:12px}
+      </style></head>
+      <body>
+        <h1>Sunny Lesson – Session Log</h1>
+        <div class="muted">${items.length} section(s)</div>
+        ${blocks || "<p>(No sections saved yet.)</p>"}
+      </body></html>`;
+    w.document.open(); w.document.write(full); w.document.close();
+    try { w.focus(); } catch {}
+    try { w.print(); } catch {}
+  } catch (e) {
+    console.warn("Export all PDF failed:", e);
+  }
+}
+
+function ensureBoardToolbar() {
+  if (!studyBoard) return;
+  let tb = document.getElementById("boardTopToolbar");
+  if (tb) return;
+
+  tb = document.createElement("div");
+  tb.id = "boardTopToolbar";
+  tb.style.cssText = "display:flex;gap:8px;align-items:center;margin:8px 0 10px;flex-wrap:wrap";
+  tb.innerHTML = `
+    <button class="btn" id="btnBoardSavePdf">Save PDF</button>
+    <button class="btn" id="btnBoardSaveAll">Save ALL (PDF)</button>
+    <button class="btn" id="btnBoardHistory">History</button>
+    <button class="btn" id="btnBoardClear">Clear</button>
+  `;
+  // Insert toolbar above the board content
+  if (boardContent && boardContent.parentNode) {
+    boardContent.parentNode.insertBefore(tb, boardContent);
+  } else {
+    studyBoard.appendChild(tb);
+  }
+
+  document.getElementById("btnBoardSavePdf")?.addEventListener("click", exportBoardToPDF);
+  document.getElementById("btnBoardSaveAll")?.addEventListener("click", exportAllSectionsPDF);
+  document.getElementById("btnBoardClear")?.addEventListener("click", () => { snapshotBoardIfAny("Before Clear"); clearBoardOnly(); });
+  document.getElementById("btnBoardHistory")?.addEventListener("click", toggleHistoryPanel);
+}
+
+function toggleHistoryPanel() {
+  const existing = document.getElementById("lessonHistoryModal");
+  if (existing) { existing.remove(); return; }
+
+  const modal = document.createElement("div");
+  modal.id = "lessonHistoryModal";
+  modal.style.cssText = `
+    position:fixed; inset:0; background:rgba(0,0,0,0.45); z-index:9999;
+    display:flex; align-items:center; justify-content:center; padding:20px;
+  `;
+  const box = document.createElement("div");
+  box.style.cssText = "max-width:840px; width:96%; max-height:80vh; overflow:auto; background:#0b1231; border:1px solid #283056; border-radius:12px; padding:14px";
+
+  const hdr = document.createElement("div");
+  hdr.style.cssText = "display:flex;align-items:center;justify-content:space-between;margin:0 0 10px";
+  hdr.innerHTML = `<div style="font-weight:700">Lesson History</div>
+    <div style="display:flex;gap:8px">
+      <button class="btn" id="btnHistExportAll">Save ALL (PDF)</button>
+      <button class="btn" id="btnHistClose">Close</button>
+    </div>`;
+  box.appendChild(hdr);
+
+  const list = document.createElement("div");
+  list.style.cssText = "display:grid;grid-template-columns:1fr;gap:10px";
+  const items = Array.isArray(__lessonLog) ? __lessonLog.slice().reverse() : [];
+  if (!items.length) {
+    list.innerHTML = `<div style="opacity:.8">No saved sections yet.</div>`;
+  } else {
+    items.forEach((sec, idx) => {
+      const card = document.createElement("div");
+      card.style.cssText = "background:#0f1d46;border:1px solid #283056;border-radius:10px;padding:10px";
+      const when = new Date(sec.ts || Date.now()).toLocaleString();
+      card.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div><div style="font-weight:600">${escapeHtml(sec.title || "Lesson")}</div>
+          <div style="font-size:12px;opacity:.8">${escapeHtml(when)}</div></div>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-small view">View</button>
+            <button class="btn btn-small insert">Insert to Board</button>
+          </div>
+        </div>
+      `;
+      const preview = document.createElement("div");
+      preview.style.cssText = "margin-top:8px;max-height:200px;overflow:auto;background:#0b1231;border:1px solid #283056;border-radius:8px;padding:8px";
+      preview.innerHTML = String(sec.html || "");
+      card.appendChild(preview);
+
+      card.querySelector(".view")?.addEventListener("click", () => {
+        const sub = window.open("", "_blank", "noopener,width=900,height=700");
+        if (!sub) return;
+        sub.document.open();
+        sub.document.write(`<html><head><title>${escapeHtml(sec.title||"Lesson")}</title></head><body>${sec.html||""}</body></html>`);
+        sub.document.close();
+      });
+
+      card.querySelector(".insert")?.addEventListener("click", () => {
+        if (!boardContent) return;
+        snapshotBoardIfAny("Before Restore");
+        boardContent.innerHTML = String(sec.html || "");
+        modal.remove();
+      });
+
+      list.appendChild(card);
+    });
+  }
+  box.appendChild(list);
+  modal.appendChild(box);
+  modal.addEventListener("click", (e) => { if (e.target === modal) modal.remove(); });
+  modal.querySelector("#btnHistClose")?.addEventListener("click", () => modal.remove());
+  modal.querySelector("#btnHistExportAll")?.addEventListener("click", exportAllSectionsPDF);
+  document.body.appendChild(modal);
+}
+// ==== PATCH[BOARD_SNAPSHOT_TOOLBAR_HISTORY] END ====
+
+function resetConversationState() {
+  history = [];
+  lastCoach = "";
+  boardPinned = false;
+  try { localStorage.removeItem("sunny.lesson.log"); } catch {}
+  if (boardContent) boardContent.innerHTML = "";
+  if (boardPreviewWrap) { boardPreviewWrap.style.display = "none"; }
+  if (boardPreview) { boardPreview.removeAttribute("src"); }
+}
+
+// Steps and Quiz renderers ===
+function renderSteps(items=[], title="Steps"){
+  const wrap = document.createElement("div");
+  const h = document.createElement("div");
+  h.textContent = title;
+  h.style.fontWeight = "600";
+  h.style.margin = "0 0 8px";
+  wrap.appendChild(h);
+
+  const ol = document.createElement("ol");
+  ol.style.margin = "0"; ol.style.paddingLeft = "18px";
+  (items||[]).forEach(s => { const li=document.createElement("li"); li.textContent=String(s); ol.appendChild(li); });
+  wrap.appendChild(ol);
+  return wrap;
+}
+
+function renderQuizCard(quiz){
+  // quiz: { question, choices:[...], answerIndex, rationale }
+  const card = document.createElement("div");
+  card.style.cssText = "background:#0b1231;border:1px solid #283056;border-radius:10px;padding:12px;";
+
+  const q = document.createElement("div");
+  q.textContent = String(quiz.question || "Question");
+  q.style.fontWeight = "600";
+  q.style.marginBottom = "8px";
+  card.appendChild(q);
+
+  const list = document.createElement("div");
+  (quiz.choices || []).forEach((c, idx)=>{
+    const b = document.createElement("button");
+    b.className = "btn";
+    b.style.margin = "4px 6px 4px 0";
+    b.textContent = c;
+    b.addEventListener("click", async ()=>{
+      const correct = (idx === (quiz.answerIndex|0));
+      // after const correct = (idx === (quiz.answerIndex|0));
+try {
+  const topic = window.__CURRENT_TOPIC__ || currentTopicFromBoard({ title: quiz?.question }, null);
+  if (isChild() && studyMode) updateMastery(topic, correct ? "correct" : "wrong");
+} catch {}
+      const fb = document.createElement("div");
+      fb.style.marginTop = "8px";
+      fb.textContent = correct ? "✅ Correct! Great job." : "❌ Not quite. Let's review…";
+      card.appendChild(fb);
+      if (!correct && quiz.rationale) {
+        const r = document.createElement("div");
+        r.style.marginTop = "6px";
+        r.textContent = quiz.rationale;
+        card.appendChild(r);
+      }
+      if (voiceEnabled) {
+        const say = correct ? "Great job! That's correct." : "Almost. Let me show you how on the board.";
+        try { await speakInChunks(say); } catch {}
+      }
+    }, { once:true });
+    list.appendChild(b);
+  });
+  card.appendChild(list);
+  return card;
+}
+function renderTenFrame(data = {}) {
+  const { count = 0, second_count = 0, title } = data;
+  const svgNS = "http://www.w3.org/2000/svg";
+  const W = 420, H = 160, PAD = 24;
+  const cols = 5, rows = 2;
+  const cw = (W - PAD*2) / cols, ch = (H - PAD*2) / rows;
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  svg.style.background = "#0f1d46";
+  svg.style.border = "1px solid #283056";
+  svg.style.borderRadius = "8px";
+
+  // grid boxes
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const rect = document.createElementNS(svgNS, "rect");
+      rect.setAttribute("x", PAD + c*cw);
+      rect.setAttribute("y", PAD + r*ch);
+      rect.setAttribute("width", cw);
+      rect.setAttribute("height", ch);
+      rect.setAttribute("fill", "none");
+      rect.setAttribute("stroke", "var(--border)");
+      rect.setAttribute("stroke-width", "2");
+      svg.appendChild(rect);
+    }
+  }
+
+  // dots
+  const putDot = (i, color) => {
+    const r = Math.floor(i / cols);
+    const c = i % cols;
+    const cx = PAD + c*cw + cw/2;
+    const cy = PAD + r*ch + ch/2;
+    const circle = document.createElementNS(svgNS, "circle");
+    circle.setAttribute("cx", cx);
+    circle.setAttribute("cy", cy);
+    circle.setAttribute("r", Math.min(cw, ch) * 0.22);
+    circle.setAttribute("fill", color);
+    svg.appendChild(circle);
+  };
+
+  const a = Math.max(0, Math.min(10, Number(count) || 0));
+  const b = Math.max(0, Math.min(10 - a, Number(second_count) || 0));
+  for (let i = 0; i < a; i++) putDot(i, "#90e0ef");     // first amount
+  for (let i = a; i < a + b; i++) putDot(i, "#f8c555"); // second amount
+
+  return svg;
+}
+
+// ===== Generic shapes scene (multi-part drawings & labels) ====================
+function renderShapesScene(spec = {}) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const W = Number(spec.width ?? 420);
+  const H = Number(spec.height ?? 240);
+  const norm = (v, axis) => {
+    const n = Number(v);
+    return isFinite(n) ? (n <= 1 ? (axis === "x" ? W : H) * n : n) : 0;
+  };
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  svg.style.background = spec.bg || "#0f1d46";
+  svg.style.border = "1px solid #283056";
+  svg.style.borderRadius = "8px";
+
+  if (spec.grid) {
+    const step = Number(spec.grid.step ?? 20);
+    const color = spec.grid.color || "#18224f";
+    for (let x = 0; x <= W; x += step) {
+      const l = document.createElementNS(svgNS, "line");
+      l.setAttribute("x1", x); l.setAttribute("x2", x);
+      l.setAttribute("y1", 0); l.setAttribute("y2", H);
+      l.setAttribute("stroke", color); l.setAttribute("stroke-width", "1");
+      svg.appendChild(l);
+    }
+    for (let y = 0; y <= H; y += step) {
+      const l = document.createElementNS(svgNS, "line");
+      l.setAttribute("x1", 0); l.setAttribute("x2", W);
+      l.setAttribute("y1", y); l.setAttribute("y2", y);
+      l.setAttribute("stroke", color); l.setAttribute("stroke-width", "1");
+      svg.appendChild(l);
+    }
+  }
+
+  const shapes = Array.isArray(spec.shapes) ? spec.shapes : [];
+  const strokeDefault = spec.stroke || "var(--border)";
+  const fillDefault   = spec.fill   || "none";
+  const styleEl = (el, s = {}) => {
+    el.setAttribute("stroke", s.stroke || strokeDefault);
+    el.setAttribute("stroke-width", s.strokeWidth ?? s["stroke-width"] ?? 3);
+    el.setAttribute("fill", s.fill ?? fillDefault);
+    if (s.dash) el.setAttribute("stroke-dasharray", s.dash);
+    if (s.opacity != null) el.setAttribute("opacity", s.opacity);
+    return el;
+  };
+
+  for (const s of shapes) {
+    const t = String(s.type || "").toLowerCase();
+    let el = null;
+
+    if (t === "circle") {
+      el = document.createElementNS(svgNS, "circle");
+      el.setAttribute("cx", norm(s.cx ?? s.x ?? 0.5, "x"));
+      el.setAttribute("cy", norm(s.cy ?? s.y ?? 0.5, "y"));
+      el.setAttribute("r",  norm(s.r  ?? s.radius ?? 40, "x"));
+      styleEl(el, s);
+
+    } else if (t === "ellipse") {
+      el = document.createElementNS(svgNS, "ellipse");
+      el.setAttribute("cx", norm(s.cx ?? 0.5, "x"));
+      el.setAttribute("cy", norm(s.cy ?? 0.5, "y"));
+      el.setAttribute("rx", norm(s.rx ?? 40, "x"));
+      el.setAttribute("ry", norm(s.ry ?? 24, "y"));
+      styleEl(el, s);
+
+    } else if (t === "rect" || t === "rectangle" || t === "square") {
+      el = document.createElementNS(svgNS, "rect");
+      const w = norm(s.w ?? s.width  ?? 80, "x");
+      const h = norm(s.h ?? s.height ?? 60, "y");
+      let x   = norm(s.x ?? 0.5, "x");
+      let y   = norm(s.y ?? 0.5, "y");
+      if (s.anchor === "center") { x -= w/2; y -= h/2; }
+      el.setAttribute("x", x); el.setAttribute("y", y);
+      el.setAttribute("width", w); el.setAttribute("height", h);
+      if (s.rx) el.setAttribute("rx", s.rx);
+      styleEl(el, s);
+
+    } else if (t === "line") {
+      el = document.createElementNS(svgNS, "line");
+      el.setAttribute("x1", norm(s.x1, "x")); el.setAttribute("y1", norm(s.y1, "y"));
+      el.setAttribute("x2", norm(s.x2, "x")); el.setAttribute("y2", norm(s.y2, "y"));
+      styleEl(el, s);
+
+    } else if (t === "arc") {
+      const cx = norm(s.cx ?? 0.5, "x"), cy = norm(s.cy ?? 0.5, "y");
+      const r  = norm(s.r  ?? 40, "x");
+      const a0 = (Number(s.startAngle) || 0)   * Math.PI/180;
+      const a1 = (Number(s.endAngle)   || 180) * Math.PI/180;
+      const large = Math.abs(a1 - a0) > Math.PI ? 1 : 0;
+      const sweep = a1 > a0 ? 1 : 0;
+      const x0 = cx + r * Math.cos(a0), y0 = cy + r * Math.sin(a0);
+      const x1 = cx + r * Math.cos(a1), y1 = cy + r * Math.sin(a1);
+      el = document.createElementNS(svgNS, "path");
+      el.setAttribute("d", `M ${x0} ${y0} A ${r} ${r} 0 ${large} ${sweep} ${x1} ${y1}`);
+      styleEl(el, s);
+      el.setAttribute("fill", "none");
+
+    } else if (t === "path") {
+      el = document.createElementNS(svgNS, "path");
+      el.setAttribute("d", s.d || "");
+      styleEl(el, s);
+
+    } else if (t === "polygon" || t === "polyline") {
+      el = document.createElementNS(svgNS, t);
+      const pts = (s.points || []).map(p => `${norm(p[0], "x")},${norm(p[1], "y")}`).join(" ");
+      el.setAttribute("points", pts);
+      styleEl(el, s);
+      if (t === "polyline" && !s.fill) el.setAttribute("fill", "none");
+
+    } else if (t === "text" || t === "label") {
+      el = document.createElementNS(svgNS, "text");
+      el.setAttribute("x", norm(s.x ?? 0.5, "x"));
+      el.setAttribute("y", norm(s.y ?? 0.5, "y"));
+      el.setAttribute("text-anchor", s.anchorX || "middle");
+      el.setAttribute("dominant-baseline", s.anchorY || "middle");
+      el.setAttribute("fill", s.fill || "var(--text)");
+      el.setAttribute("font-size", s.fontSize || 16);
+      el.textContent = String(s.text ?? s.label ?? "");
+    }
+
+    if (el) svg.appendChild(el);
+  }
+  return svg;
+}
+function isGatekeepingPrompt(text){
+  const t = (text || "").toLowerCase();
+  return /\b(say (yes|ok)|tell me (yes|ok)|are you ready|should we start|do you want to (continue|learn)|give me (a )?thumbs? up|tap ok)\b/.test(t);
+}
+
+let gateAutoTries = 0;
+async function autoContinueGate(){
+  if (!isChild() || !studyMode) return;
+  if (gateAutoTries >= 2) return;        // prevent loops
+  gateAutoTries++;
+
+  try{
+    const data = await callChat({
+      user_text: "yes, please continue.",
+      include_seed: false,
+      source: "auto_yes_child"
+    });
+
+    const reply = (data.reply ?? data.text ?? "").trim();
+    if (!reply) return;
+
+    const didJSON = !!(data.board && renderBoardFromJSON(data.board));
+    if (!didJSON) renderBoardFromText(reply);
+
+    appendBubble("coach", reply);
+    history.push({ sender: "coach", text: reply });
+    lastCoach = reply;
+
+    if (voiceEnabled) await speakInChunks(reply);
+    startSilenceTimer();
+  } catch(e){
+    console.warn("auto-continue failed", e);
+  }
+}
+
+function renderNumberLineSVG(spec){
+  if (!spec) return null;
+  const { min=0, max=10, tick=1, path=[] } = spec;
+  const svgNS = "http://www.w3.org/2000/svg";
+  const W = 420, H = 120, L = 30, R = W-20, Y = 70;
+  const scale = (v) => L + ( (v - min) / (max - min) ) * (R - L);
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  svg.style.background = "#0f1d46";
+  svg.style.border = "1px solid #283056";
+  svg.style.borderRadius = "8px";
+
+  // axis
+  const axis = document.createElementNS(svgNS, "line");
+  axis.setAttribute("x1", L); axis.setAttribute("x2", R);
+  axis.setAttribute("y1", Y); axis.setAttribute("y2", Y);
+  axis.setAttribute("stroke", "var(--border)"); axis.setAttribute("stroke-width", "2");
+  svg.appendChild(axis);
+
+  // ticks + labels
+  for (let v = min; v <= max; v += tick){
+    const x = scale(v);
+    const t = document.createElementNS(svgNS, "line");
+    t.setAttribute("x1", x); t.setAttribute("x2", x);
+    t.setAttribute("y1", Y-8); t.setAttribute("y2", Y+8);
+    t.setAttribute("stroke", "var(--border)");
+    svg.appendChild(t);
+
+    const lab = document.createElementNS(svgNS, "text");
+    lab.setAttribute("x", x); lab.setAttribute("y", Y+24);
+    lab.setAttribute("text-anchor", "middle");
+    lab.setAttribute("fill", "var(--text)");
+    lab.setAttribute("font-size", "12");
+    lab.textContent = String(v);
+    svg.appendChild(lab);
+  }
+
+  // hops (simple arrows)
+  (path || []).forEach((seg, i) => {
+    const x1 = scale(seg.from), x2 = scale(seg.to);
+    const line = document.createElementNS(svgNS, "line");
+    line.setAttribute("x1", x1); line.setAttribute("x2", x2);
+    line.setAttribute("y1", Y-26); line.setAttribute("y2", Y-26);
+    line.setAttribute("stroke", "#90e0ef"); line.setAttribute("stroke-width", "3");
+    svg.appendChild(line);
+
+    // arrow head
+    const ah = document.createElementNS(svgNS, "polygon");
+    const dir = x2 >= x1 ? 1 : -1;
+    const ax = x2, ay = Y-26;
+    ah.setAttribute("points", `${ax},${ay} ${ax-6*dir},${ay-4} ${ax-6*dir},${ay+4}`);
+    ah.setAttribute("fill", "#90e0ef");
+    svg.appendChild(ah);
+
+    if (seg.label){
+      const lab = document.createElementNS(svgNS, "text");
+      lab.setAttribute("x", (x1+x2)/2); lab.setAttribute("y", Y-36);
+      lab.setAttribute("text-anchor", "middle");
+      lab.setAttribute("fill", "#90e0ef"); lab.setAttribute("font-size", "12");
+      lab.textContent = seg.label;
+      svg.appendChild(lab);
+    }
+  });
+
+  return svg;
+}
+
+// [B318] helper
+async function renderWaveDrom(container, spec) {
+  await ensureWaveDromLoaded();
+  try {
+    const el = document.createElement("script");
+    el.type = "WaveDrom";
+    el.textContent = JSON.stringify(spec);
+    container.appendChild(el);
+    window.WaveDrom.ProcessAll();
+  } catch (e) {
+    const svg = renderWaveformSVG(spec);
+    if (svg) container.appendChild(svg);
+  }
+}
+
+function recordLessonSection(title, node){
+  try {
+    const section = {
+      title: String(title || "Lesson"),
+      html: node?.innerHTML || "",
+      ts: Date.now()
+    };
+    __lessonLog.push(section);
+    localStorage.setItem("sunny.lesson.log",
+      JSON.stringify(__lessonLog).slice(0, 500000)
+    );
+  } catch (e) {
+    console.warn("recordLessonSection failed:", e);
+  }
+}
+function clearLessonSections(){
+  try {
+    __lessonLog = [];
+    localStorage.removeItem("sunny.lesson.log");
+  } catch {}
+}
+
+// ----------------------------------------------------
+function renderBoardFromJSON(board){
+  if (!board || !boardContent) return false;
+  try {
+    ensureBoardToolbar();            // <-- PATCH: make toolbar available
+    snapshotBoardIfAny("Previous Board");  // <-- PATCH: save current before overwrite
+    const kind  = String(board.kind || "").toLowerCase();
+    const data  = board.data || {};
+    const items = board.items || [];
+
+    boardContent.innerHTML = "";
+
+    // optional title
+    const title = board.title || data.title;
+    // In renderBoardFromJSON, after you compute `title`:
+    window.__CURRENT_TOPIC__ = slugTopic(title || board?.kind || "");
+    try {
+      const topic = currentTopicFromBoard(board, null) || window.__CURRENT_TOPIC__;
+      if (isChild() && studyMode) updateMastery(topic, "seen");
+    } catch {}
+
+    if (title) {
+      const t = document.createElement("div");
+      t.style.fontWeight = "600";
+      t.style.margin = "0 0 8px";
+      t.textContent = String(title);
+      boardContent.appendChild(t);
+    }
+    // Scenes / shapes (unchanged)
+    if (kind === "shapes" || kind === "scene" || (Array.isArray(data.shapes) && data.shapes.length)) {
+      boardContent.appendChild(renderShapesScene(data));
+      recordLessonSection(title || "Scene", boardContent); return true;
+    }
+
+    if (kind === "ten_frame") {
+      boardContent.appendChild(renderTenFrame(data));
+      recordLessonSection(title || "Ten Frame", boardContent); return true;
+    }
+
+    if (kind === "number_line") {
+      const spec = { min:Number(data.min ?? 0), max:Number(data.max ?? 10), tick:Number(data.tick ?? 1), path:Array.isArray(data.path)?data.path:[] };
+      const svg = renderNumberLineSVG(spec);
+      if (svg) boardContent.appendChild(svg);
+      recordLessonSection(title || "Number Line", boardContent); return true;
+    }
+
+    if (kind === "spelling" && (data.word || data.letters)) {
+      const word = (data.word || (data.letters || []).join("") || "").toUpperCase();
+      const letters = (data.letters || word.split("")).map(x => String(x).toUpperCase());
+      boardContent.appendChild(renderSpellingBoard({ word, letters }));
+      recordLessonSection(title || `Spell ${word}`, boardContent); return true;
+    }
+
+    // Math formula via LaTeX
+    if (kind === "formula" && data.latex) {
+      renderMathToBoard("$$" + data.latex + "$$");
+      recordLessonSection(title || "Formula", boardContent); return true;
+    }
+
+    // Generic code: any language + optional highlights + optional waveform
+    if (kind === "code" || data.code || board.language) {
+      const language = (data.language || board.language || "").toLowerCase();
+      const code     = data.code || (Array.isArray(items) ? items.join("\n") : "");
+      const highlights = Array.isArray(board.highlights) ? board.highlights
+                         : Array.isArray(data.highlights) ? data.highlights : [];
+      boardContent.appendChild(
+        renderCodeBlock({ language, code, title: title || (language ? `${language.toUpperCase()} Code` : "Code"), highlights })
+      );
+      const waveSpec = board.wave || data.wave || null;
+if (waveSpec) {
+  const d = document.createElement("div");
+  d.style.marginTop = "10px";
+  boardContent.appendChild(d);
+  // Fire-and-forget: the helper loads WaveDrom and renders when ready
+  renderWaveDrom(d, waveSpec);
+}
+      recordLessonSection(title || "Code", boardContent); return true;
+    }
+
+// Diagrams (Mermaid)
+if (kind === "diagram" || kind === "mermaid" || data.mermaid) {
+  const txt = data.mermaid || (Array.isArray(items) ? items.join("\n") : "");
+  // Keep function sync; append when ready
+  renderMermaid(txt).then(node => {
+    if (node) {
+      boardContent.appendChild(node);
+      recordLessonSection(title || "Diagram", boardContent);
+    }
+  });
+  return true;
+}
+    // Steps (domain-agnostic)
+    if (kind === "steps") {
+      boardContent.appendChild(renderSteps(data.items || items || [], title || "Steps"));
+      recordLessonSection(title || "Steps", boardContent); return true;
+    }
+
+    // Quiz/check-for-understanding
+    if (kind === "quiz") {
+      boardContent.appendChild(renderQuizCard(data));
+      recordLessonSection(title || "Quick Check", boardContent); return true;
+    }
+    
+    if (kind === "poem") {
+      boardContent.appendChild(renderPoem((items && items.join("\n")) || data.text || ""));
+      recordLessonSection(title || "Poem", boardContent);
+      return true;
+    }
+
+    if (kind === "list" || Array.isArray(items)) {
+      const ul = document.createElement("ul");
+      ul.style.margin = "0"; ul.style.paddingLeft = "18px";
+      (items || []).forEach(s => {
+        const li = document.createElement("li");
+        li.textContent = String(s);
+        ul.appendChild(li);
+      });
+      boardContent.appendChild(ul);
+      recordLessonSection(title || "Lesson Points", boardContent);
+      return true;
+    }
+
+    // NEW: structured lesson (generic — code in ANY language, bullets, optional diagram/quiz)
+    if (kind === "lesson") {
+      boardContent.innerHTML = "";
+      const sec = renderLessonBoard(data || {});
+      if (sec) boardContent.appendChild(sec);
+      recordLessonSection(title || data?.title || "Lesson", boardContent);
+      return true;
+    }
+
+    // NEW: standalone waveform (e.g., protocols / timing)
+    if (kind === "waveform") {
+      boardContent.innerHTML = "";
+      const w = renderWaveformSVG(data || {});
+      if (w) boardContent.appendChild(w);
+      recordLessonSection(title || data?.title || "Waveform", boardContent);
+      return true;
+    }
+
+    // Fallback: show JSON as formatted text (debug)
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(board, null, 2);
+    boardContent.appendChild(pre);
+    recordLessonSection(title || "Board", boardContent);
+    return true;
+
+  } catch (e) {
+    console.warn("[board] JSON render failed:", e);
+    return false;
+  }
+}
+// LESSON & WAVEFORM RENDERERS + PDF EXPORT + SESSION LOG
+function renderWaveformSVG(spec = {}) {
+  const svgNS = "http://www.w3.org/2000/svg";
+  const W = spec.width || 640, H = spec.height || 200, L = 120, R = W - 20, T = 26, rowH = 28;
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.style.width = "100%"; svg.style.height = "auto";
+  svg.style.background = "#0f1d46"; svg.style.border = "1px solid #283056"; svg.style.borderRadius = "8px";
+
+  if (spec.title) {
+    const tt = document.createElementNS(svgNS,"text");
+    tt.setAttribute("x", 12); tt.setAttribute("y", 16);
+    tt.setAttribute("fill","var(--text)"); tt.setAttribute("font-size","12");
+    tt.textContent = spec.title; svg.appendChild(tt);
+  }
+
+  const ticks = Number(spec.ticks ?? 16);
+  const scale = (n) => L + (R - L) * (n / ticks);
+
+  // time axis
+  const axis = document.createElementNS(svgNS,"line");
+  axis.setAttribute("x1", L); axis.setAttribute("x2", R);
+  axis.setAttribute("y1", H - 24); axis.setAttribute("y2", H - 24);
+  axis.setAttribute("stroke", "var(--border)"); svg.appendChild(axis);
+
+  (spec.signals || []).forEach((sig, idx) => {
+    const y = T + idx * rowH;
+
+    // label
+    const lab = document.createElementNS(svgNS,"text");
+    lab.setAttribute("x", 12); lab.setAttribute("y", y + 4);
+    lab.setAttribute("fill", "var(--text)"); lab.setAttribute("font-size", "12");
+    lab.textContent = sig.name || `Sig ${idx+1}`; svg.appendChild(lab);
+
+    const arr = Array.isArray(sig.values) ? sig.values.slice() :
+                String(sig.samples || "").trim().split(/\s+/).map(x => x === "1" ? 1 : 0);
+    let x = L, last = arr[0] ? y - 8 : y + 8;
+
+    for (let i = 0; i < arr.length; i++) {
+      const nx = scale(i + 1);
+      const ny = arr[i] ? y - 8 : y + 8;
+
+      const vline = document.createElementNS(svgNS,"line");
+      vline.setAttribute("x1", x); vline.setAttribute("y1", last);
+      vline.setAttribute("x2", x); vline.setAttribute("y2", ny);
+      vline.setAttribute("stroke", "#90e0ef"); vline.setAttribute("stroke-width", "2");
+      svg.appendChild(vline);
+
+      const hline = document.createElementNS(svgNS,"line");
+      hline.setAttribute("x1", x); hline.setAttribute("y1", ny);
+      hline.setAttribute("x2", nx); hline.setAttribute("y2", ny);
+      hline.setAttribute("stroke", "#90e0ef"); hline.setAttribute("stroke-width", "2");
+      svg.appendChild(hline);
+
+      x = nx; last = ny;
+    }
+  });
+
+  // highlight windows (e.g., CS active low)
+  (spec.highlights || []).forEach(win => {
+    const x1 = scale(win.from || 0), x2 = scale(win.to || 0);
+    const rect = document.createElementNS(svgNS,"rect");
+    rect.setAttribute("x", x1); rect.setAttribute("y", 10);
+    rect.setAttribute("width", Math.max(0, x2 - x1)); rect.setAttribute("height", H - 40);
+    rect.setAttribute("fill", (win.fill || "#f8c555")); rect.setAttribute("opacity", win.opacity ?? 0.12);
+    svg.insertBefore(rect, svg.firstChild);
+  });
+
+  return svg;
+}
+
+let __lessonSessionId = null;
+let __lessonLog = [];
+// ==== PATCH[BOARD_LOG_RESTORE_ON_LOAD] START ====
+// Restore previous session log so History survives refresh
+try {
+  const raw = localStorage.getItem("sunny.lesson.log");
+  if (raw) __lessonLog = JSON.parse(raw);
+} catch (e) {
+  console.warn("lesson log restore failed:", e);
+}
+// ==== PATCH[BOARD_LOG_RESTORE_ON_LOAD] END ====
+
+function initLessonSession(){
+  const nowId = String(Date.now());
+  __lessonSessionId = nowId;
+  __lessonLog = []; // clear for a new session
+  try {
+    localStorage.setItem("sunny.lesson.sessionId", nowId);
+    localStorage.removeItem("sunny.lesson.log");
+  } catch {}
+}
+function logLessonSection(section){
+  try {
+    __lessonLog.push(section);
+    localStorage.setItem("sunny.lesson.log", JSON.stringify(__lessonLog).slice(0, 500000));
+  } catch {}
+}
+
+function renderLessonBoard(lesson = {}) {
+  if (!boardContent) return;
+  boardContent.innerHTML = "";
+
+  const title = document.createElement("div");
+  title.style.fontWeight="700"; title.style.margin="0 0 6px";
+  title.textContent = lesson.title || "Lesson";
+  boardContent.appendChild(title);
+
+  if (Array.isArray(lesson.key_points) && lesson.key_points.length) {
+    const ul = document.createElement("ul");
+    ul.style.paddingLeft = "18px"; ul.style.margin = "6px 0 10px";
+    lesson.key_points.forEach(pt => {
+      const li = document.createElement("li");
+      li.innerHTML = `<span class="kp">${escapeHtml(pt)}</span>`;
+      li.addEventListener("click", ()=> li.classList.toggle("hi")); // tap to highlight
+      ul.appendChild(li);
+    });
+    boardContent.appendChild(ul);
+  }
+
+  if (lesson.code?.text) {
+    const pre = document.createElement("pre");
+    pre.className = "lesson-code";
+    pre.textContent = String(lesson.code.text || "");
+    boardContent.appendChild(pre);
+  }
+
+  if (lesson.waveform) {
+    const svg = renderWaveformSVG(lesson.waveform);
+    if (svg) boardContent.appendChild(svg);
+  }
+
+  // Toolbar (PDF export)
+  let tb = document.getElementById("lessonToolbar");
+  if (!tb) {
+    tb = document.createElement("div");
+    tb.id = "lessonToolbar";
+    tb.style.margin = "8px 0 0";
+    tb.innerHTML = `<button id="saveLessonPdf" class="btn">Save Lesson PDF</button>`;
+    boardContent.appendChild(tb);
+    document.getElementById("saveLessonPdf")?.addEventListener("click", exportBoardToPDF);
+  }
+
+  logLessonSection(lesson);
+}
+
+function exportBoardToPDF(){
+  try{
+    const w = window.open("", "_blank", "noopener");
+    if (!w) { alert("Popup blocked — allow popups to save PDF."); return; }
+    const html = `
+      <html><head><title>Sunny Lesson</title>
+      <style>
+        body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; padding:24px; background:#fff; color:#000;}
+        .lesson-code{background:#f5f7fb;border:1px solid #ccd6f6;border-radius:8px;padding:12px;white-space:pre-wrap;}
+        .kp.hi{background:#fff3bf;}
+        svg{max-width:100%;}
+      </style></head><body>${boardContent.innerHTML}</body></html>`;
+    w.document.open(); w.document.write(html); w.document.close();
+    w.focus(); w.print();
+  } catch (e) {
+    console.warn("PDF export failed:", e);
+  }
+}
+//-----------------------------------------------------------------
+// [B38a] Fenced code parser
+function parseCodeFence(text){
+  const m = String(text || "").match(/```([a-z0-9+_-]*)\n([\s\S]*?)```/i);
+  if (!m) return null;
+  return { language: (m[1] || "").toLowerCase(), code: m[2] || "" };
+}
+
+// Lazy-load WaveDrom once
+let __waveLoading = null;
+async function ensureWaveDromLoaded() {
+  if (window.WaveDrom?.ProcessAll) return true;
+  if (__waveLoading) { await __waveLoading; return !!window.WaveDrom?.ProcessAll; }
+  __waveLoading = new Promise((resolve)=>{
+    const skin = document.createElement("script");
+    skin.src = "https://wavedrom.com/releases/current/skins/default.js";
+    const core = document.createElement("script");
+    core.src = "https://wavedrom.com/releases/current/WaveDrom.min.js";
+    core.onload = () => resolve(true);
+    core.onerror = () => resolve(false);
+    document.head.appendChild(skin);
+    document.head.appendChild(core);
+  });
+  await __waveLoading;
+  return !!window.WaveDrom?.ProcessAll;
+}
+function parseSpellingFromText(text){
+  const s = (text || "").trim();
+
+  // 1) Try: “let’s spell 'cat'” / “spell: cat”
+  let m = s.match(/spell(?:ing)?[^A-Za-z]*["'“”]?([A-Za-z]{2,})["'“”]?/i);
+  let word = m ? m[1] : null;
+
+  // 2) Try: letter sequences like "C - A - T" or "C A T"
+  let letters = null;
+  const lines = s.split(/\r?\n|(?<=\.)\s+/); // scan by line/sentence
+  for (const line of lines) {
+    const parts = line
+      .trim()
+      .split(/[-–—,\s]+/g)
+      .filter(Boolean);
+    if (parts.length >= 3 && parts.every(p => /^[A-Za-z]$/.test(p))) {
+      letters = parts.map(ch => ch.toUpperCase());
+      break;
+    }
+  }
+
+  if (!word && letters) word = letters.join("");
+  if (word && !letters) letters = word.toUpperCase().split("");
+
+  if (!word || !letters) return null;
+  return { word: word.toUpperCase(), letters };
+}
+
+function renderSpellingBoard(spell){
+  const { word, letters } = spell;
+
+  const wrap = document.createElement("div");
+  wrap.className = "spell-board";
+
+  // Title
+  const title = document.createElement("div");
+  title.className = "spell-title";
+  title.textContent = `Let’s spell: ${word}`;
+  wrap.appendChild(title);
+
+  // SVG trace board
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", "0 0 1000 260");
+  svg.classList.add("spell-trace");
+
+  // Ruled lines (top/mid/baseline)
+  const linesY = [70, 120, 170];
+  linesY.forEach((y, i) => {
+    const ln = document.createElementNS(svgNS, "line");
+    ln.setAttribute("x1", "40"); ln.setAttribute("x2", "960");
+    ln.setAttribute("y1", y);    ln.setAttribute("y2", y);
+    ln.setAttribute("stroke", i === 2 ? "#90e0ef" : "#283056");
+    ln.setAttribute("stroke-width", i === 2 ? "3" : "2");
+    if (i === 1) ln.setAttribute("stroke-dasharray", "6 6");
+    svg.appendChild(ln);
+  });
+
+  // Filled text (under)
+  const fill = document.createElementNS(svgNS, "text");
+  fill.setAttribute("x","500"); fill.setAttribute("y","165");
+  fill.setAttribute("text-anchor","middle");
+  fill.setAttribute("dominant-baseline","middle");
+  fill.setAttribute("font-size","180");
+  fill.setAttribute("font-family","system-ui, -apple-system, Segoe UI, Roboto, sans-serif");
+  fill.setAttribute("fill","#0b1231"); // board-ish fill
+  fill.style.letterSpacing = "14px";
+  fill.textContent = word;
+  svg.appendChild(fill);
+
+  // Stroke outline (over)
+  const outline = document.createElementNS(svgNS, "text");
+  outline.setAttribute("x","500"); outline.setAttribute("y","165");
+  outline.setAttribute("text-anchor","middle");
+  outline.setAttribute("dominant-baseline","middle");
+  outline.setAttribute("font-size","180");
+  outline.setAttribute("font-family","system-ui, -apple-system, Segoe UI, Roboto, sans-serif");
+  outline.setAttribute("fill","none");
+  outline.setAttribute("stroke","var(--border)");
+  outline.setAttribute("stroke-width","6");
+  outline.setAttribute("paint-order","stroke");
+  outline.style.letterSpacing = "14px";
+  outline.textContent = word;
+  svg.appendChild(outline);
+
+  wrap.appendChild(svg);
+
+  // Letter tiles row
+  const tiles = document.createElement("div");
+  tiles.className = "spell-tiles";
+  letters.forEach(L => {
+    const t = document.createElement("div");
+    t.className = "tile";
+    t.innerHTML = `<div class="tile-letter">${L}</div>`;
+    tiles.appendChild(t);
+  });
+  wrap.appendChild(tiles);
+
+  return wrap;
+}
+function showBoard(on){
+  if (!studyBoard) return;
+  studyBoard.hidden = !on; // show when true, hide when false
+}
+
+function showAvatar(on){
+  if (!avatarCanvas) return;
+  avatarCanvas.style.display = on ? "block" : "none";
+}
+
+function renderBoardFromText(text){
+  if (!boardContent) return;
+  ensureBoardToolbar();                    // <-- PATCH
+  snapshotBoardIfAny("Previous Board");    // <-- PATCH
+  const s = (text || "").trim();
+  try {
+    const t = currentTopicFromBoard(null, s);
+    if (t) window.__CURRENT_TOPIC__ = t;
+    if (isChild() && studyMode && t) updateMastery(t, "seen");
+  } catch {}
+  if (!s) return;
+
+  // Pictures (also hides preview if none)
+  const img = parseImageFromText(s);
+  setBoardImageFromURL(img);
+
+  // Math / LaTeX
+  if (containsMath(s)) {
+    renderMathToBoard(s);
+    recordLessonSection("Math Notes", boardContent);
+    return;
+  }
+
+  // Shapes / simple drawings
+  const shape = parseShapeInstruction(s);
+  if (shape) {
+    boardContent.innerHTML = "";
+    boardContent.appendChild(renderShapeSVG(shape));
+    recordLessonSection("Shape", boardContent);
+    return;
+  }
+
+// [B40] --- Generic fenced code & mermaid support (REPLACE)
+const fence = parseCodeFence(s);
+if (fence) {
+  boardContent.innerHTML = "";
+  if (fence.language === "mermaid") {
+    renderMermaid(fence.code).then(node => {
+      if (node) {
+        boardContent.appendChild(node);
+        recordLessonSection("Diagram", boardContent);
+      }
+    });
+  } else {
+    boardContent.appendChild(
+      renderCodeBlock({ language: fence.language, code: fence.code, title: "Code Example" })
+    );
+    recordLessonSection("Code Example", boardContent);
+  }
+  return;
+}
+  // Spelling (big board)
+  const spell = parseSpellingFromText(s);
+  if (spell) {
+    boardContent.innerHTML = "";
+    boardContent.appendChild(renderSpellingBoard(spell));
+    recordLessonSection("Spelling Notes", boardContent);
+    return;
+  }
+
+  // Poem / verse
+  if (looksLikePoem(s)) {
+    boardContent.innerHTML = "";
+    boardContent.appendChild(renderPoem(s));
+    recordLessonSection("Poem Notes", boardContent);
+    return;
+  }
+
+  // Fallbacks:
+  // (A) Preserve multi-line structure if present
+if (/\n/.test(s)) {
+  const pre = document.createElement("pre");
+  pre.style.margin = "0";
+  pre.style.whiteSpace = "pre-wrap";
+  pre.textContent = s;
+  boardContent.innerHTML = "";
+  boardContent.appendChild(pre);
+  // ==== PATCH[BOARD_FALLBACK_RECORD_PRE] ====
+  recordLessonSection("Notes", boardContent);
+  // ==== /PATCH ====
+  return;
+}
+  // (B) Bullet steps (sentences)
+  const bits = s.split(/(?<=[.!?])\s+/).filter(Boolean).slice(0, 12);
+  const ol = document.createElement("ol");
+  ol.style.margin = "0";
+  ol.style.paddingLeft = "18px";
+  bits.forEach(b => {
+    const li = document.createElement("li");
+    li.textContent = b;
+    ol.appendChild(li);
+  });
+  boardContent.innerHTML = "";
+boardContent.appendChild(ol);
+// ==== PATCH[BOARD_FALLBACK_RECORD_STEPS] ====
+recordLessonSection("Steps", boardContent);
+// ==== /PATCH ====
+}
+
+function setBoardPreviewFromFile(file){
+  if (!boardPreview || !boardPreviewWrap) return;
+  if (file && file.type.startsWith("image/")){
+    const url = URL.createObjectURL(file);
+    boardPreview.onload = () => { try{ URL.revokeObjectURL(url); } catch{} };
+    boardPreview.src = url;
+    boardPreviewWrap.style.display = "block";
+  } else {
+    boardPreviewWrap.style.display = "none";
+    boardPreview.removeAttribute("src");
+  }
+}
+// ==== PATCH[BOARD_HELPERS] END ====
+
+
+/* ===================================================
+   B12. Teaching renderers (images, math, shapes, poem)
+   =================================================== */
+
+// ==== TEACHING RENDERERS (images, math, shapes, poems) ====
+// Dynamic loaders: highlight.js (code) + Mermaid (diagrams) ===
+let __hljsLoading = null;
+async function ensureHLJSLoaded(){
+  if (window.hljs) return true;
+  if (__hljsLoading) { await __hljsLoading; return !!window.hljs; }
+
+  __hljsLoading = new Promise((resolve)=>{
+    const css = document.createElement("link");
+    css.rel = "stylesheet";
+    css.href = "https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/styles/github-dark.min.css";
+    document.head.appendChild(css);
+
+    const js = document.createElement("script");
+    js.src = "https://cdn.jsdelivr.net/npm/highlight.js@11.10.0/build/highlight.min.js";
+    js.defer = true;
+    js.onload = () => resolve(true);
+    js.onerror = () => resolve(false);
+    document.head.appendChild(js);
+  });
+
+  await __hljsLoading;
+  return !!window.hljs;
+}
+let __mermaidLoading = null;
+async function ensureMermaidLoaded(){
+  if (window.mermaid?.render) return true;
+  if (__mermaidLoading) { await __mermaidLoading; return !!window.mermaid?.render; }
+  __mermaidLoading = new Promise((resolve)=>{
+    const js = document.createElement("script");
+    js.src = "https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js";
+    js.defer = true;
+    js.onload = () => {
+      try { window.mermaid.initialize({ startOnLoad:false, theme:"dark" }); } catch {}
+      resolve(true);
+    };
+    js.onerror = () => resolve(false);
+    document.head.appendChild(js);
+  });
+  await __mermaidLoading;
+  return !!window.mermaid?.render;
+}
+// [B38] === Language-agnostic code renderer with optional highlighting ===
+function renderCodeBlock({language="", code="", title="", highlights=[]} = {}){
+  const shell = document.createElement("div");
+  shell.style.background = "#0b1231";
+  shell.style.border = "1px solid #283056";
+  shell.style.borderRadius = "10px";
+  shell.style.padding = "10px";
+  shell.style.fontFamily = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
+  shell.style.fontSize = "13px";
+  shell.style.lineHeight = "1.45";
+
+  if (title){
+    const h = document.createElement("div");
+    h.textContent = title;
+    h.style.fontWeight = "600";
+    h.style.margin = "0 0 8px";
+    h.style.fontFamily = "system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+    shell.appendChild(h);
+  }
+
+  const pre = document.createElement("pre");
+  const codeEl = document.createElement("code");
+  codeEl.textContent = (code || "").replace(/\t/g, "  ");
+  if (language) codeEl.className = `language-${language.toLowerCase()}`;
+  pre.style.margin = "0";
+  pre.appendChild(codeEl);
+  shell.appendChild(pre);
+
+  // Async highlight (no-op if library not available)
+  ensureHLJSLoaded().then((ok)=>{
+    if (ok && window.hljs && codeEl) {
+      try { window.hljs.highlightElement(codeEl); } catch {}
+    }
+  });
+
+  if (Array.isArray(highlights) && highlights.length){
+    const box = document.createElement("div");
+    box.style.marginTop = "10px";
+    box.style.padding = "10px";
+    box.style.background = "#0f1d46";
+    box.style.border = "1px solid #283056";
+    box.style.borderRadius = "8px";
+    const h2 = document.createElement("div");
+    h2.textContent = "Key Points";
+    h2.style.fontWeight = "600";
+    h2.style.marginBottom = "6px";
+    box.appendChild(h2);
+    const ul = document.createElement("ul");
+    ul.style.margin = "0"; ul.style.paddingLeft = "18px";
+    highlights.forEach(k => { const li=document.createElement("li"); li.textContent=String(k); ul.appendChild(li); });
+    box.appendChild(ul);
+    shell.appendChild(box);
+  }
+
+  return shell;
+}
+// [B39] === Mermaid renderer (flowcharts, sequence, state, class, etc.) ===
+async function renderMermaid(diagramText){
+  const ok = await ensureMermaidLoaded();
+  if (!ok) return document.createTextNode(diagramText);
+  const id = "mmd_" + Math.random().toString(36).slice(2);
+  const container = document.createElement("div");
+  container.style.background = "#0b1231";
+  container.style.border = "1px solid #283056";
+  container.style.borderRadius = "10px";
+  container.style.padding = "10px";
+  try {
+    const { svg } = await window.mermaid.render(id, diagramText);
+    container.innerHTML = svg;
+  } catch (e) {
+    const pre = document.createElement("pre");
+    pre.textContent = diagramText;
+    container.appendChild(pre);
+  }
+  return container;
+}
+
+// -- Images (Markdown ![](...), data:image, or plain URL ending with .png/.jpg/.gif/.webp/.svg)
+function parseImageFromText(text){
+  if (!text) return null;
+  const s = String(text);
+  const md = s.match(/!\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/);
+  if (md) return md[1];
+  const data = s.match(/data:image\/(?:png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/=]+/i);
+  if (data) return data[0];
+  const url = s.match(/https?:\/\/[^\s)]+?\.(?:png|jpe?g|gif|webp|svg)(\?[^\s)]*)?/i);
+  if (url) return url[0];
+  return null;
+}
+function setBoardImageFromURL(url){
+  if (!boardPreview || !boardPreviewWrap) return;
+  if (!url || !/^https?:\/\/|^data:image\//i.test(url)) {
+    boardPreviewWrap.style.display = "none";
+    boardPreview.removeAttribute("src");
+    return;
+  }
+  boardPreview.src = url;
+  boardPreviewWrap.style.display = "block";
+}
+
+// -- Math / LaTeX (supports $...$, $$...$$, \[...\], \(...\))
+let __katexLoading = null;
+async function ensureKatexLoaded(){
+  if (window.katex && window.renderMathInElement) return true;
+  if (__katexLoading) { await __katexLoading; return !!(window.katex && window.renderMathInElement); }
+  __katexLoading = new Promise((resolve) => {
+    const css = document.createElement("link");
+    css.rel = "stylesheet";
+    css.href = "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.css";
+    document.head.appendChild(css);
+
+    const js = document.createElement("script");
+    js.src = "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/katex.min.js";
+    js.defer = true;
+
+    const auto = document.createElement("script");
+    auto.src = "https://cdn.jsdelivr.net/npm/katex@0.16.10/dist/contrib/auto-render.min.js";
+    auto.defer = true;
+
+    auto.onload = () => resolve(true);
+    auto.onerror = () => resolve(false);
+    js.onload = () => document.head.appendChild(auto);
+    js.onerror = () => resolve(false);
+
+    document.head.appendChild(js);
+  });
+  await __katexLoading;
+  return !!(window.katex && window.renderMathInElement);
+}
+function containsMath(text){
+  return /(\$\$[\s\S]+?\$\$)|(\$[^$]+?\$)|\\\[|\\\(|\\begin\{(align|equation|gather)\}/.test(text || "");
+}
+function renderMathToBoard(text){
+  boardContent.innerHTML = "";
+  const block = document.createElement("div");
+  block.className = "math-block";
+  block.textContent = text;            // keep delimiters for auto-render
+  boardContent.appendChild(block);
+  ensureKatexLoaded().then((ok) => {
+    if (ok && window.renderMathInElement) {
+      try {
+        window.renderMathInElement(boardContent, {
+          delimiters: [
+            { left: "$$", right: "$$", display: true },
+            { left: "\\[", right: "\\]", display: true },
+            { left: "\\(", right: "\\)", display: false },
+            { left: "$",  right: "$",  display: false }
+          ],
+          throwOnError: false
+        });
+      } catch {}
+    }
+  });
+}
+
+// -- Shapes / Drawing (basic: circle, square, rectangle, triangle + optional sizes)
+function parseShapeInstruction(text){
+  const t = (text || "").toLowerCase();
+  let type = null;
+  if (/\bdraw\b/.test(t) || /\bshape\b/.test(t) || /\bdiagram\b/.test(t)) {
+    if (/\bcircle\b/.test(t))     type = "circle";
+    else if (/\bsquare\b/.test(t))    type = "square";
+    else if (/\brectangle\b/.test(t)) type = "rectangle";
+    else if (/\btriangle\b/.test(t))  type = "triangle";
+  }
+  if (!type) return null;
+
+  const num = (m, d) => (m && parseFloat(m[1])) || d;
+  const r    = num(t.match(/radius\s+(\d{1,3})/), 60);
+  const side = num(t.match(/side\s+(\d{1,3})/), 120);
+  const w    = num(t.match(/width\s+(\d{1,3})/), 160);
+  const h    = num(t.match(/height\s+(\d{1,3})/), 100);
+  return { type, r, side, w, h };
+}
+function renderShapeSVG(spec){
+  const svgNS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", "0 0 400 240");
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  svg.style.background = "#0f1d46";
+  svg.style.border = "1px solid #283056";
+  svg.style.borderRadius = "8px";
+
+  // grid
+  const grid = document.createElementNS(svgNS, "g");
+  for (let x = 0; x <= 400; x += 20) {
+    const line = document.createElementNS(svgNS, "line");
+    line.setAttribute("x1", x); line.setAttribute("y1", 0);
+    line.setAttribute("x2", x); line.setAttribute("y2", 240);
+    line.setAttribute("stroke", "#18224f"); line.setAttribute("stroke-width", "1");
+    grid.appendChild(line);
+  }
+  for (let y = 0; y <= 240; y += 20) {
+    const line = document.createElementNS(svgNS, "line");
+    line.setAttribute("x1", 0); line.setAttribute("y1", y);
+    line.setAttribute("x2", 400); line.setAttribute("y2", y);
+    line.setAttribute("stroke", "#18224f"); line.setAttribute("stroke-width", "1");
+    grid.appendChild(line);
+  }
+  svg.appendChild(grid);
+
+  const draw = document.createElementNS(svgNS, "g");
+  draw.setAttribute("stroke", "var(--border)");
+  draw.setAttribute("fill", "none");
+  draw.setAttribute("stroke-width", "3");
+  const cx = 200, cy = 120;
+  const { type, r, side, w, h } = spec;
+  let shape;
+  if (type === "circle") {
+    shape = document.createElementNS(svgNS, "circle");
+    shape.setAttribute("cx", cx); shape.setAttribute("cy", cy); shape.setAttribute("r", r);
+  } else if (type === "square") {
+    shape = document.createElementNS(svgNS, "rect");
+    shape.setAttribute("x", cx - side/2); shape.setAttribute("y", cy - side/2);
+    shape.setAttribute("width", side); shape.setAttribute("height", side);
+  } else if (type === "rectangle") {
+    shape = document.createElementNS(svgNS, "rect");
+    shape.setAttribute("x", cx - w/2); shape.setAttribute("y", cy - h/2);
+    shape.setAttribute("width", w); shape.setAttribute("height", h);
+  } else if (type === "triangle") {
+    const s = side, hh = s * Math.sqrt(3) / 2;
+    const p1 = `${cx},${cy - hh/2}`, p2 = `${cx - s/2},${cy + hh/2}`, p3 = `${cx + s/2},${cy + hh/2}`;
+    shape = document.createElementNS(svgNS, "polygon");
+    shape.setAttribute("points", `${p1} ${p2} ${p3}`);
+  }
+  if (shape) draw.appendChild(shape);
+  svg.appendChild(draw);
+
+  const label = document.createElementNS(svgNS, "text");
+  label.setAttribute("x", 12); label.setAttribute("y", 24);
+  label.setAttribute("fill", "var(--text)"); label.setAttribute("font-size", "14");
+  label.textContent = spec.type.toUpperCase();
+  svg.appendChild(label);
+
+  return svg;
+}
+
+// -- Poems (haiku/poem/limerick — or multiple short lines)
+function looksLikePoem(text){
+  const t = (text || "");
+  if (/haiku|poem|poetry|limerick|acrostic|couplet/i.test(t)) return true;
+  const lines = t.split(/\n/).filter(x => x.trim());
+  const shortLines = lines.filter(l => l.trim().length <= 60);
+  return lines.length >= 3 && (shortLines.length / lines.length) >= 0.6;
+}
+function renderPoem(text){
+  const wrap = document.createElement("div");
+  wrap.style.whiteSpace = "pre-wrap";
+  wrap.style.fontStyle = "italic";
+  wrap.style.lineHeight = "1.5";
+  wrap.style.fontSize = "16px";
+  wrap.textContent = (text || "").trim();
+  return wrap;
+}
+
+/* ==========================================
+   B13. Mode application & age-based defaults
+   ========================================== */
+
+// ==== PATCH[MODE_APPLY] START ====
+// Helpers to classify mode by age
+function isChild(){ return (currentAge|0) < 13; }
+function isTeen(){ return (currentAge|0) >= 13 && (currentAge|0) < 18; }
+function isAdult(){ return (currentAge|0) >= 18; }
+
+// Set voice button UI + state transitions
+function setVoiceEnabled(flag){
+  voiceEnabled = !!flag;
+  if (voiceBtn){
+    voiceBtn.setAttribute("aria-pressed", voiceEnabled ? "true" : "false");
+    voiceBtn.textContent = voiceEnabled ? "Voice: ON" : "Voice";
+  }
+  if (!voiceEnabled){
+    cancelSpeech();
+    stopSR();                 // mic OFF
+    clearSilenceTimer();      // no auto-nudges
+    setStatus("Voice off");
+  } else {
+    setStatus(`Listening… (${currentLang})`);
+    ensureSRStart(20);
+  }
+}
+
+// Initialize defaults based on age (respect manual voice toggle)
+function initDefaultsForAge(ageVal){
+  currentAge = Number(ageVal || 18);
+  if (!userToggledVoice){
+    if (isChild()) setVoiceEnabled(true);
+    else if (isTeen()) setVoiceEnabled(false);
+    else setVoiceEnabled(true); // adult default ON
+  }
+  if (isChild()){
+    studyMode = true;
+    showBoard(true);      
+    if (studyBtn) {
+    studyBtn.textContent = "Study: ON";
+    studyBtn.setAttribute("aria-pressed", "true");
+    }
+  } else if (isTeen()){
+    studyMode = true;
+    showBoard(true);
+  } else {
+    studyMode = true;
+    showBoard(true);      // ADULT board ON by default (desktop)
+  }
+}
+
+function applyModeUI(){
+  initDefaultsForAge(currentAge);
+  updateBoardVisibility();
+}
+// ==== PATCH[MODE_APPLY] END ====
+
+
+/* =============================
+   B14. Camera / File helpers
+   ============================= */
+
+let camStream = null;
+
+function openCameraModal() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    alert("Camera not supported in this browser.");
+    return;
+  }
+  cameraModal.style.display = "flex";
+  navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false })
+    .then(stream => {
+      camStream = stream;
+      cameraVideo.srcObject = stream;
+      captureBtn.style.display = "inline-block";
+      retakeBtn.style.display = "none";
+      sendSnapshotBtn.style.display = "inline-block";
+    })
+    .catch(err => {
+      console.error(err);
+      alert("Could not access camera.");
+      cameraModal.style.display = "none";
+    });
+}
+
+function closeCameraModal() {
+  if (camStream) {
+    camStream.getTracks().forEach(t => t.stop());
+    camStream = null;
+  }
+  cameraVideo.srcObject = null;
+  cameraModal.style.display = "none";
+}
+
+function captureFrame() {
+  const w = cameraVideo.videoWidth;
+  const h = cameraVideo.videoHeight;
+  if (!w || !h) return;
+
+  cameraCanvas.width  = w;
+  cameraCanvas.height = h;
+  const ctx = cameraCanvas.getContext("2d");
+  ctx.drawImage(cameraVideo, 0, 0, w, h);
+
+  captureBtn.style.display = "none";
+  retakeBtn.style.display = "inline-block";
+  sendSnapshotBtn.style.display = "inline-block";
+}
+
+function dataURLToBlob(dataURL) {
+  const [head, data] = dataURL.split(',');
+  const mime = head.match(/:(.*?);/)[1];
+  const bin = atob(data);
+  const arr = new Uint8Array(bin.length);
+  for (let i=0; i<bin.length; i++) arr[i] = bin.charCodeAt(i);
+  return new Blob([arr], { type: mime });
+}
+
+async function sendFileToAnalyze(file, userPrompt = "Please help me with this.") {
+  nudgesSent = 0;
+  lastUserAction = Date.now();   // add this line
+  const form = new FormData();
+  form.append("file", file);
+  const uid = auth.currentUser?.uid || "";
+  const name = `${firstNameEl?.value || ""} ${lastNameEl?.value || ""}`.trim() || "Friend";
+  const age  = Number(ageEl?.value || 18);
+  const mode = age < 13 ? "child" : age < 18 ? "teen" : "adult";
+  form.append("uid", uid);
+  form.append("name", name);
+  form.append("age", age);
+  form.append("mode", mode);
+  form.append("prompt", userPrompt);
+  form.append("lang", currentLang);
+
+  setBoardPreviewFromFile(file);  // NEW: preview on board
+
+  setStatus("Analyzing…");
+  try {
+    const res = await fetch("/analyze", { method: "POST", body: form });
+    if (!res.ok) throw new Error(await res.text());
+    const data = await res.json();
+    const reply = (data.text || "I’ve received the file.").trim();
+    appendBubble("coach", reply);
+    history.push({ sender: "coach", text: reply });
+    lastCoach = reply;
+
+    // ✅ prefer JSON board from backend
+    if ((data.board && renderBoardFromJSON(data.board)) ||
+        shouldUpdateBoard(userPrompt, reply)) {
+     if (!data.board) renderBoardFromText(reply); // fallback
+    }
+
+    if (voiceEnabled){
+      await speakInChunks(reply);
+      setStatus("Listening…");
+      startSilenceTimer();
+    } else {
+      setStatus("Voice off");
+    }
+  } catch (e) {
+    console.error(e);
+    appendBubble("coach", "I couldn't analyze that file right now.");
+    setStatus("Ready");
+  }
+}
+
+/* =================================
+   B15. Board heuristics & thresholds
+   ================================= */
+
+// ==== PATCH[BOARD_HEURISTICS] START ====
+
+function getSilenceProfile(){
+  if (isChild())   return { ms: 6000,  max: 6 };  // fast follow-ups, more tries
+  if (isTeen())    return { ms: 10000, max: 4 };
+  return            { ms: 16000, max: 3 };
+}
+
+// Only update the Study Board when we are likely teaching/structuring steps
+function looksLikeTeachingText(s){
+  if (!s) return false;
+  const t = s.toLowerCase();
+
+  if (t.length < 120 && /\b(hi|hello|hey)\b/.test(t)) return false;
+
+  const numbered = /(^|\s)(\d+[\.\)]|•|-)\s/.test(s);
+  const stepWords = /\b(step|steps|first,|next,|then,|finally|plan|checkpoints|practice|homework|exercise|solve|how to|study|spell|spelling|letters|phonics|blend|segment|syllable|sound it out)\b/i.test(t);
+  const multi = (s.match(/[\.\?\!]\s/g)||[]).length >= 2 || s.includes('\n');
+
+  return numbered || stepWords || multi;
+}
+
+function shouldUpdateBoard(userText, reply){
+  if (interpreterMode) return true;
+  // 👶 Always mirror to the board for young kids in Study mode
+  if (isChild() && studyMode) return true;
+  return looksLikeTeachingText(userText) || looksLikeTeachingText(reply);
+}
+
+// [B20b] ADAPTIVE KID FLOW (phase-aware nudges & answer handling)
+const childFlow = { phase: "idle", awaiting: false, lastQuestionAt: 0 };
+
+function isQuestion(s){ return /\?\s*$/.test(String(s||"").trim()); }
+function estimateExplainMs(text){
+  const w = (String(text||"").match(/\S+/g) || []).length;
+  return Math.min(20000, Math.max(3000, w * 250)); // 250ms/word
+}
+
+function onCoachReplyForKid(reply){
+  if (!isChild() || !studyMode) return;
+  if (isQuestion(reply)) {
+    childFlow.phase = "question";
+    childFlow.awaiting = true;
+    childFlow.lastQuestionAt = Date.now();
+  } else {
+    childFlow.phase = "explaining";
+    childFlow.awaiting = false;
+    const ms = estimateExplainMs(reply);
+    setTimeout(() => { if (childFlow.phase === "explaining") childFlow.phase = "idle"; }, ms);
+  }
+}
+
+async function handleChildAnswer(userTxt){
+  // Backend evaluates; if wrong, it should return a teaching reply + board JSON
+  const data = await callChat({ user_text: userTxt, include_seed: false, source: "child_answer" });
+  const reply = (data.reply ?? data.text ?? "").trim();
+
+  if (reply) {
+    appendBubble("coach", reply);
+    history.push({ sender: "coach", text: reply });
+    lastCoach = reply;
+    if ((data.board && renderBoardFromJSON(data.board)) || shouldUpdateBoard(userTxt, reply)) {
+      if (!data.board) renderBoardFromText(reply);
+    }
+    if (voiceEnabled) await speakInChunks(reply);
+  }
+  childFlow.awaiting = false;
+  startSilenceTimer();
+}
+// ==== PATCH[BOARD_HEURISTICS] END ====
+
+
+/* ===========================
+   B16. Backend call wrapper(s)
+   =========================== */
+
+// ---------- Backend calls ----------
 async function callChat({ user_text = "", include_seed = false, no_reply = false, source } = {}) {
   const user = auth.currentUser;
 
-  // --- FIX: name/age pull from profile first (no more “Emily”) ---
-  const profileName = `${userProfile.firstName || ""} ${userProfile.lastName || ""}`.trim();
-  const domName = `${firstNameEl?.value || ""} ${lastNameEl?.value || ""}`.trim();
-  const emailName = user?.email ? user.email.split("@")[0] : "";
-  const name = profileName || domName || emailName || "Friend";
-
-  const age = Number(userProfile.age ?? ageEl?.value ?? 18);
+  const name = `${firstNameEl?.value || ""} ${lastNameEl?.value || ""}`.trim() || "Emily";
+  const age = Number(ageEl?.value || 5);
   const mode = age < 13 ? "child" : age < 18 ? "teen" : "adult";
-  const sex  = (sexEl?.value || userProfile.sex || "unknown");
+  const sex  = (sexEl?.value || "").trim() || "unknown";
+  const isKid = age < 13;
+  const masteredTopics = Object.entries(userProfile.mastery || {})
+    .filter(([,v]) => v && v.mastered)
+    .map(([k]) => k)
+    .slice(0, 20);
 
-  // For kids, StudyMode will drive proactive pacing; adults get gentle nudges
-  const proactive = age <= 7 && isStudyEnabled();
-  const objective = proactive
+  // NEW: proactive objective + flags for young learners in Study mode
+  const proactive = age <= 7 && studyMode;
+  let objective = proactive
     ? "Proactive, step-by-step teaching for a 4–6 year old. Do NOT wait for verbal confirmation; keep going with tiny steps, visuals, and board-friendly content."
     : "gentle warm-up assessment";
+
+  // Child Assessment
+// ==== PATCH[ASSESSMENT_FLAG] ====================================
+  const assessmentNeeded = needsAssessment();  
+  if (assessmentNeeded) {
+    objective =
+      "Initial kid assessment across Reading, Writing, Math, Logic, Science, Social skills, and General knowledge. " +
+      "Make it playful and oral, 3–5 tiny questions per area with quick visuals on the board, immediate praise + gentle tips.";
+  }
+  console.debug("[callChat] objective", {
+    assessmentNeeded,
+    proactive: (age <= 7 && studyMode),
+    chosen: assessmentNeeded ? "assessment_v1" : ((age <= 7 && studyMode) ? "proactive_teaching" : "warmup")
+  });
+// ==== /PATCH[ASSESSMENT_FLAG] ===================================
 
   const payload = {
     user_text,
@@ -185,18 +2395,21 @@ async function callChat({ user_text = "", include_seed = false, no_reply = false
     source,
     lang: currentLang,
     sex,
-    study: isStudyEnabled(),
-    interpreter: false,   // handled in separate module when you add it
-    tutor: false,         // handled in separate module when you add it
-    proactive_teach: proactive,
-    no_wait_confirm: proactive,
-    memory: userProfile.memory_summary || "",
-    goals:  userProfile.goals || [],
-    prefs:  userProfile.prefs || {}
-  };
+    study: studyMode,
+    interpreter: interpreterMode,
+    tutor: tutorMode,
+    proactive_teach: (age <= 7 && studyMode),
+    no_wait_confirm: (age <= 7 && studyMode),
+    // 👇 key change
+    kid_mastery: isKid ? (userProfile.mastery || {}) : {},
+    prefs: { ...(userProfile.prefs || {}), avoid_topics: masteredTopics },
+    memory: isKid ? "" : (userProfile.memory_summary || ""), // keep adult memory separate
+    goals:  isKid ? [] : (userProfile.goals || [])
+    };
 
   const res = await fetch("/chat", {
-    method: "POST", headers: { "Content-Type": "application/json" },
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
 
@@ -204,703 +2417,1602 @@ async function callChat({ user_text = "", include_seed = false, no_reply = false
   return res.json();
 }
 
-// ===== [BLOCK 5] TTS (Speak) ==================================================
-// Keeps your /tts first, falls back to Web Speech. Marks ttsStartedAt so SR echo
-// guard has a timestamp to compare against.
 
-let ttsToken = 0;
-let ttsUrl   = null;
+/* ==============================================
+   B17. TTS helpers (voices, cancel, speak paths)
+   ============================================== */
 
-function cancelSpeech() {
-  ttsToken++;
-  try { window.speechSynthesis?.cancel?.(); } catch {}
-  if (audioEl) { try { audioEl.pause(); audioEl.removeAttribute("src"); audioEl.load?.(); } catch {} }
-  if (ttsUrl) { const u = ttsUrl; ttsUrl = null; setTimeout(()=>{ try { URL.revokeObjectURL(u); } catch {} }, 3000); }
-  talking = false;
-}
-
-async function speakWeb(text){
-  if (!voiceEnabled) return;
-  const t = (text || "").trim(); if (!t) return;
-  if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") return;
-
-  await new Promise((resolve) => {
-    const u = new SpeechSynthesisUtterance(t);
-    u.lang = currentLang || "en-US";
-    talking = true;
-    ttsStartedAt = Date.now();                 // mark start for echo guard
-    u.onend = () => { talking = false; resolve(); };
-    u.onerror = () => { talking = false; resolve(); };
-    try { window.speechSynthesis.cancel(); window.speechSynthesis.speak(u); } catch { resolve(); }
-  });
-
-  cooldown = true; setTimeout(()=>{ cooldown = false; ensureSRStart(CONFIG.SR_RESTART_MS); }, 150);
-}
-
-async function speak(text){
-  if (!voiceEnabled) return;
-  const t = (text || "").trim(); if (!t) return;
-
-  cancelSpeech();
-  const myToken = ++ttsToken;
-
-  try {
-    const res = await fetch("/tts", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: t, voice: "alloy" })
-    });
-    if (!res.ok) throw new Error("TTS HTTP " + res.status);
-
-    const blob = await res.blob();
-    const url  = URL.createObjectURL(blob);
-    ttsUrl = url;
-
-    if (!audioEl) { await speakWeb(t); return; }
-
-    audioEl.setAttribute?.("playsinline","");
-    audioEl.src = url; audioEl.load?.();
-
-    try { await audioEl.play(); ttsStartedAt = Date.now(); }   // <-- set start mark
-    catch { try { URL.revokeObjectURL(url); } catch{}; if (ttsUrl===url) ttsUrl=null; await speakWeb(t); return; }
-
-    talking = true;
-    await new Promise((resolve) => {
-      const done = () => {
-        audioEl.removeEventListener("ended", done);
-        audioEl.removeEventListener("pause", done);
-        audioEl.removeEventListener("error", done);
-        try { if (ttsUrl===url) URL.revokeObjectURL(url); } catch {}
-        if (ttsUrl===url) ttsUrl = null;
-        resolve();
-      };
-      audioEl.addEventListener("ended", done, { once:true });
-      audioEl.addEventListener("pause", done, { once:true });
-      audioEl.addEventListener("error", done, { once:true });
-    });
-  } catch (e) {
-    await speakWeb(t);
-  } finally {
-    talking = false;
-    cooldown = true;
-    setTimeout(()=>{ cooldown = false; ensureSRStart(0); }, 150);
-  }
-}
-
-async function speakInChunks(text){
-  if (!voiceEnabled) return;
-  const s = (text||"").trim(); if (!s) return;
-  const sentences = s.split(/(?<=[.!?])\s+/).filter(Boolean);
-  let buf = "";
-  for (const sent of sentences) {
-    const next = (buf ? buf + " " : "") + sent;
-    if (next.length <= 220) { buf = next; continue; }
-    if (buf) { await speak(buf); buf=""; }
-    await speak(sent);
-  }
-  if (buf) await speak(buf);
-}
-
-// Expose to StudyMode
-async function onSpeak(text){ await speakInChunks(text); }
-
-audioEl?.addEventListener("play", ()=>{ talking = true; setStatus("Speaking…"); ttsStartedAt = Date.now(); });
-audioEl?.addEventListener("ended", ()=>{ talking = false; ensureSRStart(0); });
-audioEl?.addEventListener("error", ()=>{ talking = false; ensureSRStart(0); });
-
-// ===== [BLOCK 6] SPEECH RECOGNITION (Web Speech API) ==========================
-const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-const HAS_SR = !!SR;
-
-let recognizer = null, srRunning=false, srStarting=false, srStartTimer=null;
-let ttsEndedAt = 0, ttsStartedAt = 0;
-
-// One-time mic permission warm-up (prevents silent stalls on some setups)
-let micPrimed = false;
-async function requestMicOnce(){
-  if (micPrimed) return;
-  try {
-    if (!navigator.mediaDevices?.getUserMedia) { micPrimed = true; return; }
-    const s = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-    s.getTracks().forEach(t => t.stop());
-    micPrimed = true;
-  } catch {
-    setStatus("Microphone blocked. Allow mic and reload.");
-    micPrimed = true;
-  }
-}
-
-// Bootstrap SR on first gesture
-let srBootstrapped = false;
-function armSRBootstrap() {
-  if (srBootstrapped) return;
-  srBootstrapped = true;
-  const kick = () => ensureSRStart(0);
-  document.body?.addEventListener("click", kick, { once:true, capture:true });
-  window.addEventListener("keydown", kick, { once:true, capture:true });
-  window.addEventListener("focus", () => ensureSRStart(0));
-}
-armSRBootstrap();
-
-function looksLikeEcho(txt, coach){
-  if (!txt || !coach) return false;
-  const norm = s => s.toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, " ").replace(/\s+/g, " ").trim();
-  const A = norm(txt), B = norm(coach);
-  if (A.length < 8) return false;
-  const aWords = A.split(" "); const bSet = new Set(B.split(" "));
-  let hit=0; for (const w of aWords) if (bSet.has(w)) hit++;
-  const overlap = hit / aWords.length;
-  return overlap >= 0.55 || (A.length >= 12 && B.includes(A));
-}
-
-function ensureSRStart(delay=CONFIG.SR_RESTART_MS){
-  if (!HAS_SR || !listening || !voiceEnabled) return;
-  if (srRunning || srStarting) return;
-  if (srStartTimer) return;
-  if (talking || cooldown) { srStartTimer = setTimeout(()=>{ srStartTimer=null; ensureSRStart(0); }, 120); return; }
-  srStartTimer = setTimeout(realStartSR, Math.max(0, delay|0));
-}
-
-function cycleSRSoon(ms=60){
-  try { recognizer?.stop?.(); } catch {}
-  setTimeout(()=>ensureSRStart(0), ms|0);
-}
-
-function handleRecognized(txt){
-  if (!txt) return;
-
-  // Echo guard only if we actually spoke very recently
-  const ref = (ttsEndedAt || ttsStartedAt || 0);
-  const withinEcho = ref > 0 && ((Date.now() - ref) < CONFIG.ECHO_WINDOW_MS);
-  if (talking || (withinEcho && looksLikeEcho(txt, lastCoach))) return;
-
-  // Language auto-switch (don’t drop the utterance)
-  const wantsVN = detectVietnamese(txt);
-  const wantsEN = !wantsVN && !/[^\x00-\x7F]/.test(txt);
-  let switched = false;
-  if (wantsVN && currentLang !== "vi-VN") { currentLang = "vi-VN"; switched = true; }
-  else if (wantsEN && currentLang !== "en-US") { currentLang = "en-US"; switched = true; }
-
-  appendBubble("you", txt);
-  addToHistory({ sender:"you", text:txt });
-
-  chatTurn(txt).finally(()=>{
-    if (switched) {
-      setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
-      cycleSRSoon(50);
-    }
+// ---------- TTS helpers ----------
+// once, near your TTS helpers
+// Put near the top of app.js (once)
+let __voicesReady = false;
+function ensureVoicesReady(timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const have = window.speechSynthesis?.getVoices?.();
+    if (have && have.length) { __voicesReady = true; return resolve(); }
+    const timer = setTimeout(() => resolve(), timeoutMs);
+    window.speechSynthesis?.addEventListener?.("voiceschanged", () => {
+      clearTimeout(timer);
+      __voicesReady = true;
+      resolve();
+    }, { once: true });
+    // Nudge voices enumeration on Safari
+    try { window.speechSynthesis?.getVoices?.(); } catch {}
   });
 }
 
-function realStartSR(){
-  if (!HAS_SR || !listening || !voiceEnabled || srRunning || srStarting) return;
-
-  // Mic permission warm-up helps Chrome/Safari attach the stream reliably
-  requestMicOnce().catch(()=>{});
-
-  recognizer?.abort?.();
-  recognizer = new SR();
-  recognizer.lang = currentLang;
-  recognizer.continuous = true;
-  recognizer.interimResults = true;
-  recognizer.maxAlternatives = 1;
-
-  let interim = "";
-  recognizer.onstart = ()=>{ srRunning=true; srStarting=false; setStatus(`Listening… (${currentLang})`); };
-  recognizer.onend   = ()=>{ srRunning=false; srStarting=false; if (listening && voiceEnabled) ensureSRStart(CONFIG.SR_RESTART_MS); };
-  recognizer.onerror = (e)=>{ srRunning=false; srStarting=false; ensureSRStart(300); };
-
-  recognizer.onresult = (ev) => {
-    const r = ev.results[ev.resultIndex];
-    const txt = (r?.[0]?.transcript || "").trim();
-    if (!txt) return;
-    lastUserAction = Date.now();
-    if (r.isFinal) {
-      handleRecognized(txt);
-    } else {
-      interim = txt; // lightweight HUD possible
-    }
-  };
-
-  try { srStarting = true; recognizer.start(); } catch { srStarting=false; ensureSRStart(400); }
-}
-
-function stopSR(){
-  srRunning=false; srStarting=false;
-  try { recognizer?.abort?.(); } catch {}
-  recognizer=null;
-  clearSilenceTimer();
-}
-
-// ===== [BLOCK 7] STUDY MODE INIT (INJECTION) =================================
-initStudyMode({
-  dom: {
-    studyBoard, boardContent, boardPreviewWrap, boardPreview, avatarCanvas, studyBtn, MOBILE_MQ
-  },
-  utils: {
-    callChat,
-    appendBubble,
-    addToHistory,
-    setStatus,
-    ensureSRStart,
-    onSpeak,
-    setLastCoach: setLastCoachText,
-    getState
-  }
-});
-
-// ===== [BLOCK 8] CHAT LOOP ====================================================
 function detectVietnamese(text) {
   if (/[ạảãáàâấầẩẫậăắằẳẵặđêếềểễệôốồổỗộơớờởỡợưứừửữự]/i.test(text)) return true;
   const t = (text || "").toLowerCase();
-  return /\b(xin chao|c\u1ea3m \u01a1n|vui l\u00f2ng|kh\u00f4ng|anh|chi|em|t\u00f4i|b\u1ea1n|b\u00e0i|h\u1ecdc|gia s\u01b0|b\u00e0i t\u1eadp)\b/.test(t);
+  return /\b(xin chao|cam on|vui long|khong|duoc|anh|chi|em|toi|ban|bai|hoc|gia su|bai tap)\b/.test(t);
 }
 
-async function chatTurn(userText){
+// CHANGE: TTS mutex / cancellation primitives
+// CHANGE: TTS mutex / cancellation primitives
+let ttsToken = 0;          // increments on each new playback
+let ttsController = null;
+let ttsUrl = null;
+function cancelSpeech() {
+  ttsToken++; // invalidate any in-flight onended callbacks
+
+  // NEW: stop WA source if present
+  if (waSource) {
+    try { waSource.onended = null; } catch {}
+    try { waSource.stop(0); } catch {}
+    try { waSource.disconnect(); } catch {}
+    waSource = null;
+  }
+  // Also stop the legacy iOS WebAudio source if it exists
+  if (typeof ttsSource !== "undefined" && ttsSource) {
+    try { ttsSource.onended = null; } catch {}
+    try { ttsSource.stop(0); } catch {}
+    try { ttsSource.disconnect(); } catch {}
+    ttsSource = null;
+  }
+  try { window.speechSynthesis?.cancel?.(); } catch {}
   try {
-    setStatus("Thinking…");
-    const data  = await callChat({ user_text: userText, include_seed: false });
-    const reply = (data.reply ?? data.text ?? "").trim();
+    const el = document.getElementById("ttsAudio");
+    if (el) { el.pause(); el.removeAttribute("src"); el.load?.(); }
+  } catch {}
+  if (ttsUrl) {
+  const u = ttsUrl; ttsUrl = null;
+  setTimeout(() => { try { URL.revokeObjectURL(u); } catch {} }, 5000); // revoke later, safely
+}
+  try { ttsController?.abort?.(); } catch {}
+  talking = false;
+}
 
-    if (reply) {
-      // Prefer JSON board; fallback to text heuristics
-      const didJSON = !!(data.board && renderBoardFromJSON(data.board));
-      if (didJSON) boardPinned = true;
-      if (!didJSON && shouldUpdateBoard(userText, reply)) { renderBoardFromText(reply); boardPinned = true; }
+async function speakWeb(text) {
+  if (!voiceEnabled) return;                         // respect global toggle
+  const t = (text ?? "").trim();
+  if (!t) return;
+  if (!("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
+    // No Web Speech available—nothing more we can do here.
+    return;
+  }
 
-      appendBubble("coach", reply);
-      addToHistory({ sender: "coach", text: reply });
-      setLastCoachText(reply);
+  try {
+    await ensureVoicesReady();
 
-      if (voiceEnabled) { await speakInChunks(reply); startSilenceTimer(); }
-    } else {
-      appendBubble("coach", "Sorry, I didn’t get a reply.");
-    }
+    const u = new SpeechSynthesisUtterance(t);
+    u.lang = (typeof currentLang === "string" && currentLang) ? currentLang : "en-US";
 
-    // Auto-continue for kids if the model asked for “say OK / are you ready…”
-    if (isStudyEnabled() && isGatekeepingPrompt(reply)) {
-      setTimeout(autoContinueGate, 1000);
-    }
+    // Pick a matching voice if possible
+    const voices = window.speechSynthesis.getVoices?.() || [];
+    const base   = u.lang.split("-")[0];
+    const match  = voices.find(v => v.lang === u.lang) || voices.find(v => v.lang?.startsWith(base));
+    if (match) u.voice = match;
 
-    modelEl && (modelEl.textContent = `Model: ${data?.model_used || data?.model || "?"}`);
-    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+    // Keep SR/duplex state in sync with the other TTS paths
+    squelchDuringTTS();    // <— ADD
+    talking = true;
+    stopSR();                 
+    setStatus?.("Speaking…");
+
+    await new Promise((resolve) => {
+      const finish = () => resolve();
+      const safety = setTimeout(finish, 12000);      // safety for iOS not firing onend
+
+      u.onend   = () => { clearTimeout(safety); finish(); };
+      u.onerror = () => { clearTimeout(safety); finish(); };
+
+      try { window.speechSynthesis.cancel(); } catch {}
+      try { window.speechSynthesis.speak(u); } catch { clearTimeout(safety); finish(); }
+    });
   } catch (e) {
-    console.warn(e);
-    appendBubble("coach", "Network hiccup. Let's try again?");
-    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
-    ensureSRStart(140);
+    console.error("Web Speech fallback failed:", e);
+  } finally {
+    // Cooldown + SR resume mirror other paths
+    talking = false;
+    releaseSquelch();  
+    cooldown = true;
+    const cd = getTTSCooldown();
+    setTimeout(() => { cooldown = false; ensureSRStart?.(0); }, cd);
+    setStatus?.(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+  }
+}
+// speak function (requires: let ttsController=null, let ttsUrl=null, let ttsToken=0)
+async function speak(text) {
+  if (!voiceEnabled) return;                      // respect global voice toggle
+  const t = (text ?? "").trim();
+  if (!t) return;
+
+  cancelSpeech(); // stop anything in-flight first
+  const myToken = ++ttsToken;
+
+  ttsController = new AbortController();
+
+  try {
+    const res = await fetch("/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: t, voice: "alloy"}),
+      signal: ttsController.signal
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`TTS HTTP ${res.status}${errText ? `: ${errText}` : ""}`);
+    }
+
+    const blob = await res.blob();
+    const url  = URL.createObjectURL(blob);
+    ttsUrl = url;                                  // remember for cleanup
+
+    const audioNode = document.getElementById("ttsAudio");
+    if (audioNode) {
+      audioNode.setAttribute?.("playsinline", "");
+      audioNode.muted = false;
+      audioNode.volume = 1.0;
+      try { audioNode.pause(); } catch {}
+      audioNode.currentTime = 0;
+      audioNode.src = "";
+
+      await new Promise(r => setTimeout(r, 40));   // tiny settle for Safari
+
+      audioNode.src = url;
+      audioNode.load?.();
+
+      try {
+        await audioNode.play();
+        ttsStartedAt = Date.now(); // echo guard window
+      } catch (e) {
+        console.warn("Audio element play() failed; falling back to Web Speech:", e);
+        if (myToken === ttsToken) {
+          try { URL.revokeObjectURL(url); } catch {}
+          if (ttsUrl === url) ttsUrl = null;
+        }
+        await speakWeb(t);
+        return;
+      }
+
+await new Promise((resolve) => {
+  const onDone = () => {
+    audioNode.removeEventListener("ended", onDone);
+    audioNode.removeEventListener("pause", onDone);
+    audioNode.removeEventListener("emptied", onDone);
+    audioNode.removeEventListener("error", onDone);
+    if (myToken === ttsToken) {
+      try { URL.revokeObjectURL(url); } catch {}
+      if (ttsUrl === url) ttsUrl = null;
+    }
+    resolve();
+  };
+  const timer = setTimeout(onDone, 15000); // safety timeout in case Safari never fires 'ended'
+  const wrap = (fn) => (...a) => { clearTimeout(timer); fn(...a); };
+
+  audioNode.addEventListener("ended",   wrap(onDone), { once:true });
+  audioNode.addEventListener("pause",   wrap(onDone), { once:true });
+  audioNode.addEventListener("emptied", wrap(onDone), { once:true });
+  audioNode.addEventListener("error",   wrap(onDone), { once:true });
+});
+
+// start of Else
+} else {
+  await new Promise((resolve) => {
+    const a = new Audio(url);
+    a.setAttribute?.("playsinline", "");
+    a.muted = false;
+    a.volume = 1.0;
+
+    const cleanup = () => {
+      if (myToken === ttsToken) {
+        try { URL.revokeObjectURL(url); } catch {}
+        if (ttsUrl === url) ttsUrl = null;
+      }
+    };
+
+    a.onplay = () => {           // NEW: mirror audioEl listeners
+      talking = true;
+      if (USE_WEB_AUDIO_TTS) stopSR();   // only pause mic on iOS
+      setStatus("Speaking…");
+    };
+    a.onended = async () => {     // NEW: mirror cooldown + restart
+      cleanup();
+      talking = false;
+      cooldown = true;
+      const cd = getTTSCooldown();
+      setTimeout(() => { cooldown = false; ensureSRStart(cd + 20); }, cd);
+      resolve();
+    };
+    a.onerror = async () => {
+      console.warn("Temp Audio() error; falling back to Web Speech");
+      cleanup();
+      await speakWeb(t);
+      resolve();
+    };
+
+    a.play().then(() => { ttsStartedAt = Date.now(); })
+             .catch(async (e) => {
+                console.warn("Temp Audio() play() failed; falling back to Web Speech:", e);
+                cleanup();
+                await speakWeb(t);
+                resolve();
+             });
+  });
+}
+// end of Else
+
+  } catch (err) {
+    if (err?.name === "AbortError" || /AbortError/i.test(String(err))) return;
+    console.warn("Server TTS failed; using Web Speech fallback:", err);
+    await speakWeb(t);
   }
 }
 
-// ===== [BLOCK 9] FLOW CONTROL (START/STOP) ===================================
-async function startFlow(){
-  if (listening) return;
-  listening = true;
-  setStatus("Starting…");
+// ===== WebAudio TTS path for iOS (prevents route flipping) =====
+// ---- Desktop mic warm-up (prompts for mic permission once) ----
+let micPrimed = false;
+async function warmupMicOnce() {
+  if (micPrimed) return;
+  if (!navigator.mediaDevices?.getUserMedia) return;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    setTimeout(() => stream.getTracks().forEach(t => t.stop()), 200);
+    micPrimed = true;
+    if (AUDIO_DEBUG) console.log("[mic] warmup ok");
+  } catch (e) {
+    console.warn("[mic] warmup failed:", e);
+    setStatus("Mic blocked — click the lock icon → Site settings → Microphone: Allow");
+  }
+}
 
-  // Prime mic, then arm SR immediately (prevents first-utterance delay)
-  await requestMicOnce().catch(()=>{});
-  ensureSRStart(0);
+// speakWA
+async function speakWA(text) {
+  if (!voiceEnabled) return;
+  const t = (text ?? "").trim();
+  if (!t) return;
 
-  // Apply initial Study defaults by age
-  const age = Number(userProfile.age ?? ageEl?.value ?? 18);
-  setStudyAge(age);
-  setStudyEnabled(true);
-  updateBoardVisibility();
+  await ensureAudioContext();   // must be the unlocked one
+  cancelSpeech();
+  const myToken = ++ttsToken;
+  ttsController = new AbortController();
 
   try {
-    const seed = await callChat({ include_seed: true });
-    const reply = (seed.reply ?? seed.text ?? "").trim();
+    const res = await fetch("/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: t, voice: "alloy"}),
+      signal: ttsController.signal
+    });
+
+    if (!res.ok) {
+      const msg = await res.text().catch(() => "");
+      throw new Error(`TTS HTTP ${res.status}${msg ? `: ${msg}` : ""}`);
+    }
+
+    const ct = (res.headers.get("content-type") || "").toLowerCase();
+    if (!ct.includes("audio/")) {
+      const txt = await res.text().catch(() => "");
+      throw new Error("Non-audio TTS response: " + txt.slice(0, 120));
+    }
+
+    const abuf = await res.arrayBuffer();
+    if (ttsToken !== myToken) return;
+    await playTTS_iOS(abuf, t);  // <-- uses audioCtx + ttsGain
+  } catch (err) {
+    if (err?.name === "AbortError") return;
+    console.warn("[WA-TTS] fetch/decode failed; fallback to Web Speech:", err);
+    await speakWeb(t);           // may still be muted without a gesture, but better than silence
+  }
+}
+// Decide which speaker to use (keeps all existing call sites)
+async function speakSmart(text) {
+  if (USE_WEB_AUDIO_TTS) return speakWA(text);
+  return speak(text);
+}
+
+function chunkTextForTTS(text, maxChars = 220) {
+  const s = (text || "").trim();
+  if (!s) return [];
+  const sentences = s.split(/(?<=[.!?])\s+/);
+  const chunks = [];
+  let buf = "";
+  const push = () => { if (buf.trim()) chunks.push(buf.trim()); buf = ""; };
+  for (const sent of sentences) {
+    if ((buf + " " + sent).trim().length <= maxChars) {
+      buf = (buf ? buf + " " : "") + sent;
+    } else {
+      if (buf) push();
+      if (sent.length <= maxChars) {
+        buf = sent;
+      } else {
+        for (let i = 0; i < sent.length; i += maxChars) chunks.push(sent.slice(i, i + maxChars));
+        buf = "";
+      }
+    }
+  }
+  if (buf) push();
+  return chunks;
+}
+
+function beginTTS() {
+  talking = true;
+  squelchDuringTTS();     // <— NEW: hard mute SR during TTS
+  stopSR();               // pause mic on ALL platforms
+  ttsStartedAt = Date.now();
+}
+
+function finishTTS() {
+  talking   = false;
+  ttsEndedAt = Date.now();
+  releaseSquelch();       // <— NEW: keep SR muted a bit after audio ends
+  cooldown = true;
+  const cd = getTTSCooldown();
+  setTimeout(() => { cooldown = false; }, cd);
+  ensureSRStart(0);       // restart SR right away; squelch still guards finals
+}
+
+async function speakInChunks(text) {
+  if (!voiceEnabled) return;
+  const pieces = chunkTextForTTS(text);
+  for (const piece of pieces) {
+    await speakSmart(piece);  // iOS uses WebAudio, others use <audio>
+  }
+}
+
+
+/* ====================================
+   B18. Chat turn pipeline & responses
+   ==================================== */
+
+// ---------- Chat turn ----------
+async function chatTurn(userText){
+  try {
+    setStatus("Thinking…");
+
+    const data = await callChat({ user_text: userText, include_seed: false });
+
+    // Merge memory updates (unchanged)
+    if (data && data.memory_update) {
+      const mu = data.memory_update;
+
+      // In-memory merge
+      if (mu.memory_summary) {
+        userProfile.memory_summary = mu.memory_summary;
+      }
+      if (mu.goals_add && mu.goals_add.length) {
+        const existing = new Set((userProfile.goals || []).map(String));
+        mu.goals_add.forEach(g => existing.add(String(g)));
+        userProfile.goals = Array.from(existing).slice(0, 12);
+      }
+      if (mu.prefs) {
+        userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
+      }
+
+      // Persist to Firestore when signed in
+      try {
+        const uid = auth.currentUser?.uid;
+        if (uid) {
+          await setDoc(doc(db, "users", uid), {
+            memory_summary: userProfile.memory_summary || "",
+            goals: userProfile.goals || [],
+            prefs: userProfile.prefs || {},
+            lastMemoryUpdatedAt: Date.now()
+          }, { merge: true });
+        }
+      } catch (e) {
+        console.warn("Memory save failed (will try again next time):", e);
+      }
+    }
+
+    // ✅ Define reply BEFORE it’s referenced anywhere
+    const reply = ((data && (data.reply ?? data.text)) || "").trim();
+    modelEl.textContent = `Model: ${data?.model_used || data?.model || "?"}`;
+
+    
+
+    const didJSONBoard = !!(data.board && renderBoardFromJSON(data.board));
+    if (didJSONBoard) boardPinned = true;
+
+    //if (data.board && (data.board.kind === "lesson")) {
+     // try { logLessonSection(data.board.data || {}); } catch {}
+    //}
+
+    if (!didJSONBoard && shouldUpdateBoard(userText, reply)) {
+      renderBoardFromText(reply);
+      boardPinned = true;   // we drew something meaningful; keep it until the user acts
+    }
 
     if (reply) {
       appendBubble("coach", reply);
-      addToHistory({ sender: "coach", text: reply });
-      setLastCoachText(reply);
+      history.push({ sender: "coach", text: reply });
+      lastCoach = reply;
+      if (isChild() && studyMode) onCoachReplyForKid(reply);
+      cancelSpeech();
+      if (voiceEnabled) {
+        await speakInChunks(reply);
+        startSilenceTimer();
+      }
+    } else {
+      appendBubble("coach", "Sorry, I didn’t get a reply.");
+    }
+    
+    if (isChild() && studyMode && isGatekeepingPrompt(reply)) {
+       setTimeout(autoContinueGate, 1200);
+    }
 
-      if (seed.board && renderBoardFromJSON(seed.board)) {
-        // ok
-      } else if (isStudyEnabled()) {
-        renderBoardFromText(reply);
+    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+  } catch (err) {
+    console.error(err);
+    appendBubble("coach", "Network hiccup. Let's try again?");
+    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+    if (voiceEnabled) ensureSRStart(140);
+  }
+}
+
+
+/* ============================================================
+   B19. SpeechRecognition (robust lifecycle + interpreter mode)
+   ============================================================ */
+
+// ==================================================================
+// ROBUST SpeechRecognition with debounced start + clean state machine
+// ==================================================================
+const SRCls = window.SpeechRecognition || window.webkitSpeechRecognition;
+let recognizer      = null;
+let srPrimed        = false;
+let srPrimeAttempted = false;
+let srRunning       = false;
+let srStarting      = false;
+let srStartTimer    = null;
+let srKeepAlive     = null;
+let srLastHeardAt   = 0;
+// ==== LIVE INTERPRETER (throttled interims) ====
+let interpDebounce = null;
+let interpPending  = "";
+const INTERIM_THROTTLE_MS = 450;
+let ttsSquelchUntil = 0;                       // SR is ignored while Date.now() < this
+const isSquelched = () => Date.now() < ttsSquelchUntil;
+
+function squelchDuringTTS() {                  // call when TTS starts
+  ttsSquelchUntil = Number.MAX_SAFE_INTEGER;   // “infinite” until we release
+}
+function releaseSquelch() {                    // call when TTS ends
+  ttsSquelchUntil = Date.now() + ECHO_WINDOW_MS;
+}
+
+async function primeSROnce(timeoutMs = 800) {
+  if (srPrimed || srPrimeAttempted || !SRCls) return;
+  srPrimeAttempted = true;
+  return new Promise((resolve) => {
+    try {
+      const r = new SRCls();
+      r.lang = currentLang;
+      r.continuous = false;
+      r.interimResults = false;
+      let done = false;
+      const end = () => { if (done) return; done = true; try{ r.abort(); }catch{} resolve(); };
+      r.onstart = () => { srPrimed = true; setTimeout(end, 50); };
+      r.onerror = end;
+      r.onend = end;
+      try { r.start(); } catch { end(); }
+      setTimeout(end, timeoutMs);
+    } catch { resolve(); }
+  });
+}
+
+async function sendInterpreterChunk(text, isFinal = false) {
+  try {
+    const data = await callChat({ user_text: text, include_seed: false });
+    const translated = (data.reply ?? data.text ?? "").trim();
+    if (isFinal && studyMode) { renderBoardFromText(translated); }
+    if (!translated) return;
+
+    // Only bubble finals to reduce spam; still speak both
+    if (isFinal) {
+      appendBubble("coach", translated);
+      history.push({ sender: "coach", text: translated });
+      lastCoach = translated;
+    }
+    if (voiceEnabled) {
+      await speakInChunks(translated);
+    }
+  } catch (e) {
+    console.warn("[interpreter] chunk failed", e);
+  }
+}
+
+// Interim transcript HUD (helps iOS where finals can be delayed)
+let asrHUD = null;
+function setASRHUD(s) {
+  if (!asrHUD) return;
+  asrHUD.textContent = s || "";
+}
+
+// ==== PATCH[LOOKSLIKEECHO_COMPLETE] START ====
+// Detect whether the user's transcript `txt` is just the app's last TTS `coach`
+// being re-captured by the mic. Uses a time window + fuzzy similarity.
+// Safe for Safari/iOS (no Unicode property regex).
+function looksLikeEcho(txt, coach) {
+  if (!txt || !coach) return false;
+
+  // Are we inside or just after a TTS playback window?
+  const now = Date.now();
+  const withinEchoWindow =
+    talking ||                                  // TTS currently speaking
+    cooldown ||                                 // just finished speaking
+    (now - (ttsEndedAt || 0)) <= (ECHO_WINDOW_MS + 400) ||
+    (now - (ttsStartedAt || 0)) <= (ECHO_WINDOW_MS + 800);
+
+  // Normalize: lowercase, strip diacritics & punctuation, collapse spaces.
+  const norm = (s) => String(s)
+    .toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "") // drop combining marks
+    .replace(/[^a-z0-9\s]+/g, " ")                    // keep letters/numbers/spaces
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const a = norm(txt);
+  const b = norm(coach);
+  if (!a || !b) return false;
+
+  // Quick exact/containment matches (common for short utterances)
+  if (withinEchoWindow && (a === b || a.includes(b) || b.includes(a))) return true;
+
+  // Token overlap against the shorter text (Jaccard-like but denominator=min size)
+  const aTokens = a.split(" ").filter(Boolean);
+  const bTokens = b.split(" ").filter(Boolean);
+  const aSet = new Set(aTokens);
+  const bSet = new Set(bTokens);
+  let inter = 0;
+  for (const t of aSet) if (bSet.has(t)) inter++;
+  const minTok = Math.max(1, Math.min(aSet.size, bSet.size));
+  const tokRatio = inter / minTok; // 1.0 means every token in the shorter appears in the other
+
+  // Character bigrams + Dice coefficient (robust fuzzy similarity for short text)
+  const bigrams = (s) => {
+    const out = [];
+    for (let i = 0; i < s.length - 1; i++) {
+      const x = s[i], y = s[i + 1];
+      if (x !== " " && y !== " ") out.push(x + y);
+    }
+    return out;
+  };
+  const dice = (s1, s2) => {
+    const X = bigrams(s1), Y = bigrams(s2);
+    if (!X.length && !Y.length) return 1; // both empty-ish after normalization
+    const counts = new Map();
+    for (const g of X) counts.set(g, (counts.get(g) || 0) + 1);
+    let inter2 = 0;
+    for (const g of Y) {
+      const c = counts.get(g) || 0;
+      if (c) { inter2++; counts.set(g, c - 1); }
+    }
+    return (2 * inter2) / (X.length + Y.length);
+  };
+  const diceSim = dice(a, b);
+
+  // Small-utterance guard: don't over-flag real acknowledgments like "ok", "yes".
+  if (a.length <= 3) {
+    // only treat as echo if it's literally the same token in the window
+    return withinEchoWindow && a === b;
+  }
+
+  // Thresholds: stricter inside/near TTS; very strict otherwise.
+  if (withinEchoWindow) {
+    if (diceSim >= 0.82 || tokRatio >= 0.80) return true;
+  } else {
+    if (diceSim >= 0.94 && tokRatio >= 0.90) return true;
+  }
+
+  return false;
+}
+// ==== PATCH[LOOKSLIKEECHO_COMPLETE] END ====
+
+function ensureSRStart(delay = 40){
+  if (!SRCls) return;
+  if (!listening) return;
+  if (!voiceEnabled) return;
+  if (USE_WEB_AUDIO_TTS && talking) {                 // ✅ only block while speaking
+    if (!srStartTimer) srStartTimer = setTimeout(()=>{ srStartTimer=null; ensureSRStart(40); }, 80);
+  return;
+  }
+
+  if (srRunning || srStarting) return;
+
+  if (srStartTimer) return;
+  srStartTimer = setTimeout(()=>{
+    srStartTimer = null;
+    realStartSR();
+  }, Math.max(0, delay|0));
+}
+
+function cycleSRSoon(ms = 50){
+  if (!recognizer) return;
+  if (!listening) return;
+  if (!voiceEnabled) return;
+  if (USE_WEB_AUDIO_TTS && (talking || cooldown)) return; // iOS only
+  setTimeout(() => {
+    try { recognizer.stop(); } catch {}
+    // onend -> ensureSRStart()
+  }, ms);
+}
+
+function realStartSR(){
+  if (!SRCls || !listening || !voiceEnabled) return;
+
+  // iOS-only gate if speaking/cooldown
+  if (USE_WEB_AUDIO_TTS && (talking || cooldown)) return;
+
+  if (srRunning || srStarting) return;
+
+  try { recognizer && recognizer.abort(); } catch {}
+  recognizer = new SRCls();
+  recognizer.lang = currentLang;
+  recognizer.continuous = true;
+  recognizer.interimResults = true;
+  recognizer.maxAlternatives = 3;
+
+  recognizer.onstart = () => {
+    srPrimed = true; 
+    srStarting = false;
+    srRunning  = true;
+    srLastHeardAt = performance.now();
+    setStatus(`Listening… (${currentLang})`);
+  };
+  recognizer.onaudiostart = () => { srLastHeardAt = performance.now(); };
+  recognizer.onaudioend   = () => { srLastHeardAt = performance.now(); };
+  recognizer.onsoundstart = () => { srLastHeardAt = performance.now(); clearSilenceTimer(); };
+  recognizer.onspeechend  = () => { srLastHeardAt = performance.now(); };
+
+// ==== ROBUST onresult (finals from any slot; interim HUD) ====
+  recognizer.onresult = async (ev) => {
+  let finalTxt = "";
+  let interimTxt = "";
+
+//recognizer.onresult
+for (let i = ev.resultIndex; i < ev.results.length; i++) {
+  const r = ev.results[i];
+  const alt = (r[0]?.transcript || "");   // <-- transcript (not ranscript)
+  if (r.isFinal) finalTxt += (finalTxt ? " " : "") + alt;  // keep spaces between chunks
+  else interimTxt = alt;
+}
+
+if (!finalTxt) {
+  setASRHUD((interimTxt || "").trim());
+  return; // no network calls on interims
+}
+    setASRHUD("");
+
+    const txt = finalTxt.trim();
+    if (isSquelched()) {
+      if (AUDIO_DEBUG) console.log("[SR] squelched final:", txt);
+      cycleSRSoon(120);
+      return;
+    }
+    const speakingNow = talking || (audioEl && !audioEl.paused);
+    lastUserAction = Date.now();
+    nudgesSent = 0;               // reset nudge budget on speech
+    if (!txt) { cycleSRSoon(40); return; }
+    setStatus("Heard you…");
+
+    // iOS duplex gate: if we (unexpectedly) get a result while talking/cooldown, recycle SR
+    if (USE_WEB_AUDIO_TTS && talking) { cycleSRSoon(60); return; }   // ✅ allow during cooldown
+
+    // Desktop echo guard: drop if similar to coach and very close to TTS start
+     const ref = ttsEndedAt || ttsStartedAt;
+     const withinEchoWindow = (Date.now() - ref) < ECHO_WINDOW_MS;     // ✅ tighter to the real end
+
+    if (!IS_IOS && speakingNow && withinEchoWindow && looksLikeEcho(txt, lastCoach)) {
+      if (AUDIO_DEBUG) console.log("[SR] dropped echo during TTS window");
+      cycleSRSoon(40);
+      return;
+    }
+
+    // Language auto-switch
+    if (detectVietnamese(txt) && currentLang !== "vi-VN") {
+      currentLang = "vi-VN";
+      try { recognizer.abort(); } catch {}
+      return;
+
+    } else if (!detectVietnamese(txt) && currentLang !== "en-US") {
+      if (!/[^\x00-\x7F]/.test(txt)) {
+        currentLang = "en-US";
+        try { recognizer.abort(); } catch {}
+        return;
+      }
+    }
+
+    // Always-on echo guard (catches any stray self-hear cases)
+    if (looksLikeEcho(txt, lastCoach)) {
+      if (AUDIO_DEBUG) console.log("[SR] dropped self-echo:", txt);
+      srLastHeardAt = performance.now();
+      cycleSRSoon(40);
+      return;
+    }
+
+// ✅ If we're in Child Study mode and awaiting an answer, handle it FIRST and return.
+if (isChild() && studyMode && (typeof childFlow !== "undefined") && childFlow.awaiting) {
+  boardPinned = false;
+  appendBubble("you", txt);
+  history.push({ sender: "you", text: txt });
+  cycleSRSoon(40);
+  await handleChildAnswer(txt);
+  return;
+}
+
+// ✅ Normal path: append user bubble once, then route by mode.
+boardPinned = false;
+appendBubble("you", txt);
+history.push({ sender: "you", text: txt });
+
+if (interpreterMode) {
+  cycleSRSoon(40);
+  await sendInterpreterChunk(txt, /*isFinal=*/true);
+  return; // skip normal chatTurn
+}
+
+cycleSRSoon(40);
+await chatTurn(txt);
+  };
+
+  recognizer.onerror = (e) => {
+    const err = e?.error || "";
+    srRunning  = false;
+    srStarting = false;
+
+    if (err === "not-allowed" || err === "service-not-allowed"){
+      setStatus("Mic blocked — click the lock icon → Site settings → Microphone: Allow");
+      console.warn("[SR] not allowed; fix site permission");
+      return;
+    }
+    if (err === "aborted") {
+      ensureSRStart(200);
+      return;
+    }
+    console.warn("[SR] error:", err, e?.message || "");
+    ensureSRStart(err === "no-speech" ? 200 : 300);
+  };
+
+  recognizer.onend = () => {
+    srRunning = false;
+    srStarting = false;
+    if (!listening || !voiceEnabled) return;
+    ensureSRStart(60);
+  };
+
+  try {
+    srStarting = true;
+    recognizer.start();
+  } catch {
+    srStarting = false;
+    ensureSRStart(250);
+  }
+
+  clearInterval(srKeepAlive);
+  srKeepAlive = setInterval(() => {
+    if (!recognizer || !listening || !voiceEnabled) return;
+    if (((IS_IOS || USE_WEB_AUDIO_TTS) && (talking || cooldown)) || !srRunning) return;
+    const idle = performance.now() - srLastHeardAt;
+    if (idle > 10000) {
+      try { recognizer.abort(); } catch {}
+    }
+  }, 3000);
+}
+
+function stopSR(){
+  clearInterval(srKeepAlive);
+  srKeepAlive = null;
+  srRunning = false;
+  srStarting = false;
+  try { recognizer && recognizer.abort(); } catch {}
+  recognizer = null;
+  clearSilenceTimer();
+}
+
+
+/* ===========================================
+   B20. <audio> element hooks (SR coordination)
+   =========================================== */
+
+// ===== iOS-only mic pause for <audio> playback (duplex elsewhere) =====
+/*
+audioEl?.addEventListener("play", () => {
+  talking = true;                 // flip for ALL platforms
+  if (USE_WEB_AUDIO_TTS) stopSR();                       // hard-pause SR while speaking
+  setStatus("Speaking…");
+});
+audioEl?.addEventListener("ended", () => {
+  talking = false;
+  ttsEndedAt = Date.now();                             // ✅ record end
+  cooldown = true;                // small buffer after TTS everywhere
+  const cd = getTTSCooldown();
+  setTimeout(() => { cooldown = false; }, cd);
+  ensureSRStart(getTTSCooldown() + 20);
+});
+
+audioEl?.addEventListener("error", () => {
+  talking = false;
+  cooldown = true;
+  const cd = getTTSCooldown();
+  setTimeout(() => { cooldown = false; ensureSRStart(0); }, cd);
+});
+*/
+
+/* We pause SR on ALL platforms during audio playback to avoid self-hear. */
+
+audioEl?.addEventListener("play", () => {
+  beginTTS();                 // sets talking=true, squelchDuringTTS(), stopSR()
+  setStatus("Speaking…");
+});
+
+audioEl?.addEventListener("ended", () => {
+  finishTTS();                // releases squelch + restarts SR after cooldown
+});
+
+audioEl?.addEventListener("pause", () => {
+  // Some browsers fire 'pause' instead of 'ended' when src is cleared
+  finishTTS();
+});
+
+audioEl?.addEventListener("error", () => {
+  // If TTS errors, still release the squelch so SR can resume
+  finishTTS();
+});
+
+
+
+/* =========================================
+   B21. Start/Stop flow & typed message send
+   ========================================= */
+// ==== PATCH[START_FLOW_V2] ======================================
+async function startFlow(){
+  if (listening) return;
+
+  // Reset session state
+  resetConversationState();
+  initLessonSession();
+  clearLessonSections();
+  listening = true;
+  running   = true;
+  lastUserAction = Date.now();
+  nudgesSent = 0;
+
+  // Mode & UI
+  applyModeUI();
+  setStatus("Starting…");
+  console.info("[startFlow] begin", {
+    age: currentAge, lang: currentLang,
+    studyMode, interpreterMode, tutorMode, voiceEnabled
+  });
+
+  try {
+    // Audio + SR priming
+    await ensureAudioContext();   // iOS unlock
+    await warmupMicOnce();        // mic permission warmup
+    await primeSROnce();          // SR warmup
+    ensureSRStart(0);             // start listening immediately
+    console.debug("[startFlow] audio & SR primed");
+
+    // Seed turn
+    const seed  = await callChat({ include_seed: true });
+    const reply = (seed.reply ?? seed.text ?? "").trim();
+    modelEl.textContent = `Model: ${seed.model_used || seed.model || "?"}`;
+    console.groupCollapsed("[seed]");
+    console.log("model", seed.model_used || seed.model || "?");
+    console.log("reply", reply);
+    console.log("board?", !!seed.board && (seed.board.kind || Object.keys(seed.board||{})));
+    console.groupEnd();
+
+    if (reply) {
+      appendBubble("coach", reply);
+      history.push({ sender: "coach", text: reply });
+      lastCoach = reply;
+
+      const didJSON = !!(seed.board && renderBoardFromJSON(seed.board));
+      if (!didJSON && studyMode) renderBoardFromText(reply);
+      boardPinned = didJSON || studyMode;
+
+      cancelSpeech();
+      if (voiceEnabled) {
+        await speakInChunks(reply);
+        startSilenceTimer();
       }
 
-      if (voiceEnabled) { await speakInChunks(reply); startSilenceTimer(); }
+      if (isChild() && studyMode && isGatekeepingPrompt(reply)) {
+        console.debug("[startFlow] auto-continue gate in child study mode");
+        setTimeout(autoContinueGate, 1200);
+      }
     } else {
       appendBubble("coach", "I had trouble starting. Try again?");
     }
 
-    modelEl && (modelEl.textContent = `Model: ${seed?.model_used || seed?.model || "?"}`);
     setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
-    ensureSRStart(40);
+    if (voiceEnabled) ensureSRStart(20);
+    console.info("[startFlow] ready", { listening, voiceEnabled, lang: currentLang });
+
   } catch (e) {
-    console.warn(e);
+    console.error("[startFlow] error:", e);
+    cancelSpeech();
+    stopSR();
     setStatus("Idle");
     appendBubble("coach", "I had trouble starting. Try again?");
-    // keep SR available even if seed fails
-    ensureSRStart(0);
+    listening = false;
+    running   = false;
   }
 }
+// ==== /PATCH[START_FLOW_V2] =====================================
 
 function stopFlow(){
   listening = false;
+  running   = false;
   cancelSpeech();
   stopSR();
   setStatus("Idle");
 }
-// ===== [BLOCK 10] FILE/CAMERA HANDLERS =======================================
-let camStream = null;
-function openCameraModal() {
-  if (!navigator.mediaDevices?.getUserMedia) { alert("Camera not supported."); return; }
-  cameraModal.style.display = "flex";
-  navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false })
-    .then(stream => {
-      camStream = stream; cameraVideo.srcObject = stream;
-      captureBtn.style.display = "inline-block";
-      retakeBtn.style.display = "none";
-      sendSnapshotBtn.style.display = "inline-block";
-    })
-    .catch(err => { console.error(err); alert("Could not access camera."); cameraModal.style.display = "none"; });
-}
-function closeCameraModal() {
-  if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
-  cameraVideo.srcObject = null; cameraModal.style.display = "none";
-}
-function captureFrame(){
-  const w = cameraVideo.videoWidth, h = cameraVideo.videoHeight;
-  if (!w || !h) return;
-  cameraCanvas.width = w; cameraCanvas.height = h;
-  const ctx = cameraCanvas.getContext("2d"); ctx.drawImage(cameraVideo, 0, 0, w, h);
-  captureBtn.style.display = "none"; retakeBtn.style.display = "inline-block"; sendSnapshotBtn.style.display = "inline-block";
-}
-function dataURLToBlob(dataURL) {
-  const [head, data] = dataURL.split(',');
-  const mime = head.match(/:(.*?);/)[1];
-  const bin  = atob(data);
-  const arr  = new Uint8Array(bin.length);
-  for (let i=0;i<bin.length;i++) arr[i] = bin.charCodeAt(i);
-  return new Blob([arr], { type: mime });
-}
 
-async function sendFileToAnalyze(file, userPrompt = "Please help me with this.") {
-  lastUserAction = Date.now();
-  setBoardPreviewFromFile(file);
-
-  const form = new FormData();
-  form.append("file", file);
-
-  const user = auth.currentUser;
-  form.append("uid", user?.uid || "");
-  const profileName = `${userProfile.firstName || ""} ${userProfile.lastName || ""}`.trim();
-  const domName = `${firstNameEl?.value || ""} ${lastNameEl?.value || ""}`.trim();
-  form.append("name", profileName || domName || (user?.email?.split("@")[0] || "Friend"));
-  form.append("age", Number(userProfile.age ?? ageEl?.value ?? 18));
-  form.append("mode", (Number(userProfile.age ?? ageEl?.value ?? 18) < 13) ? "child" : "adult");
-  form.append("prompt", userPrompt);
-  form.append("lang", currentLang);
-
-  setStatus("Analyzing…");
-  try {
-    const res = await fetch("/analyze", { method: "POST", body: form });
-    if (!res.ok) throw new Error(await res.text());
-    const data = await res.json();
-    const reply = (data.text || "I’ve received the file.").trim();
-
-    appendBubble("coach", reply);
-    addToHistory({ sender: "coach", text: reply });
-    setLastCoachText(reply);
-
-    if ((data.board && renderBoardFromJSON(data.board)) || shouldUpdateBoard(userPrompt, reply)) {
-      if (!data.board) renderBoardFromText(reply);
-    }
-
-    if (voiceEnabled){ await speakInChunks(reply); startSilenceTimer(); }
-    else setStatus("Voice off");
-  } catch (e) {
-    console.error(e);
-    appendBubble("coach", "I couldn't analyze that file right now.");
-    setStatus("Ready");
-  }
-}
-
-// ===== [BLOCK 11] AUTH & UI STATE ============================================
-function show(el) { if (el) el.style.display = "inline-block"; }
-function hide(el) { if (el) el.style.display = "none"; }
-function setText(el, t){ if (el) el.textContent = t; }
-
-function unhideLoginInputs() {
-  const loginFields = document.getElementById("login-form") || document.getElementById("loginFields");
-  if (loginFields) loginFields.style.display = "flex";
-  show(emailEl); show(passEl);
-  try {
-    emailEl?.setAttribute("autocomplete", "username");
-    passEl?.setAttribute("autocomplete", "current-password");
-  } catch {}
-}
-
-function unhideSignupInputs() {
-  const signupFields = document.getElementById("signupFields");
-  const loginFields  = document.getElementById("login-form") || document.getElementById("loginFields");
-  if (signupFields) signupFields.style.display = "grid";
-  if (loginFields)  loginFields.style.display  = "none";
-
-  [firstNameEl, lastNameEl, ageEl, sexEl, langEl,
-   document.getElementById("emailSignup"),
-   document.getElementById("passwordSignup")
-  ].forEach(el => { if (el) el.style.display = "inline-block"; });
-
-  if (firstNameEl) firstNameEl.value = "";
-  if (lastNameEl)  lastNameEl.value  = "";
-  if (ageEl)       ageEl.value       = "";
-  const emailSignupEl = document.getElementById("emailSignup");
-  const passSignupEl  = document.getElementById("passwordSignup");
-  if (emailSignupEl) emailSignupEl.value = "";
-  if (passSignupEl)  passSignupEl.value  = "";
-  if (sexEl)  sexEl.selectedIndex  = 0;
-  if (langEl) langEl.selectedIndex = 0;
-}
-
-// --- Unified sign-in helper (used by outer Login, inner Enter Login, and Enter-key submit)
-async function doSignIn() {
-  const email = emailEl?.value?.trim();
-  const pass  = passEl?.value?.trim();
-  if (!email || !pass) { alert("Please enter both email and password"); return; }
-
-  try {
-    loginBtn && (loginBtn.disabled = true);
-    const enterLoginBtn = document.getElementById("enterLogin");
-    enterLoginBtn && (enterLoginBtn.disabled = true);
-
-    setText(authStatusEl, "Signing in…");
-    await signInWithEmailAndPassword(auth, email, pass);
-    // onAuthStateChanged will handle the post-login UI and startFlow()
-  } catch (e2) {
-    const code = e2?.code || "";
-    if (code === "auth/user-not-found") {
-      alert("No account found for this email. Please sign up.");
-      unhideSignupInputs();
-      setText(authStatusEl, "Create your account");
-    } else if (code === "auth/wrong-password") {
-      alert("Incorrect password. Please try again."); passEl?.focus();
-      setText(authStatusEl, "Not signed in");
-    } else if (code === "auth/invalid-email") {
-      alert("Please enter a valid email address."); emailEl?.focus();
-      setText(authStatusEl, "Not signed in");
-    } else {
-      alert("Login failed: " + (e2?.message || e2));
-      setText(authStatusEl, "Not signed in");
-    }
-  } finally {
-    loginBtn && (loginBtn.disabled = false);
-    const enterLoginBtn = document.getElementById("enterLogin");
-    enterLoginBtn && (enterLoginBtn.disabled = false);
-  }
-}
-
-// Robust auth state: never let a profile fetch error block UI updates
-onAuthStateChanged(auth, async (user) => {
-  // console.log("onAuthStateChanged:", user?.uid || null); // optional debug
-  if (user) {
-    try {
-      currentUid = user.uid;
-      setText(authStatusEl, `Signed in as ${user.email}`);
-
-      let snap = null;
-      try {
-        snap = await getDoc(doc(db, "users", user.uid));
-      } catch (err) {
-        console.warn("User profile fetch failed (proceeding without profile):", err);
-      }
-      userProfile = (snap && snap.exists()) ? (snap.data() || {}) : (userProfile || {});
-
-      // Fill DOM fields if available
-      firstNameEl && (firstNameEl.value = userProfile.firstName || "");
-      lastNameEl  && (lastNameEl.value  = userProfile.lastName  || "");
-      ageEl       && (ageEl.value       = userProfile.age       || "");
-      sexEl       && (sexEl.value       = userProfile.sex       || "");
-      langEl      && (langEl.value      = userProfile.lang      || langEl.value || "en-US");
-
-      currentLang = userProfile.lang || currentLang || "en-US";
-      setStudyAge(Number(userProfile.age ?? ageEl?.value ?? 18));
-
-      // Hide auth form controls (logged in)
-      ["login-form", "loginFields", "signupFields"].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.style.display = "none";
-      });
-      hide(emailEl); hide(passEl);
-      hide(loginBtn); hide(signupBtn); show(logoutBtn);
-
-      if (!listening) { try { await startFlow(); } catch (e) { console.warn("startFlow error:", e); } }
-    } catch (fatal) {
-      console.error("Auth state handler error (continuing):", fatal);
-      hide(loginBtn); hide(signupBtn); show(logoutBtn);
-      ["login-form", "loginFields", "signupFields"].forEach(id => { const el = document.getElementById(id); if (el) el.style.display = "none"; });
-      hide(emailEl); hide(passEl);
-      setText(authStatusEl, "Signed in (profile unavailable)");
-      if (!listening) { try { await startFlow(); } catch {} }
-    }
-  } else {
-    currentUid = null;
-    userProfile = {};
-    show(loginBtn); show(signupBtn); hide(logoutBtn);
-    ["login-form", "loginFields", "signupFields"].forEach(id => {
-      const el = document.getElementById(id);
-      if (el) el.style.display = "none";
-    });
-    hide(emailEl); hide(passEl);
-    setText(authStatusEl, "Not signed in");
-    stopFlow();
-  }
-});
-
-// Outer Login button: first click reveals fields; second click signs in.
-loginBtn?.addEventListener("click", async (e) => {
-  e.preventDefault();
-  if (auth.currentUser) { if (!listening) { try { await startFlow(); } catch {} } return; }
-
-  const loginFields  = document.getElementById("login-form") || document.getElementById("loginFields");
-  const visible = loginFields && window.getComputedStyle(loginFields).display !== "none";
-
-  if (!visible) {
-    unhideLoginInputs();
-    setText(authStatusEl, "Please sign in");
-    emailEl?.focus();
-    return;
-  }
-
-  // If visible, treat this as submit
-  await doSignIn();
-});
-
-// Inner "Enter Login" button inside the form
-document.getElementById("enterLogin")?.addEventListener("click", async (e) => {
-  e.preventDefault();
-  await doSignIn();
-});
-
-// Intercept actual form submit (e.g., pressing Enter) to prevent page reload
-const loginFormEl = document.getElementById("login-form");
-loginFormEl?.addEventListener("submit", async (e) => {
-  e.preventDefault();
-  await doSignIn();
-});
-
-signupBtn?.addEventListener("click", () => {
-  unhideSignupInputs();
-  setText(authStatusEl, "Create your account");
-});
-
-document.getElementById("enterSignup")?.addEventListener("click", async () => {
-  const email = document.getElementById("emailSignup")?.value?.trim();
-  const pass  = document.getElementById("passwordSignup")?.value?.trim();
-  const firstName = firstNameEl?.value?.trim();
-  const lastName  = lastNameEl?.value?.trim();
-  const age  = ageEl?.value?.trim();
-  const sex  = sexEl?.value;
-  const lang = langEl?.value;
-
-  if (!email || !pass || !firstName || !age || !lang) {
-    alert("Please fill out all required fields."); unhideSignupInputs(); return;
-  }
-
-  try {
-    const cred = await createUserWithEmailAndPassword(auth, email, pass);
-    await setDoc(doc(db, "users", cred.user.uid), {
-      firstName, lastName, age: parseInt(age, 10), sex, lang
-    });
-    alert("✅ Signup successful! Welcome to Sunny.");
-  } catch (e) {
-    alert("Signup failed: " + e.message); unhideSignupInputs();
-  }
-});
-
-logoutBtn?.addEventListener("click", async () => {
-  try { stopFlow(); await signOut(auth); } catch (e) { alert("Logout failed: " + e.message); }
-});
-// ===== [BLOCK 12] CHAT SEND & INPUT EVENTS ===================================
-sendBtn?.addEventListener("click", async (e) => {
-  e.preventDefault();
-  await sendTypedMessage();
-});
-textEl?.addEventListener("keydown", async (e) => {
-  if (e.key === "Enter") { e.preventDefault(); await sendTypedMessage(); }
-});
-
-// Voice toggle: wakes SR when turned on
-voiceBtn?.addEventListener("click", async () => {
-  voiceEnabled = !voiceEnabled;
-  try { voiceBtn.setAttribute("aria-pressed", voiceEnabled ? "true" : "false"); } catch {}
-  setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
-  if (voiceEnabled) { await requestMicOnce().catch(()=>{}); ensureSRStart(0); } else { stopSR(); }
-});
-
+// Send typed message
 async function sendTypedMessage(){
-  const txt = (textEl?.value || "").trim(); lastUserAction = Date.now();
+  const txt = (textEl?.value || "").trim();
+  lastUserAction = Date.now();
+  nudgesSent = 0;
   if (!txt) return;
 
-  if (detectVietnamese(txt) && currentLang !== "vi-VN") { currentLang="vi-VN"; try { recognizer?.abort?.(); } catch{} }
-  else if (!detectVietnamese(txt) && currentLang !== "en-US" && !/[^\x00-\x7F]/.test(txt)) { currentLang="en-US"; try { recognizer?.abort?.(); } catch{} }
-
+  if (detectVietnamese(txt) && currentLang !== "vi-VN") {
+    currentLang = "vi-VN";
+    try { recognizer?.abort?.(); } catch {}
+  } else if (!detectVietnamese(txt) && currentLang !== "en-US") {
+    if (!/[^\x00-\x7F]/.test(txt)) {
+      currentLang = "en-US";
+      try { recognizer?.abort?.(); } catch {}
+    }
+  }
   boardPinned = false;
   appendBubble("you", txt);
-  addToHistory({ sender: "you", text: txt });
+  history.push({ sender: "you", text: txt });
   textEl.value = "";
   sendBtn && (sendBtn.disabled = true);
-  try { await chatTurn(txt); } finally { sendBtn && (sendBtn.disabled = false); textEl?.focus(); }
-}
-// ===== [BLOCK 13] CAMERA/UPLOAD WIRING =======================================
-cameraBtn?.addEventListener("click", openCameraModal);
-closeCameraBtn?.addEventListener("click", closeCameraModal);
-captureBtn?.addEventListener("click", captureFrame);
-retakeBtn?.addEventListener("click", () => {
-  captureBtn.style.display = "inline-block";
-  retakeBtn.style.display = "none";
-  sendSnapshotBtn.style.display = "inline-block";
-});
-sendSnapshotBtn?.addEventListener("click", async () => {
-  cameraCanvas.toBlob(async (blob) => {
-    if (!blob) return;
-    await sendFileToAnalyze(new File([blob], "snapshot.jpg", { type: "image/jpeg" }), "Explain this homework/photo.");
-    closeCameraModal();
-  }, "image/jpeg", 0.92);
-});
-uploadBtn?.addEventListener("click", () => fileInput?.click());
-fileInput?.addEventListener("change", async (e) => {
-  const file = e.target.files?.[0]; if (!file) return;
-  setBoardPreviewFromFile(file);
-  await sendFileToAnalyze(file, "Please help me with this file.");
-  fileInput.value = "";
-});
-
-// ===== [BLOCK 14] MISC (LANG SAVE, INACTIVITY PAUSE) =========================
-try {
-  const savedLang = localStorage.getItem("lastPreferredLang");
-  if (savedLang) { currentLang = savedLang; setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off"); }
-} catch {}
-(langEl || document.getElementById("lang"))?.addEventListener("change", () => {
-  currentLang = (langEl?.value || "en-US"); try { recognizer?.abort?.(); } catch {}
-  setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
-  try { localStorage.setItem("lastPreferredLang", currentLang); } catch {}
-});
-
-const INACTIVITY_MS = 2 * 60 * 1000;
-setInterval(() => {
-  if (listening && !talking && (Date.now() - lastUserAction) > INACTIVITY_MS) {
-    stopFlow();
-    setStatus("Paused for inactivity");
+  try {
+    await chatTurn(txt);
+  } finally {
+    sendBtn && (sendBtn.disabled = false);
+    textEl?.focus();
   }
-}, 15000);
+}
 
-// ===== [BLOCK 15] BOOT =======================================================
+
+/* ======================================
+   B22. Auth state wiring & UI transitions
+   ====================================== */
+
+// Update UI when login state changes
+onAuthStateChanged(auth, async (user) => {
+  const authForm    = document.getElementById("authForm");
+  const signupFields= document.getElementById("signupFields");
+  const loginFields = document.getElementById("login-form") || document.getElementById("loginFields");
+
+  if (user) {
+    await loadLearnerProfile(user.uid);
+    resetConversationState(); 
+    const uid = user.uid;
+    const profileRef = doc(db, "users", uid);
+    const snap = await getDoc(profileRef);
+    const profile = snap.exists() ? snap.data() : {};
+    userProfile = profile || {};
+    emailEl && (emailEl.style.display = "none");
+    passEl  && (passEl.style.display  = "none");
+    loginFields  && (loginFields.style.display  = "none");
+    signupFields && (signupFields.style.display = "none");
+
+    firstNameEl && (firstNameEl.style.display = "none");
+    lastNameEl  && (lastNameEl.style.display  = "none");
+    ageEl       && (ageEl.style.display       = "none");
+    sexEl       && (sexEl.style.display       = "none");
+    langEl      && (langEl.style.display      = "none");
+
+    loginBtn   && (loginBtn.style.display   = "none");
+    signupBtn  && (signupBtn.style.display  = "none");
+    logoutBtn  && (logoutBtn.style.display  = "inline-block");
+    signupExtra&& (signupExtra.style.display= "none");
+    authForm   && (authForm.style.display   = "none");
+
+    currentUid  = uid;
+    currentLang = profile.lang || currentLang || "en-US";
+
+    firstNameEl && (firstNameEl.value = profile.firstName || "");
+    lastNameEl  && (lastNameEl.value  = profile.lastName  || "");
+    ageEl       && (ageEl.value       = profile.age       || "");
+    sexEl       && (sexEl.value       = profile.sex       || "");
+    if (langEl) langEl.value = profile.lang || langEl.value || "en-US";
+
+    // NEW: initialize mode defaults by age (adult board ON by default)
+    userToggledVoice = false;
+    currentAge = Number(profile.age ?? ageEl?.value ?? 18);
+    if (typeof userProfile.age === "number" && ageEl) ageEl.value = String(userProfile.age);
+    applyModeUI();
+
+    statusEl && (statusEl.textContent = voiceEnabled ? "Ready" : "Voice off");
+    authStatusEl && (authStatusEl.textContent = `Signed in as ${profile.firstName || user.email}`);
+
+    // Auto-start the session when signed in (with iOS gesture warmup if needed)
+    if (!listening) {
+      if (IS_IOS && !iosAudioPrimed) {
+        setStatus("Tap anywhere to begin audio…");
+        const go = async () => {
+          await warmupIOSAudio();
+          await startFlow();
+        };
+        window.addEventListener("pointerdown", go, { once: true, passive: true });
+      } else {
+        try { await startFlow(); } catch (e) { console.warn("auto start failed", e); }
+      }
+    }
+
+  } else {
+    resetConversationState(); 
+    currentUid = null;
+
+    firstNameEl && (firstNameEl.style.display = "none");
+    lastNameEl  && (lastNameEl.style.display  = "none");
+    ageEl       && (ageEl.style.display       = "none");
+    sexEl       && (sexEl.style.display       = "none");
+    langEl      && (langEl.style.display      = "none");
+    emailEl     && (emailEl.style.display     = "none");
+    passEl      && (passEl.style.display      = "none");
+
+    loginBtn   && (loginBtn.style.display   = "inline-block");
+    signupBtn  && (signupBtn.style.display  = "inline-block");
+    logoutBtn  && (logoutBtn.style.display  = "none");
+    signupExtra&& (signupExtra.style.display= "none");
+    authStatusEl && (authStatusEl.textContent = "Not signed in");
+    userProfile = { age: Number(ageEl?.value || 0), assessed_v1:false, mastery:{}, goals:[], prefs:{} };
+    setStatus("Logged out");
+
+    // Auto-stop when signed out.
+    try { stopFlow(); } catch {}
+  }
+});
+
+// Ensure auth row is visible at load
+const authRow = logoutBtn?.parentElement;
+if (authRow) authRow.style.display = "flex";
+logoutBtn  && (logoutBtn.style.display  = "none");
+loginBtn   && (loginBtn.style.display   = "inline-flex");
+signupBtn  && (signupBtn.style.display  = "inline-flex");
+
+
+/* ============================================
+   B23. Mobile UI injections & DOM ready wiring
+   ============================================ */
+
+// ======= MOBILE UI INJECTIONS (icons toolbar + mode popover + chat row layout) =======
+function injectMobileUIOnce(){
+  if (!MOBILE_MQ.matches) return;
+
+  // 1) Keep Send inline at end of the text field (single row grid)
+  const chatRow = sendBtn?.parentElement;
+  if (chatRow && !chatRow.classList.contains("chat-row")){
+    chatRow.classList.add("chat-row");
+  }
+
+  // Inject a tiny stylesheet so we don't touch your global CSS file
+  if (!document.getElementById("mobile-ui-style")){
+    const style = document.createElement("style");
+    style.id = "mobile-ui-style";
+    style.textContent = `
+@media (max-width:520px){
+  html,body{height:100%; overflow-x:hidden;}
+  body{padding-bottom:calc(110px + env(safe-area-inset-bottom));}
+  /* Chat row: input expands, Send hugs right edge */
+  .chat-row{display:grid; grid-template-columns:1fr auto; gap:8px; margin-bottom:8px;}
+  .chat-row input#text{min-width:0;}
+  /* Hide the large button row on mobile to free space */
+  #cameraUploadRow{display:none !important;}
+  /* Compact toolbar (one grid line) */
+  #mobileToolbar{display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin:6px 0 8px;}
+  #mobileToolbar .icon-btn{
+    height:44px; border-radius:10px; border:1px solid rgba(255,255,255,.2);
+    background:#0b1231; color:#e0f7fa; font-size:20px; display:flex; align-items:center; justify-content:center;
+  }
+  /* Sticky control panel so buttons don't hide under Safari bar */
+  #controlPanel{ position:sticky; bottom:0; z-index:10; padding-bottom:env(safe-area-inset-bottom); }
+  /* Mode popover */
+  /* Popover sits just above the toolbar, anchored to controlPanel */
+  #modeMenu{
+    position:absolute; left:12px; right:12px;
+    bottom:56px;
+    background:#0b1231; border:1px solid #283056; border-radius:12px; padding:10px;
+    display:none; z-index:1001; box-shadow:0 10px 24px rgba(0,0,0,.35);
+  }
+  #modeMenu.open{display:grid; grid-template-columns:repeat(4,1fr); gap:10px;}
+  #modeMenu .toggle{
+    display:flex; flex-direction:column; align-items:center; justify-content:center;
+    height:60px; border-radius:10px; border:1px solid #283056; background:#132048; color:#e0f7fa; font-size:12px;
+  }
+  #modeMenu .toggle[aria-pressed="true"]{ outline:2px solid #90e0ef; }
+  #logoutBtn{ display:none !important; }
+  /* Ensure last content never hides under sticky CP */
+  #bottomSafeSpacer{height:calc(80px + env(safe-area-inset-bottom));}
+}
+    `;
+    document.head.appendChild(style);
+  }
+
+  // 2) One-line icon toolbar (🚪, 📷, 📎, ⚙️)
+  if (!document.getElementById("mobileToolbar")){
+    const toolbar = document.createElement("div");
+    toolbar.id = "mobileToolbar";
+    toolbar.innerHTML = `
+      <button id="iconLogout" class="icon-btn" aria-label="Logout" title="Logout">🚪</button>
+      <button id="iconCamera" class="icon-btn" aria-label="Camera" title="Camera">📷</button>
+      <button id="iconUpload" class="icon-btn" aria-label="Upload" title="Upload">📎</button>
+      <button id="iconMode"   class="icon-btn" aria-haspopup="true" aria-expanded="false" title="Mode">⚙️</button>
+    `;
+    if (controlPanel) {
+  const anchor = controlPanel.firstChild || null; // only children of controlPanel
+  controlPanel.insertBefore(toolbar, anchor);
+} else {
+  // Fallback: just append near the bottom if #controlPanel isn't present
+  document.body.appendChild(toolbar);
+}
+  }
+
+  // 3) Mode popover (Study, Interpreter, Tutor, Voice)
+  if (!document.getElementById("modeMenu")){
+    const pop = document.createElement("div");
+    pop.id = "modeMenu";
+    pop.innerHTML = `
+      <button id="toggleStudy"       class="toggle" aria-pressed="${studyMode}">🎓<span>Study</span></button>
+      <button id="toggleInterpreter" class="toggle" aria-pressed="${interpreterMode}">🌐<span>Interp.</span></button>
+      <button id="toggleTutor"       class="toggle" aria-pressed="${tutorMode}">📘<span>Tutor</span></button>
+      <button id="toggleVoice"       class="toggle" aria-pressed="${voiceEnabled}">🔊<span>Voice</span></button>
+    `;
+    (controlPanel || document.body).appendChild(pop);
+  }
+
+  // Spacer to keep bottom controls above Safari toolbar
+  if (!document.getElementById("bottomSafeSpacer")){
+    const sp = document.createElement("div");
+    sp.id = "bottomSafeSpacer";
+    document.body.appendChild(sp);
+  }
+
+  // Wire toolbar
+  $("#iconLogout")?.addEventListener("click", ()=> logoutBtn?.click());
+  $("#iconCamera")?.addEventListener("click", ()=> cameraBtn?.click());
+  $("#iconUpload")?.addEventListener("click", ()=> uploadBtn?.click());
+
+  const modeBtn = $("#iconMode");
+  const modeMenu = document.getElementById("modeMenu");
+  modeBtn?.addEventListener("click", (e)=>{
+    e.preventDefault();
+    const open = !modeMenu.classList.contains("open");
+    modeMenu.classList.toggle("open", open);
+    modeBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+
+  // Close popover on outside tap / ESC
+  document.addEventListener("click", (e)=>{
+    const mm = document.getElementById("modeMenu");
+    const mb = document.getElementById("iconMode");
+    if (!mm || !mb) return;
+    if (!mm.classList.contains("open")) return;
+    const within = mm.contains(e.target) || mb.contains(e.target);
+    if (!within) mm.classList.remove("open");
+  });
+  document.addEventListener("keydown", (e)=>{
+    if (e.key === "Escape") document.getElementById("modeMenu")?.classList.remove("open");
+  });
+
+  // Wire popover toggles (proxy to existing buttons / logic)
+  const refreshModeMenu = ()=>{
+    $("#toggleStudy")?.setAttribute("aria-pressed", studyMode ? "true":"false");
+    $("#toggleInterpreter")?.setAttribute("aria-pressed", interpreterMode ? "true":"false");
+    $("#toggleTutor")?.setAttribute("aria-pressed", tutorMode ? "true":"false");
+    $("#toggleVoice")?.setAttribute("aria-pressed", voiceEnabled ? "true":"false");
+  };
+
+  $("#toggleStudy")?.addEventListener("click", ()=>{
+    studyBtn?.click();
+    updateBoardVisibility();
+    refreshModeMenu();
+  });
+  $("#toggleInterpreter")?.addEventListener("click", ()=>{
+    interpreterBtn?.click();
+    refreshModeMenu();
+  });
+  $("#toggleTutor")?.addEventListener("click", ()=>{
+    tutorBtn?.click();
+    refreshModeMenu();
+  });
+  $("#toggleVoice")?.addEventListener("click", ()=>{
+    userToggledVoice = true;
+    setVoiceEnabled(!voiceEnabled);   // voice off also turns mic off
+    refreshModeMenu();
+  });
+
+  refreshModeMenu();
+  updateBoardVisibility();
+}
+
+// DOM ready
 window.addEventListener("DOMContentLoaded", () => {
-  // Ensure logout button exists (if not present in HTML)
+  // Prime iOS audio & mic on first gesture
+  ["touchstart","pointerdown","mousedown","click"].forEach(evt => {
+    window.addEventListener(evt, warmupIOSAudio, { once: true, passive: true });
+  });
+  ["touchstart","pointerdown","mousedown","click"].forEach(evt => {
+    window.addEventListener(evt, warmupMicOnce, { once: true, passive: true });
+  });
+  loginBtn?.addEventListener("click",   warmupIOSAudio, { once: true });
+  signupBtn?.addEventListener("click",  warmupIOSAudio, { once: true });
+  sendBtn?.addEventListener("click",    warmupIOSAudio, { once: true });
+  studyBtn?.addEventListener("click",   warmupIOSAudio, { once: true });
+  interpreterBtn?.addEventListener("click", warmupIOSAudio, { once: true });
+  tutorBtn?.addEventListener("click",   warmupIOSAudio, { once: true });
+
+  // Interim HUD under status (safe insert)
+if (!document.getElementById("asrHUD")) {
+  asrHUD = document.createElement("div");
+  asrHUD.id = "asrHUD";
+  asrHUD.style.cssText = "margin:6px 0 0; font-size:12px; opacity:.75; min-height:1em;";
+
+  // Prefer placing right after the status line if it exists
+  const anchor = document.getElementById("statusRow") || statusEl || null;
+  if (anchor && anchor.parentNode) {
+    // doesn't care about parent—just place after the anchor
+    anchor.insertAdjacentElement("afterend", asrHUD);
+  } else if (controlPanel) {
+    controlPanel.appendChild(asrHUD);
+  } else {
+    document.body.appendChild(asrHUD);
+  }
+} else {
+  asrHUD = document.getElementById("asrHUD");
+}
+  // If #logoutBtn is missing in HTML, create it next to Login.
   if (!logoutBtn && loginBtn?.parentElement) {
     const b = document.createElement("button");
-    b.id = "logoutBtn"; b.className = "btn"; b.textContent = "Logout"; b.style.display = "none";
+    b.id = "logoutBtn";
+    b.className = "btn";
+    b.textContent = "Logout";
+    b.style.display = "none";
     loginBtn.parentElement.appendChild(b);
-    logoutBtn = b;
+    logoutBtn = b; // update the ref
   }
 
-  // Default status
-  setStatus("Idle");
+  cameraBtn?.addEventListener("click", openCameraModal);
+  closeCameraBtn?.addEventListener("click", closeCameraModal);
 
-  // If already signed in (e.g., refresh), onAuthStateChanged will start the flow
+  captureBtn?.addEventListener("click", () => { captureFrame(); });
+  retakeBtn?.addEventListener("click", () => {
+    captureBtn.style.display = "inline-block";
+    retakeBtn.style.display = "none";
+    sendSnapshotBtn.style.display = "inline-block";
+  });
+  sendSnapshotBtn?.addEventListener("click", async () => {
+    cameraCanvas.toBlob(async (blob) => {
+      if (!blob) return;
+      await sendFileToAnalyze(new File([blob], "snapshot.jpg", { type: "image/jpeg" }), "Explain this homework/photo.");
+      closeCameraModal();
+    }, "image/jpeg", 0.92);
+  });
+
+  uploadBtn?.addEventListener("click", () => fileInput?.click());
+  fileInput?.addEventListener("change", async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBoardPreviewFromFile(file);
+    await sendFileToAnalyze(file, "Please help me with this file.");
+    fileInput.value = "";
+  });
+
+  const loginForm = document.getElementById("login-form");
+  if (loginForm) {
+    loginForm.addEventListener('submit', function (e) {
+      e.preventDefault();
+      console.log("Login form submitted");
+    });
+  }
+
+  const loginFields  = document.getElementById("loginFields");
+  const signupFields = document.getElementById("signupFields");
+
+  // keep currentLang synced with selector
+  const langSel = document.getElementById("lang") || document.getElementById("language");
+  langSel?.addEventListener("change", () => {
+    currentLang = langSel.value || "en-US";
+    try { recognizer?.abort?.(); } catch {}
+    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+  });
+
+  sendBtn?.addEventListener("click", (e) => {
+    e.preventDefault();
+    sendTypedMessage();
+  });
+  textEl?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      sendTypedMessage();
+    }
+  });
+
+  const showInline = (el) => el && (el.style.display = "inline-block");
+  const hide       = (el) => el && (el.style.display = "none");
+  const setText    = (el, t) => el && (el.textContent = t);
+
+  function unhideLoginInputs() {
+    const loginFields = document.getElementById("login-form") || document.getElementById("loginFields");
+    const emailEl = document.getElementById("email");
+    const passEl  = document.getElementById("password");
+    if (loginFields) loginFields.style.display = "flex";
+    showInline(emailEl);
+    showInline(passEl);
+    const signupFields = document.getElementById("signupFields");
+    hide(signupFields);
+  }
+
+  // Show Sign Up as a 2-row grid and CLEAR any previous values.
+  function unhideSignupInputs() {
+    const signupFields = document.getElementById("signupFields");
+    const loginFields  = document.getElementById("login-form") || document.getElementById("loginFields");
+
+    if (signupFields) signupFields.style.display = "grid";
+    if (loginFields)  loginFields.style.display  = "none";
+
+    [firstNameEl, lastNameEl, ageEl, sexEl, langEl,
+     document.getElementById("emailSignup"),
+     document.getElementById("passwordSignup")
+    ].forEach(el => { if (el) el.style.display = "inline-block"; });
+
+    if (firstNameEl) firstNameEl.value = "";
+    if (lastNameEl)  lastNameEl.value  = "";
+    if (ageEl)       ageEl.value       = "";
+    const emailSignupEl = document.getElementById("emailSignup");
+    const passSignupEl  = document.getElementById("passwordSignup");
+    if (emailSignupEl) emailSignupEl.value = "";
+    if (passSignupEl)  passSignupEl.value  = "";
+    if (sexEl)  sexEl.selectedIndex  = 0;
+    if (langEl) langEl.selectedIndex = 0;
+  }
+
+  function updateUIForSignedIn(user, profileName) {
+    hide(loginFields);
+    hide(signupFields);
+    hide(emailEl);
+    hide(passEl);
+    [firstNameEl, lastNameEl, ageEl, sexEl, langEl,
+     document.getElementById("emailSignup"),
+     document.getElementById("passwordSignup")
+    ].forEach(hide);
+
+    showInline(logoutBtn);
+    hide(loginBtn);
+    hide(signupBtn);
+
+    setText(statusEl, voiceEnabled ? "Ready" : "Voice off");
+    setText(authStatusEl, `Signed in as ${profileName || user?.email || "your account"}`);
+  }
+
+  function updateUIForSignedOut() {
+    hide(loginFields);
+    hide(signupFields);
+    hide(emailEl);
+    hide(passEl);
+    [firstNameEl, lastNameEl, ageEl, sexEl, langEl,
+     document.getElementById("emailSignup"),
+     document.getElementById("passwordSignup")
+    ].forEach(hide);
+
+    hide(logoutBtn);
+    showInline(loginBtn);
+    showInline(signupBtn);
+
+    setText(statusEl, "Logged out");
+    setText(authStatusEl, "Not signed in");
+  }
+
+  try {
+    const savedLang = localStorage.getItem("lastPreferredLang");
+    if (savedLang) {
+      currentLang = savedLang;
+      setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+    }
+  } catch {}
+  const langSelOnce = document.getElementById("lang") || document.getElementById("language");
+  langSelOnce?.addEventListener("change", () => {
+    try { localStorage.setItem("lastPreferredLang", langSelOnce.value || "en-US"); } catch {}
+  }, { once: true });
+
+  loginBtn?.addEventListener("click", async (e) => {
+    e.preventDefault();
+
+    const loginFields  = document.getElementById("login-form") || document.getElementById("loginFields");
+    const signupFields = document.getElementById("signupFields");
+    const emailEl = document.getElementById("email");
+    const passEl  = document.getElementById("password");
+
+    if (auth.currentUser) {
+      updateUIForSignedIn(auth.currentUser);
+      if (!listening) { try { await startFlow(); } catch {} }
+      return;
+    }
+    if (!isVisible(loginFields)) {
+      loginFields && (loginFields.style.display = "flex");
+      signupFields && (signupFields.style.display = "none");
+      authStatusEl && (authStatusEl.textContent = "Please sign in");
+      showInline(emailEl);
+      showInline(passEl);
+      emailEl?.focus();
+      return;
+    }
+
+    const email = emailEl?.value?.trim();
+    const pass  = passEl?.value?.trim();
+
+    if (!email) { emailEl?.focus(); return; }
+    if (!pass)  { passEl?.focus();  return; }
+
+    try {
+      await signInWithEmailAndPassword(auth, email, pass);
+    } catch (e) {
+      const code = e?.code || "";
+      if (code === "auth/user-not-found") {
+        alert("No account found for this email. Please sign up.");
+        loginFields  && (loginFields.style.display  = "none");
+        signupFields && (signupFields.style.display = "flex");
+        authStatusEl && (authStatusEl.textContent   = "Create your account");
+      } else if (code === "auth/wrong-password") {
+        alert("Incorrect password. Please try again.");
+        passEl?.focus();
+      } else if (code === "auth/invalid-email") {
+        alert("Please enter a valid email address.");
+        emailEl?.focus();
+      } else {
+        alert("Login failed: " + e.message);
+      }
+    }
+  });
+
+  signupBtn?.addEventListener("click", () => {
+    unhideSignupInputs();
+    const el = document.getElementById("authStatus");
+    el && (el.textContent = "Create your account");
+  });
+
+  document.getElementById("enterLogin")?.addEventListener("click", async () => {
+    const email = document.getElementById("email")?.value?.trim();
+    const pass  = document.getElementById("password")?.value?.trim();
+    if (!email || !pass) {
+      alert("Please enter both email and password");
+      unhideLoginInputs();
+      return;
+    }
+    try {
+      await signInWithEmailAndPassword(auth, email, pass);
+    } catch (e) {
+      const code = e?.code || "";
+      if (code === "auth/user-not-found") {
+        alert("No account found for this email. Please sign up.");
+        unhideSignupInputs();
+        const el = document.getElementById("authStatus");
+        el && (el.textContent = "Create your account");
+      } else if (code === "auth/wrong-password") {
+        alert("Incorrect password. Please try again.");
+        unhideLoginInputs();
+      } else if (code === "auth/invalid-email") {
+        alert("Please enter a valid email address.");
+        unhideLoginInputs();
+      } else {
+        alert("Login failed: " + e.message);
+        unhideLoginInputs();
+      }
+    }
+  });
+
+  const _loginForm = document.getElementById("login-form");
+  if (_loginForm) {
+    _loginForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+
+      const email = document.getElementById("email")?.value?.trim();
+      const pass  = document.getElementById("password")?.value?.trim();
+      if (!email || !pass) {
+        const lf = document.getElementById("login-form") || document.getElementById("loginFields");
+        if (lf) lf.style.display = "flex";
+        document.getElementById("email")?.focus();
+        return;
+      }
+
+      try {
+        await signInWithEmailAndPassword(auth, email, pass);
+      } catch (e2) {
+        const code = e2?.code || "";
+        if (code === "auth/user-not-found") {
+          alert("No account found for this email. Please sign up.");
+          const lf = document.getElementById("login-form") || document.getElementById("loginFields");
+          const sf = document.getElementById("signupFields");
+          if (lf) lf.style.display = "none";
+          if (sf) sf.style.display = "flex";
+        } else if (code === "auth/wrong-password") {
+          alert("Incorrect password. Please try again.");
+          document.getElementById("password")?.focus();
+        } else if (code === "auth/invalid-email") {
+          alert("Please enter a valid email address.");
+          document.getElementById("email")?.focus();
+        } else {
+          alert("Login failed: " + (e2?.message || e2));
+        }
+      }
+    });
+  }
+
+  document.getElementById("enterSignup")?.addEventListener("click", async () => {
+    const email = document.getElementById("emailSignup")?.value?.trim();
+    const pass  = document.getElementById("passwordSignup")?.value?.trim();
+    const firstName = firstNameEl?.value?.trim();
+    const lastName  = lastNameEl?.value?.trim();
+    const age  = ageEl?.value?.trim();
+    const sex  = sexEl?.value;
+    const lang = langEl?.value;
+
+    if (!email || !pass || !firstName || !age || !lang) {
+      alert("Please fill out all required fields.");
+      unhideSignupInputs();
+      return;
+    }
+
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, email, pass);
+      await setDoc(doc(db, "users", cred.user.uid), {
+        firstName, lastName, age: parseInt(age, 10), sex, lang
+      });
+      alert("✅ Signup successful! Welcome to Sunny.");
+    } catch (e) {
+      alert("Signup failed: " + e.message);
+      unhideSignupInputs();
+    }
+  });
+
+  logoutBtn?.addEventListener("click", async () => {
+    try {
+      try { stopFlow(); } catch {}
+      await signOut(auth);
+      updateUIForSignedOut();
+    } catch (e) {
+      alert("Logout failed: " + e.message);
+    }
+  });
+
+  if (!auth.currentUser) {
+    updateUIForSignedOut();
+    currentAge = Number(ageEl?.value || 18);
+    applyModeUI();
+  }
+
+  // Inject compact mobile UI
+  injectMobileUIOnce();
 });
+
+// Keep mobile UI consistent across rotations
+MOBILE_MQ.addEventListener?.("change", ()=>{
+  if (MOBILE_MQ.matches) injectMobileUIOnce();
+});
+
+
+/* ==================
+   B24. Final status
+   ================== */
+
+setStatus("Idle");

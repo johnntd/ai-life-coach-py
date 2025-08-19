@@ -67,24 +67,31 @@
 </div>
 <!-- ==== PATCH[AUTH_ROW_ID] END ==== -->
 
-<!-- LOGIN -->
-<form id="login-form" autocomplete="on" novalidate style="display:none">
-  <input id="email" type="email" placeholder="Email" autocomplete="username email" required />
-  <input id="password" type="password" placeholder="Password" autocomplete="current-password" required />
-  <button id="enterLogin" type="submit">Sign in</button>
-</form>
+      <!-- Login Form -->
+      <form id="login-form" class="row" style="gap:8px;flex-wrap:wrap;display:none;">
+        <input id="email" type="email" placeholder="Email" required />
+        <input id="password" type="password" placeholder="Password" required />
+        <button type="submit" id="enterLogin">Enter</button>
+      </form>
 
-<!-- SIGNUP -->
-<form id="signupFields" autocomplete="on" novalidate style="display:none">
-  <input id="firstName" placeholder="First name" required />
-  <input id="lastName"  placeholder="Last name" />
-  <input id="age" type="number" min="3" max="120" placeholder="Age" required />
-  <select id="sex"><option value="">—</option><option>male</option><option>female</option></select>
-  <select id="language"><option value="en-US">English</option><option value="vi-VN">Tiếng Việt</option></select>
-  <input id="emailSignup" type="email" placeholder="Email" autocomplete="username email" required />
-  <input id="passwordSignup" type="password" placeholder="Password" autocomplete="new-password" required />
-  <button id="enterSignup" type="submit">Create account</button>
-</form>
+      <!-- Signup Form -->
+      <div id="signupFields" class="row" style="gap: 8px; flex-wrap: wrap; display: none;">
+        <input id="firstName" placeholder="First Name" />
+        <input id="lastName" placeholder="Last Name" />
+        <input id="age" type="number" placeholder="Age" />
+        <select id="sex">
+          <option value="">Select Sex</option>
+          <option value="f">Female</option>
+          <option value="m">Male</option>
+        </select>
+        <select id="lang">
+          <option value="en-US">English</option>
+          <option value="vi-VN">Vietnamese</option>
+        </select>
+        <input id="emailSignup" type="email" placeholder="Email" />
+        <input id="passwordSignup" type="password" placeholder="Password" />
+        <button id="enterSignup">Enter</button>
+      </div>
 
 <div id="status" role="status" aria-live="polite" style="margin: 8px 0;">Idle</div>
     </aside>

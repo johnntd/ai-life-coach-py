@@ -1,5 +1,40 @@
 """
 Sunny backend – FastAPI
+BASELINE-PRESERVING CONTRACT (Miss Sunny)
+
+- Scope: Only fix the described bug(s) or add the described feature(s). No refactors unless explicitly requested.
+- Invariants (MUST NOT BREAK):
+  • DOM IDs, event listeners, and function signatures used by the app
+  • SpeechRecognition lifecycle (ensureSRStart/stopSR), TTS cooldown, echo-guard
+  • Study Board renderers (JSON + text), boardPinned logic, auto-continue gate
+  • Mode toggles (Study/Interpreter/Tutor) + Voice toggle behavior
+  • Inactivity auto-pause watchdog
+- Allowed edits: Inside clearly marked PATCH blocks or new functions. If edit outside is necessary, propose first.
+- Output format required:
+  1) PLAN: what will change and what will not
+  2) PATCHES: unified diffs or copy-paste blocks with PATCH tags
+  3) WHY SAFE: how invariants are preserved
+  4) REGRESSION CHECKS: how to manually verify the majors still work
+- No deletions of working code without explicit approval. Prefer additive changes or narrow replacements inside PATCH markers.
+
+RESPONSE TEMPLATE REQUIRED
+- PLAN
+- PATCHES
+- WHY SAFE
+- REGRESSION CHECKS
+- ROLLBACK INSTRUCTIONS (how to revert to previous behavior)
+
+CONTEXT: (brief)
+BUG/FEATURE: (what’s wrong / what to add)
+NON-GOALS: (things we must not change)
+FILES: (exact paths allowed to change)
+CONTRACT: Use the BASELINE-PRESERVING CONTRACT.
+INVARIANTS: (paste or reference the list above)
+ACCEPTANCE CRITERIA:
+  - [ ] (behavior) still works
+  - [ ] (bug) is gone
+  - [ ] No console errors/warnings introduced
+OUTPUT: Use the RESPONSE TEMPLATE REQUIRED.
 """
 
 # =========================
@@ -132,42 +167,78 @@ def extract_board_from_text(raw: str) -> tuple[str, dict | None]:
     # strip the whole tag block from the text
     text_wo = (raw[:m.start()] + raw[m.end():]).strip()
     return text_wo, board
-
+# board_guidance function
 def board_guidance(age: int) -> str:
     header = (
         "When StudyMode or TutorMode is ON, after your short reply you MUST also output a STUDY BOARD JSON "
-        "between <STUDY_BOARD> and </STUDY_BOARD> (no extra commentary inside). "
-        f"Audience is a child around age {age}; be concrete, visual, and friendly.\n"
-        "Schema (only include fields you need):\n"
+        "between <STUDY_BOARD> and </STUDY_BOARD> (no backticks, no commentary inside). "
+        f"Audience is around age {age}. Be concrete, visual, and friendly.\n"
+        "Use ONE of these top-level kinds, or wrap multiple sections in kind:'lesson'.\n"
     )
     schema = (
         "{\n"
-        '  "kind": "spelling | math_steps | number_line | ten_frame | phonics | shapes | formula | science_diagram | poem | image_prompt | list",\n'
+        '  "kind": "lesson | code | diagram | steps | quiz | number_line | ten_frame | shapes | spelling | formula | list",\n'
         '  "title": "short label",\n'
-        '  "items": [string],            // optional: bullets (e.g., steps or syllables)\n'
-        '  "data": {                     // type-specific details\n'
-        '    // spelling\n'
-        '    "word": "cat", "letters": ["c","a","t"], "big": [" C  ", "A A", " T "],\n'
-        '    // math_steps\n'
-        '    "steps": ["Start at 5","Hop back 2: 4, 3","We land on 3"], "method": "counting_back",\n'
-        '    // number_line\n'
-        '    "min": 0, "max": 10, "tick": 1, "path": [{"from":5,"to":3,"label":"2 hops back"}],\n'
-        '    // ten_frame\n'
-        '    "count": 3, "second_count": 0,\n'
-        '    // shapes / scene (normalized 0..1 coords; use for ANY diagram/drawing)\n'
-        '    "shapes":[{"type":"circle","cx":0.5,"cy":0.5,"r":0.4},{"type":"text","x":0.5,"y":0.1,"text":"Title"}],\n'
-        '    // formula\n'
-        '    "latex": "5-2=3",\n'
-        '    // science_diagram\n'
-        '    "labels":[{"label":"Leaf","x":0.62,"y":0.2}], "notes":"Plants need sun, water, air."\n'
+        '  "items": [                     // optional (used by lesson or list)\n'
+        '    {"kind":"steps","data":{"items":["Step 1","Step 2"]}},\n'
+        '    {"kind":"quiz","data":{"question":"?","choices":["A","B","C"],"answerIndex":1,"rationale":"Why"}}\n'
+        '  ],\n'
+        '  "data": {                      // kind-specific\n'
+        '    // code (any language)\n'
+        '    "language": "python",\n'
+        '    "code": "print(\\"hello\\")",\n'
+        '    "highlights": ["Key point 1","Key point 2"],\n'
+        '    "wave": {                    // optional WaveDrom for digital timing/protocols\n'
+        '      "signal": [ {"name":"clk","wave":"p...."}, {"name":"mosi","wave":"x.01x"} ],\n'
+        '      "config": {"hscale":2}\n'
+        '    },\n'
+        '    // diagram (Mermaid)\n'
+        '    "mermaid": "flowchart LR; A-->B; B-->C;",\n'
+        '    // steps\n'
+        '    "items": ["First","Next","Then"],\n'
+        '    // quiz\n'
+        '    "question":"2+3=?", "choices":["4","5","6"], "answerIndex":1, "rationale":"2 plus 3 is 5.",\n'
+        '    // number_line / ten_frame / shapes / spelling / formula (unchanged from earlier)\n'
+        '    "min":0, "max":10, "tick":1, "path":[{"from":2,"to":5,"label":"+3"}],\n'
+        '    "count":7, "second_count":3,\n'
+        '    "shapes":[{"type":"circle","cx":0.5,"cy":0.5,"r":0.35}],\n'
+        '    "word":"CAT", "letters":["C","A","T"],\n'
+        '    "latex":"a^2+b^2=c^2"\n'
         "  }\n"
         "}\n"
-        "Keep JSON concise (200–600 chars). Prefer number lines, ten-frames, blocks, or big letters for ages 5–7. "
-        "Example for 5−2: "
-        "<STUDY_BOARD>{\"kind\":\"math_steps\",\"title\":\"5 − 2\",\"data\":{\"steps\":[\"Start at 5\",\"Hop back 2: 4, 3\",\"We land on 3\"],\"method\":\"counting_back\"},"
-        "\"number_line\":{\"min\":0,\"max\":10,\"tick\":1,\"path\":[{\"from\":5,\"to\":3,\"label\":\"2 hops back\"}]}}</STUDY_BOARD>"
+        "Rules:\n"
+        "- Keep JSON concise (200–800 chars). No Markdown fences.\n"
+        "- Prefer kid-friendly visuals for young children (number lines, ten-frames, big letters, simple diagrams).\n"
+        "- If multiple sections help, use kind:'lesson' and put each section as an item (steps, quiz, number_line, code, diagram…).\n"
+        "Examples:\n"
+        "<STUDY_BOARD>{\"title\":\"Dijkstra in Python\",\"kind\":\"code\",\"data\":{\"language\":\"python\",\"code\":\"import heapq\\n# ...\",\"highlights\":[\"Use a min-heap\",\"O(E log V)\"]}}</STUDY_BOARD>\n"
+        "<STUDY_BOARD>{\"title\":\"HTTP Request Flow\",\"kind\":\"diagram\",\"data\":{\"mermaid\":\"sequenceDiagram\\nC->>S: GET /\\nS-->>C: 200 OK\"}}</STUDY_BOARD>\n"
+        "<STUDY_BOARD>{\"title\":\"Subtraction with Regrouping\",\"kind\":\"lesson\",\"items\":[{\"kind\":\"steps\",\"data\":{\"items\":[\"Line up\",\"Borrow if needed\",\"Subtract\"]}},{\"kind\":\"quiz\",\"data\":{\"question\":\"42−19?\",\"choices\":[\"13\",\"21\",\"23\",\"31\"],\"answerIndex\":2,\"rationale\":\"Borrow: 12−9=3; 3−1=2 → 23.\"}},{\"kind\":\"number_line\",\"data\":{\"min\":0,\"max\":50,\"tick\":5,\"path\":[{\"from\":19,\"to\":42,\"label\":\"+23\"}]}}]}</STUDY_BOARD>"
     )
     return header + schema
+# end of board_guidance
+def detect_board_intents(text: str) -> dict:
+    """Lightweight keyword flags to bias the STUDY_BOARD kind."""
+    t = (text or "").lower()
+
+    lang_terms = [
+        "python","javascript","typescript","node","c++","cpp","c#","csharp","java","go","golang",
+        "rust","swift","kotlin","ruby","php","html","css","sql","bash","shell","powershell","r",
+        "matlab","verilog","systemverilog","vhdl","assembly","asm","scala","haskell","elixir"
+    ]
+    wants_code = any(kw in t for kw in lang_terms) or any(kw in t for kw in ["code","function","class","snippet"])
+
+    # Digital protocol / timing vibes
+    wave_terms = ["waveform","timing","clock","protocol","spi","i2c","uart","i²c","posedge","negedge","miso","mosi","sclk","sck","chip select","cs"]
+    wants_wave = any(kw in t for kw in wave_terms)
+
+    diagram_terms = ["diagram","flowchart","sequence diagram","state machine","mermaid","uml","class diagram","activity diagram","timeline","erd","architecture"]
+    wants_diagram = any(kw in t for kw in diagram_terms)
+
+    quiz_terms = ["quiz","test me","check me","your turn","practice question","quick check","multiple choice"]
+    wants_quiz = any(kw in t for kw in quiz_terms)
+
+    return {"code": wants_code, "wave": wants_wave, "diagram": wants_diagram, "quiz": wants_quiz}
 
 # --- Image MIME normalization + optional transcode ---
 ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
@@ -412,6 +483,18 @@ def compose_messages(payload: dict) -> list:
     messages: list[dict] = [{"role": "system", "content": sys}]
 
     # Conversation style rules
+    # ==== PATCH: kid mastery → add targeted system guidance safely ====
+    sys_additions = []
+    kid_mastery = payload.get("kid_mastery") or {}
+    if isinstance(kid_mastery, dict) and kid_mastery:
+        mastered = [k for k, v in kid_mastery.items() if isinstance(v, dict) and v.get("mastered")]
+        if mastered:
+            sys_additions.append("KidMastery: Mastered topics → " + ", ".join(mastered[:20]))
+        sys_additions.append("For kids: avoid repeating mastered topics. Prefer the next unmastered skill; only brief spaced review.")
+    if sys_additions:
+        messages.append({"role": "system", "content": "\n".join(sys_additions)})
+    # ==== /PATCH ====
+
     if proactive:
         messages.append({
             "role": "system",
@@ -544,12 +627,30 @@ def compose_messages(payload: dict) -> list:
             })
 
     # If we're teaching, require a STUDY_BOARD JSON after the short reply
+        # --- NEW: detect board intents from user text + recent history -------------
+    ctx_parts = [user_text]
+    for turn in (payload.get("history") or [])[-4:]:
+        ctx_parts.append(turn.get("text") or "")
+    intents = detect_board_intents(" ".join(filter(None, ctx_parts)))
+
+        # If we're teaching, require a STUDY_BOARD JSON after the short reply
     if (payload.get("study") or payload.get("tutor")) and not interpreter:
         age_hint = int(payload.get("age") or 8)
-        messages.append({
-            "role": "system",
-            "content": board_guidance(age_hint)
-        })
+        messages.append({"role": "system", "content": board_guidance(age_hint)})
+
+        # NEW: compact, intent-specific nudges for the board kind
+        hints = []
+        if intents.get("code"):
+            hints.append("For programming topics, use kind:'code' with {language:'<lang>', code:'<snippet>', highlights:[...]}.")
+            if intents.get("wave"):
+                hints.append("If timing/protocol is involved, include 'wave' (WaveDrom JSON) under data to show signals.")
+        if intents.get("diagram"):
+            hints.append("If a diagram helps, use kind:'diagram' with data.mermaid (Mermaid syntax).")
+        if intents.get("quiz"):
+            hints.append("End with a quick 'quiz' (one multiple-choice question).")
+
+        if hints:
+            messages.append({"role": "system", "content": "Board hints:\n- " + "\n- ".join(hints)})
 
     return messages
 # =========================
@@ -664,6 +765,7 @@ async def chat(request: Request):
         # NEW: pass the proactive flags into the composer
         "proactive_teach": proactive_teach,
         "no_wait_confirm": no_wait_confirm,
+        "kid_mastery": body.get("kid_mastery") or {},
 
         # memory blob (sent by client)
         "memory": memory_summary,
@@ -677,22 +779,24 @@ async def chat(request: Request):
     model_used = PRIMARY_MODEL
 
     try:
+	# Primary call
         resp = oai.chat.completions.create(
-            model=PRIMARY_MODEL,
-            messages=messages,
+        model=PRIMARY_MODEL,
+        messages=messages,
         temperature=0.2 if interpreter else 1.0,
-            max_tokens=220,
+        max_tokens=420, # was 220
         )
         text = (resp.choices[0].message.content or "").strip()
     except Exception as e:
         print("[chat] primary failed; falling back:", repr(e))
         model_used = FALLBACK_MODEL
+        # Fallback call
         try:
             resp = oai.chat.completions.create(
-                model=FALLBACK_MODEL,
-                messages=messages,
-                max_tokens=220,
-                temperature=0.2 if interpreter else 0.6
+            model=FALLBACK_MODEL,
+            messages=messages,
+            temperature=0.2 if interpreter else 0.6,
+            max_tokens=420
             )
             text = (resp.choices[0].message.content or "").strip()
         except Exception as e2:
