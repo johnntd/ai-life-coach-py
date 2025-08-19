@@ -216,9 +216,22 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) lastUserAction = Date.now();
 });
 
+// ==== PATCH[SR_KEEPALIVE] START ====
+// Periodically nudge SR in case some browsers stop delivering events.
+const SR_KEEPALIVE_MS = 12000;
+setInterval(() => {
+  try {
+    if (voiceEnabled && !talking && !document.hidden) {
+      ensureSRStart(0); // idempotent, respects lifecycle
+    }
+  } catch {}
+}, SR_KEEPALIVE_MS);
+// ==== PATCH[SR_KEEPALIVE] END ====
+
 // Check every 15s; pause only if we’re actively “listening” and not speaking
 const INACTIVITY_MS   = 2 * 60 * 1000;  // 2 minutes
 const INACTIVITY_TICK = 15000;          // 15 seconds
+
 setInterval(() => {
   if (listening && !talking && (Date.now() - lastUserAction) > INACTIVITY_MS) {
     stopFlow();
@@ -242,6 +255,18 @@ function needsAssessment() {
   });
   return needed;
 }
+
+// ==== PATCH[BOARD_DWELL_VARS] START ====
+const MIN_BOARD_DWELL_MS = 6000;   // require 6s on screen before auto-advancing
+let boardLastUpdatedAt = 0;
+function markBoardUpdate() {
+  boardLastUpdatedAt = Date.now();
+  boardPinned = true;  // keep until the user speaks/types again
+}
+function canAutoAdvanceBoard() {
+  return !boardPinned || (Date.now() - boardLastUpdatedAt) >= MIN_BOARD_DWELL_MS;
+}
+// ==== PATCH[BOARD_DWELL_VARS] END ====
 
 // ==== PATCH[MODE_STATE] END ====
 const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
@@ -415,6 +440,14 @@ async function startSilenceTimer() {
       }
 
       // Normal proactive nudge
+      // ==== PATCH[SILENCE_NUDGE_DWELL_GUARD] START ====
+// Inside startSilenceTimer() timeout handler, right before calling callChat(...)
+if (!canAutoAdvanceBoard()) {
+  // Respect board dwell; reschedule the timer and do nothing now.
+  startSilenceTimer();
+  return;
+}
+// ==== PATCH[SILENCE_NUDGE_DWELL_GUARD] END ====
       const data = await callChat({ user_text: "", include_seed: false, no_reply: true, source: "nudge_proactive" });
       const reply = (data.reply ?? data.text ?? "").trim();
       if (!reply) return;
@@ -425,7 +458,9 @@ async function startSilenceTimer() {
       if ((data.board && renderBoardFromJSON(data.board)) || shouldUpdateBoard("", reply)) {
         if (!data.board) renderBoardFromText(reply);
       }
-
+      // ==== PATCH[SILENCE_MARK_BOARD] START ====
+markBoardUpdate();
+// ==== PATCH[SILENCE_MARK_BOARD] END ====
       nudgesSent++;
       if (voiceEnabled){
        await speakInChunks(reply);
@@ -879,38 +914,73 @@ function renderQuizCard(quiz){
   card.appendChild(q);
 
   const list = document.createElement("div");
-  (quiz.choices || []).forEach((c, idx)=>{
+
+  (quiz.choices || []).forEach((c, idx) => {
+    // Support choices given as strings or objects like {label, value} / {text, value}
+    const label = (c && typeof c === "object")
+      ? (c.label ?? c.text ?? String(c))
+      : String(c);
+    const choicePayload = (c && typeof c === "object")
+      ? (c.value ?? c.label ?? c.text ?? String(c))
+      : String(c);
+
     const b = document.createElement("button");
     b.className = "btn";
     b.style.margin = "4px 6px 4px 0";
-    b.textContent = c;
-    b.addEventListener("click", async ()=>{
-      const correct = (idx === (quiz.answerIndex|0));
-      // after const correct = (idx === (quiz.answerIndex|0));
-try {
-  const topic = window.__CURRENT_TOPIC__ || currentTopicFromBoard({ title: quiz?.question }, null);
-  if (isChild() && studyMode) updateMastery(topic, correct ? "correct" : "wrong");
-} catch {}
+    b.textContent = label;
+
+    b.addEventListener("click", async () => {
+      try { lastUserAction = Date.now(); } catch {}
+
+      const correct = (idx === (quiz.answerIndex | 0));
+
+      // Update simple mastery signal for kids
+      try {
+        const topic = window.__CURRENT_TOPIC__ || currentTopicFromBoard({ title: quiz?.question }, null);
+        if (isChild() && studyMode) updateMastery(topic, correct ? "correct" : "wrong");
+      } catch {}
+
+      // Local feedback
       const fb = document.createElement("div");
       fb.style.marginTop = "8px";
       fb.textContent = correct ? "✅ Correct! Great job." : "❌ Not quite. Let's review…";
       card.appendChild(fb);
+
       if (!correct && quiz.rationale) {
         const r = document.createElement("div");
         r.style.marginTop = "6px";
         r.textContent = quiz.rationale;
         card.appendChild(r);
       }
+
+      // Optional praise via TTS
       if (voiceEnabled) {
         const say = correct ? "Great job! That's correct." : "Almost. Let me show you how on the board.";
         try { await speakInChunks(say); } catch {}
       }
-    }, { once:true });
+
+      // ==== PIPELINE HANDOFF (advances the lesson without requiring speech) ====
+      try {
+        const text = String(choicePayload);
+        if (isChild() && studyMode) {
+          await handleChildAnswer(text);      // kid-aware path you already have
+        } else {
+          await chatTurn(text);               // normal typed-turn path
+        }
+      } catch (e) {
+        console.warn("[quiz] answer submit failed:", e);
+      } finally {
+        try { ensureSRStart(0); } catch {}    // make sure SR is live again
+      }
+    }, { once: true });
+
     list.appendChild(b);
   });
+
   card.appendChild(list);
   return card;
 }
+
 function renderTenFrame(data = {}) {
   const { count = 0, second_count = 0, title } = data;
   const svgNS = "http://www.w3.org/2000/svg";
@@ -964,37 +1034,82 @@ function renderTenFrame(data = {}) {
 }
 
 // ===== Generic shapes scene (multi-part drawings & labels) ====================
+
 function renderShapesScene(spec = {}) {
   const svgNS = "http://www.w3.org/2000/svg";
   const W = Number(spec.width ?? 420);
   const H = Number(spec.height ?? 240);
-  const norm = (v, axis) => {
+
+  // Inner margin so strokes don’t hit/cross the edge
+  const SAFE = Math.max(8, Number(spec.safePad ?? 12));
+
+  // Helpers — values <=1 are treated as normalized (0..1), otherwise pixels.
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+  const normP = (v, axis) => {                 // position (x/y)
+    const size = axis === "x" ? W : H;
     const n = Number(v);
-    return isFinite(n) ? (n <= 1 ? (axis === "x" ? W : H) * n : n) : 0;
+    if (!isFinite(n)) return SAFE;
+    if (n <= 1) return SAFE + n * (size - 2 * SAFE);
+    return clamp(n, SAFE, size - SAFE);
+  };
+
+  const normLen = (v, axis) => {               // length (w/h)
+    const size = axis === "x" ? W : H;
+    const n = Number(v);
+    if (!isFinite(n)) return 0;
+    if (n <= 1) return Math.max(0, n * (size - 2 * SAFE));
+    return clamp(n, 0, size - 2 * SAFE);
+  };
+
+  const normRx = (v) => {                      // ellipse rx
+    const max = W / 2 - SAFE;
+    const n = Number(v);
+    if (!isFinite(n)) return Math.max(0, max * 0.4);
+    if (n <= 1) return clamp(n * max, 0, max);
+    return clamp(n, 0, max);
+  };
+
+  const normRy = (v) => {                      // ellipse ry
+    const max = H / 2 - SAFE;
+    const n = Number(v);
+    if (!isFinite(n)) return Math.max(0, max * 0.4);
+    if (n <= 1) return clamp(n * max, 0, max);
+    return clamp(n, 0, max);
+  };
+
+  const normR = (v) => {                       // circle r
+    const max = Math.min(W, H) / 2 - SAFE;
+    const n = Number(v);
+    if (!isFinite(n)) return Math.max(0, max * 0.9);
+    if (n <= 1) return clamp(n * max, 0, max);
+    return clamp(n, 0, max);
   };
 
   const svg = document.createElementNS(svgNS, "svg");
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
   svg.style.width = "100%";
   svg.style.height = "auto";
   svg.style.background = spec.bg || "#0f1d46";
   svg.style.border = "1px solid #283056";
   svg.style.borderRadius = "8px";
 
+  // optional grid
   if (spec.grid) {
     const step = Number(spec.grid.step ?? 20);
     const color = spec.grid.color || "#18224f";
-    for (let x = 0; x <= W; x += step) {
+    for (let x = SAFE; x <= W - SAFE; x += step) {
       const l = document.createElementNS(svgNS, "line");
       l.setAttribute("x1", x); l.setAttribute("x2", x);
-      l.setAttribute("y1", 0); l.setAttribute("y2", H);
+      l.setAttribute("y1", SAFE); l.setAttribute("y2", H - SAFE);
       l.setAttribute("stroke", color); l.setAttribute("stroke-width", "1");
       svg.appendChild(l);
     }
-    for (let y = 0; y <= H; y += step) {
+    for (let y = SAFE; y <= H - SAFE; y += step) {
       const l = document.createElementNS(svgNS, "line");
-      l.setAttribute("x1", 0); l.setAttribute("x2", W);
-      l.setAttribute("y1", y); l.setAttribute("y2", y);
+      l.setAttribute("x1", SAFE); l.setAttribute("x2", W - SAFE);
+      l.setAttribute("y1", y);    l.setAttribute("y2", y);
       l.setAttribute("stroke", color); l.setAttribute("stroke-width", "1");
       svg.appendChild(l);
     }
@@ -1003,12 +1118,14 @@ function renderShapesScene(spec = {}) {
   const shapes = Array.isArray(spec.shapes) ? spec.shapes : [];
   const strokeDefault = spec.stroke || "var(--border)";
   const fillDefault   = spec.fill   || "none";
+
   const styleEl = (el, s = {}) => {
     el.setAttribute("stroke", s.stroke || strokeDefault);
     el.setAttribute("stroke-width", s.strokeWidth ?? s["stroke-width"] ?? 3);
     el.setAttribute("fill", s.fill ?? fillDefault);
     if (s.dash) el.setAttribute("stroke-dasharray", s.dash);
     if (s.opacity != null) el.setAttribute("opacity", s.opacity);
+    el.setAttribute("vector-effect", "non-scaling-stroke"); // keep stroke crisp
     return el;
   };
 
@@ -1018,26 +1135,29 @@ function renderShapesScene(spec = {}) {
 
     if (t === "circle") {
       el = document.createElementNS(svgNS, "circle");
-      el.setAttribute("cx", norm(s.cx ?? s.x ?? 0.5, "x"));
-      el.setAttribute("cy", norm(s.cy ?? s.y ?? 0.5, "y"));
-      el.setAttribute("r",  norm(s.r  ?? s.radius ?? 40, "x"));
+      el.setAttribute("cx", normP(s.cx ?? s.x ?? 0.5, "x"));
+      el.setAttribute("cy", normP(s.cy ?? s.y ?? 0.5, "y"));
+      el.setAttribute("r",  normR(s.r  ?? s.radius ?? 0.9)); // allow normalized
       styleEl(el, s);
 
     } else if (t === "ellipse") {
       el = document.createElementNS(svgNS, "ellipse");
-      el.setAttribute("cx", norm(s.cx ?? 0.5, "x"));
-      el.setAttribute("cy", norm(s.cy ?? 0.5, "y"));
-      el.setAttribute("rx", norm(s.rx ?? 40, "x"));
-      el.setAttribute("ry", norm(s.ry ?? 24, "y"));
+      el.setAttribute("cx", normP(s.cx ?? 0.5, "x"));
+      el.setAttribute("cy", normP(s.cy ?? 0.5, "y"));
+      el.setAttribute("rx", normRx(s.rx ?? 0.4));
+      el.setAttribute("ry", normRy(s.ry ?? 0.25));
       styleEl(el, s);
 
     } else if (t === "rect" || t === "rectangle" || t === "square") {
       el = document.createElementNS(svgNS, "rect");
-      const w = norm(s.w ?? s.width  ?? 80, "x");
-      const h = norm(s.h ?? s.height ?? 60, "y");
-      let x   = norm(s.x ?? 0.5, "x");
-      let y   = norm(s.y ?? 0.5, "y");
-      if (s.anchor === "center") { x -= w/2; y -= h/2; }
+      const w = t === "square" ? normLen(s.side ?? s.w ?? s.width ?? 0.4, "x")
+                                : normLen(s.w ?? s.width ?? 0.4, "x");
+      const h = t === "square" ? w : normLen(s.h ?? s.height ?? 0.25, "y");
+      let x = normP(s.x ?? 0.5, "x");
+      let y = normP(s.y ?? 0.5, "y");
+      if ((s.anchor ?? "center") === "center") { x -= w / 2; y -= h / 2; }
+      x = clamp(x, SAFE, W - SAFE - w);
+      y = clamp(y, SAFE, H - SAFE - h);
       el.setAttribute("x", x); el.setAttribute("y", y);
       el.setAttribute("width", w); el.setAttribute("height", h);
       if (s.rx) el.setAttribute("rx", s.rx);
@@ -1045,13 +1165,13 @@ function renderShapesScene(spec = {}) {
 
     } else if (t === "line") {
       el = document.createElementNS(svgNS, "line");
-      el.setAttribute("x1", norm(s.x1, "x")); el.setAttribute("y1", norm(s.y1, "y"));
-      el.setAttribute("x2", norm(s.x2, "x")); el.setAttribute("y2", norm(s.y2, "y"));
+      el.setAttribute("x1", normP(s.x1, "x")); el.setAttribute("y1", normP(s.y1, "y"));
+      el.setAttribute("x2", normP(s.x2, "x")); el.setAttribute("y2", normP(s.y2, "y"));
       styleEl(el, s);
 
     } else if (t === "arc") {
-      const cx = norm(s.cx ?? 0.5, "x"), cy = norm(s.cy ?? 0.5, "y");
-      const r  = norm(s.r  ?? 40, "x");
+      const cx = normP(s.cx ?? 0.5, "x"), cy = normP(s.cy ?? 0.5, "y");
+      const r  = normR(s.r ?? 0.4);
       const a0 = (Number(s.startAngle) || 0)   * Math.PI/180;
       const a1 = (Number(s.endAngle)   || 180) * Math.PI/180;
       const large = Math.abs(a1 - a0) > Math.PI ? 1 : 0;
@@ -1063,22 +1183,28 @@ function renderShapesScene(spec = {}) {
       styleEl(el, s);
       el.setAttribute("fill", "none");
 
-    } else if (t === "path") {
-      el = document.createElementNS(svgNS, "path");
-      el.setAttribute("d", s.d || "");
-      styleEl(el, s);
-
     } else if (t === "polygon" || t === "polyline") {
       el = document.createElementNS(svgNS, t);
-      const pts = (s.points || []).map(p => `${norm(p[0], "x")},${norm(p[1], "y")}`).join(" ");
+      const pts = (s.points || []).map(([px, py]) => {
+        // If looks normalized, map with padding.
+        const nx = (typeof px === "number" && px <= 1) ? normP(px, "x") : clamp(px, SAFE, W - SAFE);
+        const ny = (typeof py === "number" && py <= 1) ? normP(py, "y") : clamp(py, SAFE, H - SAFE);
+        return `${nx},${ny}`;
+      }).join(" ");
       el.setAttribute("points", pts);
       styleEl(el, s);
       if (t === "polyline" && !s.fill) el.setAttribute("fill", "none");
 
+    } else if (t === "path") {
+      // Path is passed through; recommend authoring with margin in mind
+      el = document.createElementNS(svgNS, "path");
+      el.setAttribute("d", s.d || "");
+      styleEl(el, s);
+
     } else if (t === "text" || t === "label") {
       el = document.createElementNS(svgNS, "text");
-      el.setAttribute("x", norm(s.x ?? 0.5, "x"));
-      el.setAttribute("y", norm(s.y ?? 0.5, "y"));
+      el.setAttribute("x", normP(s.x ?? 0.5, "x"));
+      el.setAttribute("y", normP(s.y ?? 0.1, "y"));
       el.setAttribute("text-anchor", s.anchorX || "middle");
       el.setAttribute("dominant-baseline", s.anchorY || "middle");
       el.setAttribute("fill", s.fill || "var(--text)");
@@ -1090,6 +1216,9 @@ function renderShapesScene(spec = {}) {
   }
   return svg;
 }
+
+// end of renderShapesScene
+
 function isGatekeepingPrompt(text){
   const t = (text || "").toLowerCase();
   return /\b(say (yes|ok)|tell me (yes|ok)|are you ready|should we start|do you want to (continue|learn)|give me (a )?thumbs? up|tap ok)\b/.test(t);
@@ -1097,6 +1226,14 @@ function isGatekeepingPrompt(text){
 
 let gateAutoTries = 0;
 async function autoContinueGate(){
+  // ==== PATCH[AUTOCONTINUE_DWELL_GUARD] START ====
+// At the top of autoContinueGate()
+if (!canAutoAdvanceBoard()) {
+  // Too soon to auto-advance the lesson; keep the current board visible
+  return;
+}
+// ==== PATCH[AUTOCONTINUE_DWELL_GUARD] END ====
+
   if (!isChild() || !studyMode) return;
   if (gateAutoTries >= 2) return;        // prevent loops
   gateAutoTries++;
@@ -1113,6 +1250,9 @@ async function autoContinueGate(){
 
     const didJSON = !!(data.board && renderBoardFromJSON(data.board));
     if (!didJSON) renderBoardFromText(reply);
+    // ==== PATCH[AUTOCONTINUE_MARK_BOARD] START ====
+markBoardUpdate();
+// ==== PATCH[AUTOCONTINUE_MARK_BOARD] END ====
 
     appendBubble("coach", reply);
     history.push({ sender: "coach", text: reply });
@@ -2250,7 +2390,11 @@ async function sendFileToAnalyze(file, userPrompt = "Please help me with this.")
     // ✅ prefer JSON board from backend
     if ((data.board && renderBoardFromJSON(data.board)) ||
         shouldUpdateBoard(userPrompt, reply)) {
-     if (!data.board) renderBoardFromText(reply); // fallback
+    if (!data.board) renderBoardFromText(reply); // fallback
+    // ==== PATCH[ANALYZE_MARK_BOARD] START ====
+// Place after the board render section in sendFileToAnalyze()
+markBoardUpdate();
+// ==== PATCH[ANALYZE_MARK_BOARD] END ====
     }
 
     if (voiceEnabled){
@@ -2294,6 +2438,12 @@ function looksLikeTeachingText(s){
 }
 
 function shouldUpdateBoard(userText, reply){
+  // ==== PATCH[BOARD_DWELL_IN_HEURISTIC] START ====
+// Insert at the very top of shouldUpdateBoard(userText, reply)
+if (boardPinned && (Date.now() - boardLastUpdatedAt) < MIN_BOARD_DWELL_MS) {
+  return false; // recently updated & pinned → don't overwrite
+}
+// ==== PATCH[BOARD_DWELL_IN_HEURISTIC] END ====
   if (interpreterMode) return true;
   // 👶 Always mirror to the board for young kids in Study mode
   if (isChild() && studyMode) return true;
@@ -2776,8 +2926,46 @@ async function speakInChunks(text) {
    B18. Chat turn pipeline & responses
    ==================================== */
 
+// ==== PATCH[ECHO_GUARD_v2] START ====
+// Non-overwriting shim so call-sites can use a global name without
+// replacing the canonical singleton. If the singleton exists, alias it;
+// otherwise provide a small fallback and publish it once.
+(function () {
+  if (typeof window.looksLikeEcho === "function") {
+    // Ensure bare name points to the installed singleton.
+    // Using 'var' guarantees a global binding for existing call-sites.
+    var looksLikeEcho = window.looksLikeEcho;
+    if (typeof window.shouldIgnoreSRTranscript !== "function") window.shouldIgnoreSRTranscript = looksLikeEcho;
+    if (typeof window.looksAliveEcho !== "function") window.looksAliveEcho = looksLikeEcho;
+    return;
+  }
+
+  // Fallback predicate (kept from v2 block) – used only if singleton missing.
+  var looksLikeEcho = function looksLikeEcho(transcript = "", last = "") {
+    const t = String(transcript || "").toLowerCase().trim();
+    if (!t) return false;
+    try {
+      if (typeof ttsEndedAt === "number" && (Date.now() - ttsEndedAt) <= (ECHO_WINDOW_MS || 900)) return true;
+    } catch (_) {}
+    const coach = String(last || "").toLowerCase().trim();
+    if (!coach) return false;
+    if (coach.includes(t) || t.includes(coach)) return true;
+    if (t.length >= 12 && (coach.startsWith(t) || coach.endsWith(t))) return true;
+    return false;
+  };
+
+  window.looksLikeEcho = looksLikeEcho;
+  if (typeof window.shouldIgnoreSRTranscript !== "function") window.shouldIgnoreSRTranscript = looksLikeEcho;
+  if (typeof window.looksAliveEcho !== "function") window.looksAliveEcho = looksLikeEcho;
+})();
+// ==== PATCH[ECHO_GUARD_v2] END ====
+
 // ---------- Chat turn ----------
 async function chatTurn(userText){
+  // ==== PATCH[UNPIN_ON_USER_TURN] START ====
+  // At the very beginning of chatTurn(userText)
+  boardPinned = false;
+  // ==== PATCH[UNPIN_ON_USER_TURN] END ====
   try {
     setStatus("Thinking…");
 
@@ -2818,49 +3006,43 @@ async function chatTurn(userText){
 
     // ✅ Define reply BEFORE it’s referenced anywhere
     const reply = ((data && (data.reply ?? data.text)) || "").trim();
-    modelEl.textContent = `Model: ${data?.model_used || data?.model || "?"}`;
+    if (modelEl) modelEl.textContent = `Model: ${data?.model_used || data?.model || "?"}`;
 
-    
-
-    const didJSONBoard = !!(data.board && renderBoardFromJSON(data.board));
-    if (didJSONBoard) boardPinned = true;
-
-    //if (data.board && (data.board.kind === "lesson")) {
-     // try { logLessonSection(data.board.data || {}); } catch {}
-    //}
-
-    if (!didJSONBoard && shouldUpdateBoard(userText, reply)) {
-      renderBoardFromText(reply);
-      boardPinned = true;   // we drew something meaningful; keep it until the user acts
+    // Study Board updates (JSON preferred; fallback to text + heuristics)
+    let didJSONBoard = false;
+    try {
+      didJSONBoard = !!(data?.board && renderBoardFromJSON(data.board));
+      if (didJSONBoard) {
+        boardPinned = true;
+        markBoardUpdate();
+      } else if (shouldUpdateBoard(userText, reply)) {
+        renderBoardFromText(reply);
+        boardPinned = true;
+        markBoardUpdate();
+      }
+    } catch (e) {
+      console.warn("[chatTurn] board render failed:", e);
     }
 
+    // Coach reply: bubbles, history, kid flow, TTS
     if (reply) {
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
-      if (isChild() && studyMode) onCoachReplyForKid(reply);
-      cancelSpeech();
+      try { onCoachReplyForKid?.(reply); } catch {}
+
       if (voiceEnabled) {
         await speakInChunks(reply);
         startSilenceTimer();
       }
-    } else {
-      appendBubble("coach", "Sorry, I didn’t get a reply.");
-    }
-    
-    if (isChild() && studyMode && isGatekeepingPrompt(reply)) {
-       setTimeout(autoContinueGate, 1200);
     }
 
     setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
-  } catch (err) {
-    console.error(err);
-    appendBubble("coach", "Network hiccup. Let's try again?");
-    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
-    if (voiceEnabled) ensureSRStart(140);
+  } catch (e) {
+    console.error("chatTurn failed", e);
+    setStatus("Ready");
   }
 }
-
 
 /* ============================================================
    B19. SpeechRecognition (robust lifecycle + interpreter mode)
@@ -2940,85 +3122,69 @@ function setASRHUD(s) {
   asrHUD.textContent = s || "";
 }
 
-// ==== PATCH[LOOKSLIKEECHO_COMPLETE] START ====
-// Detect whether the user's transcript `txt` is just the app's last TTS `coach`
-// being re-captured by the mic. Uses a time window + fuzzy similarity.
-// Safe for Safari/iOS (no Unicode property regex).
-function looksLikeEcho(txt, coach) {
-  if (!txt || !coach) return false;
-
-  // Are we inside or just after a TTS playback window?
+// ==== PATCH[ECHO_GUARD_v2] START ====
+// Drop-in replacement. Keeps the same signature used by SR finals.
+function looksLikeEcho(transcript = "", lastCoach = "") {
   const now = Date.now();
-  const withinEchoWindow =
-    talking ||                                  // TTS currently speaking
-    cooldown ||                                 // just finished speaking
-    (now - (ttsEndedAt || 0)) <= (ECHO_WINDOW_MS + 400) ||
-    (now - (ttsStartedAt || 0)) <= (ECHO_WINDOW_MS + 800);
 
-  // Normalize: lowercase, strip diacritics & punctuation, collapse spaces.
-  const norm = (s) => String(s)
+  // Only consider echo while TTS is talking, or for a brief moment after it ended.
+  const talkingNow = !!talking;
+  const sinceEnd   = now - (ttsEndedAt || 0);
+  const DROP_WINDOW_MS = 650;  // tighter than ECHO_WINDOW_MS to reduce false positives
+
+  if (!talkingNow && !(sinceEnd >= 0 && sinceEnd <= DROP_WINDOW_MS)) {
+    return false; // outside the echo window → don't suppress
+  }
+
+  // Interpreter mode wants maximum passthrough.
+  if (interpreterMode) return false;
+
+  // Normalize text
+  const norm = (s) => String(s || "")
     .toLowerCase()
-    .normalize("NFD").replace(/[\u0300-\u036f]/g, "") // drop combining marks
-    .replace(/[^a-z0-9\s]+/g, " ")                    // keep letters/numbers/spaces
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
 
-  const a = norm(txt);
-  const b = norm(coach);
+  const a = norm(transcript);
+  const b = norm(lastCoach);
+
   if (!a || !b) return false;
 
-  // Quick exact/containment matches (common for short utterances)
-  if (withinEchoWindow && (a === b || a.includes(b) || b.includes(a))) return true;
+  // Whitelist short acknowledgments even inside the window.
+  if (/^(ok(ay)?|yes|yep|uh ?huh|sure|please|go|continue|got it|alright|ready)$/i.test(a)) {
+    return false;
+  }
 
-  // Token overlap against the shorter text (Jaccard-like but denominator=min size)
-  const aTokens = a.split(" ").filter(Boolean);
-  const bTokens = b.split(" ").filter(Boolean);
-  const aSet = new Set(aTokens);
-  const bSet = new Set(bTokens);
+  // Very short user utterances are unlikely to be pure echo unless identical.
+  if (a.length <= 6) {
+    return a === b;
+  }
+
+  // Compute a simple similarity score (token Jaccard + prefix check).
+  const A = new Set(a.split(" "));
+  const B = new Set(b.split(" "));
   let inter = 0;
-  for (const t of aSet) if (bSet.has(t)) inter++;
-  const minTok = Math.max(1, Math.min(aSet.size, bSet.size));
-  const tokRatio = inter / minTok; // 1.0 means every token in the shorter appears in the other
+  for (const t of A) if (B.has(t)) inter++;
+  const union = A.size + B.size - inter;
+  const jaccard = union ? inter / union : 0;
 
-  // Character bigrams + Dice coefficient (robust fuzzy similarity for short text)
-  const bigrams = (s) => {
-    const out = [];
-    for (let i = 0; i < s.length - 1; i++) {
-      const x = s[i], y = s[i + 1];
-      if (x !== " " && y !== " ") out.push(x + y);
-    }
-    return out;
-  };
-  const dice = (s1, s2) => {
-    const X = bigrams(s1), Y = bigrams(s2);
-    if (!X.length && !Y.length) return 1; // both empty-ish after normalization
-    const counts = new Map();
-    for (const g of X) counts.set(g, (counts.get(g) || 0) + 1);
-    let inter2 = 0;
-    for (const g of Y) {
-      const c = counts.get(g) || 0;
-      if (c) { inter2++; counts.set(g, c - 1); }
-    }
-    return (2 * inter2) / (X.length + Y.length);
-  };
-  const diceSim = dice(a, b);
+  const prefixEcho = b.startsWith(a) || a.startsWith(b);
+  const highCharMatch = (() => {
+    // quick char overlap
+    const len = Math.max(a.length, b.length);
+    let same = 0;
+    for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] === b[i]) same++;
+    return same / len >= 0.9;
+  })();
 
-  // Small-utterance guard: don't over-flag real acknowledgments like "ok", "yes".
-  if (a.length <= 3) {
-    // only treat as echo if it's literally the same token in the window
-    return withinEchoWindow && a === b;
-  }
+  // Echo if it’s almost the same utterance.
+  if (jaccard >= 0.9 || highCharMatch || prefixEcho) return true;
 
-  // Thresholds: stricter inside/near TTS; very strict otherwise.
-  if (withinEchoWindow) {
-    if (diceSim >= 0.82 || tokRatio >= 0.80) return true;
-  } else {
-    if (diceSim >= 0.94 && tokRatio >= 0.90) return true;
-  }
-
+  // Otherwise, allow it (reduces "I had to repeat 2–3 times" issue).
   return false;
 }
-// ==== PATCH[LOOKSLIKEECHO_COMPLETE] END ====
+// ==== PATCH[ECHO_GUARD_v2] END ====
 
 function ensureSRStart(delay = 40){
   if (!SRCls) return;
