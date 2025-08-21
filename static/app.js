@@ -1,8 +1,7 @@
-// static/app.js
-// Miss Sunny – client app (kid/teen coach UI + fast SR + TTS handoff)
-// BASELINE-PRESERVING: All IDs, handlers, and previously working logic are retained.
 /*
-iBASELINE-PRESERVING CONTRACT (Miss Sunny)
+static/app.js
+Miss Sunny – client app (kid/teen coach UI + fast SR + TTS handoff)
+BASELINE-PRESERVING CONTRACT (Miss Sunny), All IDs, handlers, and previously working logic are retained.
 
 - Scope: Only fix the described bug(s) or add the described feature(s). No refactors unless explicitly requested.
 - Invariants (MUST NOT BREAK):
@@ -37,13 +36,12 @@ ACCEPTANCE CRITERIA:
   - [ ] (bug) is gone
   - [ ] No console errors/warnings introduced
 OUTPUT: Use the RESPONSE TEMPLATE REQUIRED.
-*/
 
-/* =========================================================
+=========================================================
    BLOCK MAP (for quick navigation)
    B01. Firebase imports & init
    B02. DOM refs (camera/upload, mode buttons, board, general)
-   B03. Config constants
+   B03. Config constants 
    B04. Global state (modes, flags, timers)
    B05. Inactivity auto-pause watchdog
    B06. Platform detect & AudioContext (iOS unlock)
@@ -65,7 +63,8 @@ OUTPUT: Use the RESPONSE TEMPLATE REQUIRED.
    B22. Auth state wiring (sign-in/out UI + auto-start)
    B23. Mobile UI injections & DOM ready wiring
    B24. Final status seed
-   ========================================================= */
+========================================================= 
+*/
 
 /* ===========================
    B01. Firebase imports & init
@@ -111,6 +110,60 @@ const db = getFirestore(app);
    B02. DOM refs (camera/upload, mode, board, general)
    ================================================== */
 
+// ==== PATCH[ICON_GRID] START ====
+// Map common nouns → emoji
+const OBJECT_EMOJI = {
+  apple:"🍎", apples:"🍎",
+  banana:"🍌", bananas:"🍌",
+  star:"⭐", stars:"⭐",
+  heart:"❤️", hearts:"❤️",
+  fish:"🐟", fishes:"🐟",
+  car:"🚗", cars:"🚗",
+  book:"📘", books:"📘",
+  triangle:"🔺", triangles:"🔺",
+  circle:"⚫", circles:"⚫",
+  square:"⬛", squares:"⬛",
+  cookie:"🍪", cookies:"🍪"
+};
+
+// Map common nouns to OpenMoji codepoints (color SVGs).
+const OPENMOJI_CP = {
+  apple: "1F34E",
+  apples: "1F34E",
+  banana: "1F34C",
+  bananas: "1F34C",
+  strawberry: "1F353",
+  strawberries: "1F353",
+  grapes: "1F347",
+  star: "2B50",
+  stars: "2B50",
+  heart: "2764",
+  hearts: "2764",
+  ball: "26BD", // soccer ball
+  balls: "26BD"
+};
+// Minimal noun→icon map using Twemoji (free/open). Falls back to circles if not found.
+const TWEMOJI_CDN = "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/svg/";
+
+const OBJECT_ICON_MAP = {
+  // animals
+  dog: "1f436", cat: "1f431", fish: "1f41f", bird: "1f426", bee: "1f41d", butterfly: "1f98b",
+  // food
+  apple: "1f34e", banana: "1f34c", cookie: "1f36a", egg: "1f95a", orange: "1f34a",
+  // toys/things
+  ball: "26bd", book: "1f4d6", car: "1f697", rocket: "1f680", pencil: "270f", star: "2b50",
+  heart: "2764", tree: "1f333"
+};
+
+const CANON_SYNONYMS = {
+  puppies: "dog", puppy: "dog", dogs: "dog",
+  kitties: "cat", kitty: "cat", cats: "cat",
+  fishes: "fish", stars: "star", hearts: "heart",
+  apples: "apple", bananas: "banana", cookies: "cookie",
+  eggs: "egg", oranges: "orange", balls: "ball", books: "book",
+  cars: "car", rockets: "rocket", pencils: "pencil", trees: "tree"
+};
+
 // Camera / Upload elements
 const cameraBtn       = document.getElementById("cameraBtn");
 const uploadBtn       = document.getElementById("uploadBtn");
@@ -123,22 +176,22 @@ const retakeBtn       = document.getElementById("retakeBtn");
 const sendSnapshotBtn = document.getElementById("sendSnapshotBtn");
 const closeCameraBtn  = document.getElementById("closeCamera");
 
-// ==== PATCH[ADD_MODE_BUTTON_REFS] START ====
 // CHANGE: Only wire Study / Interpreter / Tutor, plus global Voice toggle.
 const studyBtn       = document.getElementById("studyBtn");
 const interpreterBtn = document.getElementById("interpreterBtn");
 const tutorBtn       = document.getElementById("tutorBtn");
 const voiceBtn       = document.getElementById("voiceBtn");          // NEW
-// ==== PATCH[ADD_MODE_BUTTON_REFS] END ====
+// Turn OFF inline archive buttons (History modal & PDF still work)
+const ENABLE_INLINE_ARCHIVE = false;
 
-// ==== PATCH[BOARD_DOM_REFS] START ====
 // CHANGE: references for Study Board & preview
 const studyBoard       = document.getElementById("studyBoard");      // overlay board
 const boardContent     = document.getElementById("boardContent");
 const boardPreviewWrap = document.getElementById("boardPreviewWrap");
 const boardPreview     = document.getElementById("boardPreview");
 const avatarCanvas     = document.getElementById("avatarCanvas");
-// ==== PATCH[BOARD_DOM_REFS] END ====
+const DEBUG_BOARD = true;
+function dbgBoard(...args){ if (DEBUG_BOARD) console.debug("[board]", ...args); }
 
 // ---------- Elements ----------
 const $           = (s) => document.querySelector(s);
@@ -167,7 +220,6 @@ const audioEl      = $("#ttsAudio");
 const authStatusEl = document.getElementById("authStatus");
 const controlPanel = document.getElementById("controlPanel"); // NEW
 const ECHO_WINDOW_MS = 900; // was 1600
-
 /* =====================
    B03. Config constants
    ===================== */
@@ -198,9 +250,223 @@ let history     = [];
 let lastCoach   = "";
 let running     = false;
 let currentLang = (langEl?.value || "en-US");
-
-// ==== INACTIVITY AUTO-PAUSE (2 min) ====
 let lastUserAction = Date.now();
+
+// Keeps the Study Board visible until the learner answers a question.
+let __awaitingUser = false;
+// --- TURN GUARD (prevents out-of-order UI updates)
+let __turnCounter = 0;
+
+
+
+function beginTurn() { return ++__turnCounter; }
+
+function isTurnCurrent(token) { return token === __turnCounter; }
+
+function isAwaitingResponse() {
+  return !!__awaitingUser;
+}
+
+function setAwaitingResponse(v) {
+  __awaitingUser = !!v;
+  if (__awaitingUser) {
+    try { clearSilenceTimer(); } catch {}
+  }
+}
+async function emitUserAnswer(text, meta = {}) {
+  try { setAwaitingResponse(false); } catch {}
+  try { stopListening?.(); } catch {}
+  return chatTurn(String(text || "").trim());
+}
+
+// Detect replies that expect the learner to answer
+function replyExpectsAnswer(text=""){
+  const t = String(text).toLowerCase();
+  return /\?\s*$/.test(text)
+      || /\byour turn\b/.test(t)
+      || /\bwhat do you think\b/.test(t)
+      || /\bhow many\b/.test(t)
+      || /\bcan you\b/.test(t)
+      || /\btry\b/.test(t);
+}
+function singularize(n) {
+  let s = String(n || "").trim().toLowerCase();
+  if (CANON_SYNONYMS[s]) return CANON_SYNONYMS[s];
+  if (s.endsWith("ies")) return s.slice(0, -3) + "y";
+  if (s.endsWith("s") && !s.endsWith("ss")) return s.slice(0, -1);
+  return s;
+}
+// "three dogs", "3 dogs", "2 apples and 3 apples", titles count too
+function parseObjectFromText(text = "", title = "") {
+  const src = `${title ? title + " " : ""}${text}`.toLowerCase();
+
+  const WORDNUM = { one:1, two:2, three:3, four:4, five:5, six:6, seven:7, eight:8, nine:9, ten:10 };
+  const NOUNS = Object.keys(OBJECT_ICON_MAP)
+                .concat(Object.keys(CANON_SYNONYMS))
+                .sort((a,b)=>b.length-a.length) // prefer longer (e.g., "butterflies" before "fly")
+                .join("|");
+
+  // 2+ apples and 3 apples → sum
+  let m = src.match(
+    new RegExp(`\\b(\\d+|one|two|three|four|five|six|seven|eight|nine|ten)\\s+(${NOUNS})\\s+(?:and|\\+|plus)\\s+(\\d+|one|two|three|four|five|six|seven|eight|nine|ten)\\s+\\2\\b`)
+  );
+  if (m) {
+    const a = Number(WORDNUM[m[1]] ?? m[1]) || 0;
+    const b = Number(WORDNUM[m[3]] ?? m[3]) || 0;
+    return { item: m[2], count: a + b };
+  }
+
+  // simple: "three dogs", "3 dogs"
+  m = src.match(new RegExp(`\\b(\\d+|one|two|three|four|five|six|seven|eight|nine|ten)\\s+(${NOUNS})\\b`));
+  if (m) {
+    const n = Number(WORDNUM[m[1]] ?? m[1]) || 0;
+    return { item: m[2], count: n };
+  }
+
+  // title-only like "Counting Dogs"
+  m = src.match(new RegExp(`\\b(${NOUNS})s?\\b`));
+  if (m) return { item: m[1], count: 3 }; // default to 3 as a friendly starter
+  return null;
+}
+
+function renderIconGrid({count=1, emoji="🔵", cols=5} = {}){
+  const wrap = document.createElement("div");
+  wrap.className = "icon-grid";
+  wrap.style.cssText = "display:grid;grid-template-columns:repeat("+cols+",1fr);gap:12px;margin-top:8px;";
+  for (let i=0;i<count;i++){
+    const cell = document.createElement("div");
+    cell.style.cssText = "height:72px;border:2px solid #89c2d9;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:36px;background:#0b1231";
+    cell.textContent = emoji;
+    wrap.appendChild(cell);
+  }
+  return wrap;
+}
+
+function renderIconRow({ item, count = 1, title = "" } = {}) {
+  const wrap = document.createElement("div");
+  wrap.style.cssText = "display:flex;flex-wrap:wrap;gap:22px;align-items:center;padding:8px 2px;";
+
+  const url = iconUrlFor(item);
+
+  const makeCircle = () => {
+    const d = document.createElement("div");
+    d.style.cssText = "width:74px;height:74px;border-radius:50%;border:3px solid #90e0ef;background:#0f1d46;";
+    return d;
+  };
+
+  for (let i = 0; i < Math.max(0, count | 0); i++) {
+    if (url) {
+      const img = document.createElement("img");
+      img.src = url;
+      img.alt = singularize(item);
+      img.width = 74; img.height = 74;
+      img.style.cssText = "width:74px;height:74px;display:block;filter:drop-shadow(0 1px 0 rgba(0,0,0,.18));";
+      wrap.appendChild(img);
+    } else {
+      wrap.appendChild(makeCircle());
+    }
+  }
+  return wrap;
+}
+
+// If you kept the Twemoji OBJECT_ICON_MAP and singularize() from the new patch,
+// this tries OpenMoji first (if OPENMOJI_CP exists) then Twemoji.
+window.iconUrlFor = window.iconUrlFor || function iconUrlFor(noun) {
+  const key = typeof singularize === "function"
+    ? singularize(noun)
+    : String(noun || "").trim().toLowerCase();
+
+  // Prefer OpenMoji if available
+  if (typeof OPENMOJI_CP === "object" && OPENMOJI_CP) {
+    const cp = OPENMOJI_CP[key];
+    if (cp) return `https://cdn.jsdelivr.net/npm/openmoji@14.0.0/color/svg/${cp}.svg`;
+  }
+
+  // Fallback to Twemoji if we have a mapping
+  if (typeof OBJECT_ICON_MAP === "object" && OBJECT_ICON_MAP) {
+    const hex = OBJECT_ICON_MAP[key];
+    if (hex) return `${TWEMOJI_CDN}${hex}.svg`;
+  }
+  return null;
+};
+// Returns { a, b, object } or null.
+function parseObjectAdditionFromText(text = "") {
+  const s = String(text).toLowerCase();
+
+  // noun first (prefer explicit object words if present)
+  const nouns = Object.keys(OPENMOJI_CP);
+  const noun = nouns.find(n => s.includes(n)) || null;
+
+  // Try “add 2 and 3”, “2 + 3”, “2 and 3”
+  let m = s.match(/\badd\s+(\d{1,2})\s+(?:and|\+)\s+(\d{1,2})\b/);
+  if (!m) m = s.match(/\b(\d{1,2})\s*(?:\+|and)\s*(\d{1,2})\b/);
+  // Try “have 2 X … get 3 more”
+  if (!m) m = s.match(/\bhave\s+(\d{1,2})\s+\w+.*?\bget\s+(\d{1,2})\s+(?:more|extra)\b/);
+
+  if (!m) return null;
+  const a = parseInt(m[1], 10), b = parseInt(m[2], 10);
+  if (!(a >= 0 && b >= 0 && a + b <= 10)) return null; // ten-frame friendly
+
+  return { a, b, object: noun || "star" }; // default to a star if no noun found
+}
+
+// very forgiving; finds a noun and a number in the teacher text
+function parseCountingFromText(text = "") {
+  const s = String(text || "").toLowerCase();
+  const nums = (s.match(/\b\d+\b/g) || []).map(n => parseInt(n, 10));
+  if (nums.length >= 2 && /\b(add|plus|\+|together|sum|total|get|more)\b/.test(s)) {
+    return null; // let addition renderer handle both operands
+  }
+
+  const nouns = Object.keys(OPENMOJI_CP || {});
+  let noun = nouns.find(n => s.includes(n)) || null;
+  if (!noun) {
+    const FALLBACKS = ["apple","dog","cat","star","circle","ball","block","shape"];
+    noun = FALLBACKS.find(n => s.includes(n)) || "object";
+  }
+
+  let m = s.match(/\bcount\s+(\d{1,2})\b/);
+  if (!m) m = s.match(/\bthere\s+are\s+(\d{1,2})\b/);
+
+  let count = 0;
+  if (m) count = parseInt(m[1], 10);
+  else if (nums.length === 1) count = nums[0];
+  if (!(count > 0)) return null;
+
+  let emoji = "", imageUrl = "";
+  const cp = OPENMOJI_CP && OPENMOJI_CP[noun];
+  if (cp) imageUrl = `https://cdn.jsdelivr.net/npm/openmoji@14.0.0/color/svg/${cp}.svg`;
+
+  return { count, noun, emoji, imageUrl };
+}
+
+// ==== PATCH[INLINE_BOARD_IN_TEXT] START ====
+// Try to extract a JSON object/array from text (supports ```json fences).
+function tryParseJSON(raw) {
+  const t = String(raw || "").trim();
+  if (!t) return null;
+  try { return JSON.parse(t); } catch {}
+  // Recover common cases by trimming to balanced braces/brackets
+  const o1 = t.indexOf("{"), o2 = t.lastIndexOf("}");
+  if (o1 !== -1 && o2 > o1) { try { return JSON.parse(t.slice(o1, o2 + 1)); } catch {} }
+  const a1 = t.indexOf("["), a2 = t.lastIndexOf("]");
+  if (a1 !== -1 && a2 > a1) { try { return JSON.parse(t.slice(a1, a2 + 1)); } catch {} }
+  return null;
+}
+
+function parseInlineBoardJSON(text = "") {
+  const s = String(text);
+  // Prefer fenced blocks
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) {
+    const parsed = tryParseJSON(fenced[1]);
+    if (parsed && (parsed.kind || (Array.isArray(parsed) && parsed[0]?.kind))) return parsed;
+  }
+  const parsed = tryParseJSON(s);
+  if (parsed && (parsed.kind || (Array.isArray(parsed) && parsed[0]?.kind))) return parsed;
+  return null;
+}
+// ==== PATCH[INLINE_BOARD_IN_TEXT] END ====
 
 /* =============================
    B05. Inactivity auto-pause UI
@@ -216,7 +482,6 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) lastUserAction = Date.now();
 });
 
-// ==== PATCH[SR_KEEPALIVE] START ====
 // Periodically nudge SR in case some browsers stop delivering events.
 const SR_KEEPALIVE_MS = 12000;
 setInterval(() => {
@@ -226,7 +491,6 @@ setInterval(() => {
     }
   } catch {}
 }, SR_KEEPALIVE_MS);
-// ==== PATCH[SR_KEEPALIVE] END ====
 
 // Check every 15s; pause only if we’re actively “listening” and not speaking
 const INACTIVITY_MS   = 2 * 60 * 1000;  // 2 minutes
@@ -239,7 +503,6 @@ setInterval(() => {
   }
 }, INACTIVITY_TICK);
 
-// ==== PATCH[MODE_STATE] START ====
 // CHANGE: mode-aware UI + voice toggle defaults
 let currentAge = Number(ageEl?.value || 18);
 let voiceEnabled = true;          // global voice state (all modes)
@@ -256,7 +519,6 @@ function needsAssessment() {
   return needed;
 }
 
-// ==== PATCH[BOARD_DWELL_VARS] START ====
 const MIN_BOARD_DWELL_MS = 6000;   // require 6s on screen before auto-advancing
 let boardLastUpdatedAt = 0;
 function markBoardUpdate() {
@@ -266,16 +528,14 @@ function markBoardUpdate() {
 function canAutoAdvanceBoard() {
   return !boardPinned || (Date.now() - boardLastUpdatedAt) >= MIN_BOARD_DWELL_MS;
 }
-// ==== PATCH[BOARD_DWELL_VARS] END ====
-
-// ==== PATCH[MODE_STATE] END ====
 const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
 
 /* ==========================================================
    B06. Platform detection & AudioContext unlock (iOS Safari)
    ========================================================== */
 
-// === PATCH: AUDIO_INIT_IOS (WHAT: One-time WebAudio unlock on iOS; WHY: iOS blocks audio until a user gesture) ===
+
+
 const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
                (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
@@ -407,6 +667,22 @@ const SILENCE_MS = 30000;                 // from 7000 → 30s
 const MAX_NUDGES = 2;
 let nudgesSent = 0;
 
+// Helper to detect a child that looks like a board spec
+function isBoardLike(x) {
+  return !!(x && typeof x === "object" && (x.kind || x.data || x.items));
+}
+
+
+/**
+ * Render a board JSON spec into the study board.
+ * Supports composite boards (sequence/stack/group/list with board-like children).
+ * @param {object} board - board spec
+ * @param {object} [opts]
+ *   - nested: when true, do not snapshot/clear the main board or re-wire toolbars
+ *   - mount:  DOM node to render into (defaults to boardContent)
+ */
+
+
 function clearSilenceTimer() {
   if (silenceTimer) {
     clearTimeout(silenceTimer);
@@ -414,7 +690,657 @@ function clearSilenceTimer() {
   }
 }
 
-// replace startSilenceTimer():
+// ==== PATCH[RENDER_LESSON_BOARD] START ====
+
+// ==== PATCH[RENDER_LESSON_BOARD] END ====
+
+function renderBoardFromJSON(board, opts = {}) {
+  const nested = !!opts.nested;
+  const mount  = opts.mount || boardContent;
+  if (!board || !mount) return false;
+
+  try {
+    if (!nested) {
+      ensureBoardToolbar();               // keep your toolbar
+      snapshotBoardIfAny("Previous Board");
+      mount.innerHTML = "";
+    }
+
+    const kind  = String(board.kind || "").toLowerCase();
+    const data  = board.data || {};
+    const items = board.items || [];
+
+    // Title & topic
+    const titleText = board.title || data.title;
+    window.__CURRENT_TOPIC__ = slugTopic(titleText || board?.kind || "");
+    try {
+      const topic = currentTopicFromBoard(board, null) || window.__CURRENT_TOPIC__;
+      if (isChild() && studyMode) updateMastery(topic, "seen");
+    } catch {}
+
+    // Optional title (smaller inside nested blocks)
+    if (titleText) {
+      const t = document.createElement("div");
+      t.style.fontWeight = nested ? "600" : "700";
+      t.style.margin = nested ? "4px 0 6px" : "0 0 8px";
+      t.textContent = String(titleText);
+      mount.appendChild(t);
+    }
+
+    // ---------- Composite boards ----------
+    const isCompositeKind = ["sequence", "stack", "group", "list"].includes(kind);
+    const hasBoardChildren = Array.isArray(items) && items.some(isBoardLike);
+
+    if (isCompositeKind && hasBoardChildren || (!kind && hasBoardChildren)) {
+      // Render each child board in order
+      const wrapper = document.createElement("div");
+      wrapper.style.display = "flex";
+      wrapper.style.flexDirection = "column";
+      wrapper.style.gap = "12px";
+
+      items.forEach((child, i) => {
+        // If it isn't a board, show a small note line and continue
+        if (!isBoardLike(child)) {
+          const p = document.createElement("div");
+          p.style.opacity = "0.9";
+          p.textContent = String(
+            (typeof child === "object") ? (child.text ?? child.label ?? child.title ?? JSON.stringify(child))
+                                         : child
+          );
+          wrapper.appendChild(p);
+          return;
+        }
+
+        const sec = document.createElement("div");
+        sec.style.borderRadius = "10px";
+        sec.style.padding = "6px 0";
+        // Render child into this section (nested = true to avoid double toolbar/snapshot)
+        renderBoardFromJSON(child, { nested: true, mount: sec });
+        wrapper.appendChild(sec);
+      });
+
+      mount.appendChild(wrapper);
+      recordLessonSection(titleText || "Activity", mount);
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    if (kind === "lesson") {
+   const lessonObj = {
+    ...(data || {}),
+    title: title || data?.title || "Lesson",
+    // include items array whether it is in data or top-level
+    items: Array.isArray(data?.items) ? data.items : (Array.isArray(items) ? items : [])
+  };
+  const sec = renderLessonBoard(lessonObj);
+  if (sec) boardContent.appendChild(sec);
+  recordLessonSection(lessonObj.title, boardContent);
+  try { positionInkOverBoard?.(); } catch {}
+  return true;
+}
+
+    // ---------- Icon grid (emoji/image counting) ----------
+    if (kind === "icon_grid" || data.emoji || data.iconUrl) {
+      const node = renderIconGrid({
+        count: Number(data.count ?? 1),
+        columns: Number(data.columns ?? 5),
+        emoji: data.emoji || "",
+        imageUrl: data.iconUrl || ""
+      });
+      mount.appendChild(node);
+      recordLessonSection(titleText || "Counting", mount);
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    // Icons by noun (e.g., {kind:"icons", data:{item:"dog", count:3}})
+    if (kind === "icons" || data.item || data.icon || typeof data.count === "number") {
+      const g = data.item || data.icon || (titleText ? (parseObjectFromText("", titleText)?.item) : null);
+      const count = Number(data.count ?? (titleText ? (parseObjectFromText("", titleText)?.count) : 0)) || 0;
+      if (g && count > 0) {
+        mount.appendChild(renderIconRow({ item: g, count }));
+        recordLessonSection(titleText || `Counting ${singularize(g)}${count>1?"s":""}`, mount);
+        try { positionInkOverBoard(); } catch {}
+        return true;
+      }
+    }
+    // Heuristic: title mentions a known noun → show a small starter row
+    if (!data.item && titleText) {
+      const g = parseObjectFromText("", titleText);
+      if (g?.item) {
+        mount.appendChild(renderIconRow({ item: g.item, count: g.count || 3 }));
+        recordLessonSection(titleText, mount);
+        try { positionInkOverBoard(); } catch {}
+        return true;
+      }
+    }
+
+    // ---------- Scenes / shapes ----------
+    if (kind === "shapes" || kind === "scene" || (Array.isArray(data.shapes) && data.shapes.length)) {
+      mount.appendChild(renderShapesScene(data));
+      recordLessonSection(titleText || "Scene", mount);
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    // ---------- Ten frame (with optional emoji/image) ----------
+    if (kind === "ten_frame") {
+      if (data.emoji || data.iconUrl) {
+        const node = renderIconGrid({
+          count: Number(data.count ?? 0) + Number(data.second_count ?? 0),
+          columns: 5,
+          emoji: data.emoji || "",
+          imageUrl: data.iconUrl || ""
+        });
+        mount.appendChild(node);
+      } else {
+        const node = renderTenFrame({
+          count: Number(data.count ?? 0),
+          second_count: Number(data.second_count ?? 0),
+          title: titleText || "Ten Frame",
+          object: data.object || ""
+        });
+        mount.appendChild(node);
+      }
+      recordLessonSection(titleText || "Ten Frame", mount);
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    // ---------- Number line ----------
+    if (kind === "number_line") {
+      const spec = {
+        min: Number(data.min ?? 0),
+        max: Number(data.max ?? 10),
+        tick: Number(data.tick ?? 1),
+        path: Array.isArray(data.path) ? data.path : []
+      };
+      const svg = renderNumberLineSVG(spec);
+      if (svg) mount.appendChild(svg);
+      recordLessonSection(titleText || "Number Line", mount);
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    // ---------- Spelling ----------
+    if (kind === "spelling" && (data.word || data.letters)) {
+      const word = (data.word || (data.letters || []).join("") || "").toUpperCase();
+      const letters = (data.letters || word.split("")).map(x => String(x).toUpperCase());
+      mount.appendChild(renderSpellingBoard({ word, letters }));
+      recordLessonSection(titleText || `Spell ${word}`, mount);
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    // ---------- Formula (LaTeX) ----------
+    if (kind === "formula" && data.latex) {
+      renderMathToBoard("$$" + data.latex + "$$");
+      recordLessonSection(titleText || "Formula", mount);
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    // ---------- Code (any language) + optional WaveDrom ----------
+    if (kind === "code" || data.code || board.language) {
+      const language = (data.language || board.language || "").toLowerCase();
+      const code     = data.code || (Array.isArray(items) ? items.join("\n") : "");
+      const highlights = Array.isArray(board.highlights) ? board.highlights
+                        : Array.isArray(data.highlights) ? data.highlights : [];
+      mount.appendChild(
+        renderCodeBlock({ language, code, title: titleText || (language ? `${language.toUpperCase()} Code` : "Code"), highlights })
+      );
+      const waveSpec = board.wave || data.wave || null;
+      if (waveSpec) {
+        const d = document.createElement("div");
+        d.style.marginTop = "10px";
+        mount.appendChild(d);
+        renderWaveDrom(d, waveSpec); // fire-and-forget
+      }
+      recordLessonSection(titleText || "Code", mount);
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    // ---------- Mermaid diagrams ----------
+    if (kind === "diagram" || kind === "mermaid" || data.mermaid) {
+      const txt = data.mermaid || (Array.isArray(items) ? items.join("\n") : "");
+      renderMermaid(txt).then(node => {
+        if (node) {
+          mount.appendChild(node);
+          recordLessonSection(titleText || "Diagram", mount);
+        }
+      });
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    // ---------- Steps (strings only) ----------
+    if (kind === "steps" && Array.isArray(items) && !items.some(isBoardLike)) {
+      mount.appendChild(renderSteps(items, titleText || "Steps"));
+      recordLessonSection(titleText || "Steps", mount);
+      try { positionInkOverBoard(); } catch {}
+      return true;
+    }
+
+    // ---------- Quiz ----------
+    if (kind === "quiz") {
+      mount.appendChild(renderQuizCard(data));
+      recordLessonSection(titleText || "Quick Check", mount);
+      try { positionInkOverBoard(); } catch {}
+      try { setAwaitingResponse(true); } catch {}
+      return true;
+    }
+
+    // ----- List of points (ONLY when kind === "list") -----
+if (kind === "list") {
+  const ul = document.createElement("ul");
+  ul.style.margin = "0";
+  ul.style.paddingLeft = "18px";
+
+  (items || []).forEach((s) => {
+    const li = document.createElement("li");
+
+    let text;
+    if (s == null) {
+      text = "";
+    } else if (typeof s === "string" || typeof s === "number" || typeof s === "boolean") {
+      text = String(s);
+    } else if (Array.isArray(s)) {
+      text = s.map(x => (x && typeof x === "object")
+        ? (x.text ?? x.label ?? x.title ?? x.name ?? JSON.stringify(x))
+        : String(x)
+      ).join(", ");
+    } else if (typeof s === "object") {
+      text = s.text ?? s.label ?? s.title ?? s.name ?? s.value ?? s.id ?? JSON.stringify(s);
+      if (typeof text !== "string") text = String(text);
+    } else {
+      text = String(s);
+    }
+
+    li.textContent = text;
+    ul.appendChild(li);
+  });
+
+  boardContent.appendChild(ul);
+  recordLessonSection(title || "Lesson Points", boardContent);
+  try { positionInkOverBoard(); } catch {}
+  return true;
+}
+
+    // ---------- Debug fallback ----------
+    const pre = document.createElement("pre");
+    pre.textContent = JSON.stringify(board, null, 2);
+    mount.appendChild(pre);
+    recordLessonSection(titleText || "Board", mount);
+    try { positionInkOverBoard(); } catch {}
+    return true;
+
+  } catch (e) {
+    console.warn("[board] JSON render failed:", e);
+    return false;
+  }
+}
+function renderLessonBoard(lesson = {}) {
+  const frag = document.createDocumentFragment();
+
+  // Title
+  const titleEl = document.createElement("div");
+  titleEl.style.fontWeight = "700";
+  titleEl.style.margin = "0 0 6px";
+  titleEl.textContent = lesson.title || "Lesson";
+  frag.appendChild(titleEl);
+
+  // Key points
+  if (Array.isArray(lesson.key_points) && lesson.key_points.length) {
+    const ul = document.createElement("ul");
+    ul.style.paddingLeft = "18px";
+    ul.style.margin = "6px 0 10px";
+    lesson.key_points.forEach(pt => {
+      const li = document.createElement("li");
+      li.innerHTML = `<span class="kp">${escapeHtml(String(pt))}</span>`;
+      li.addEventListener("click", () => li.classList.toggle("hi"));
+      ul.appendChild(li);
+    });
+    frag.appendChild(ul);
+  }
+
+  // Optional code block (simple)
+  if (lesson.code?.text) {
+    const pre = document.createElement("pre");
+    pre.className = "lesson-code";
+    pre.textContent = String(lesson.code.text || "");
+    frag.appendChild(pre);
+  }
+
+  // Optional standalone waveform
+  if (lesson.waveform) {
+    const w = renderWaveformSVG(lesson.waveform);
+    if (w) frag.appendChild(w);
+  }
+
+  // Nested items (e.g., spelling, quiz, diagrams, etc.)
+  if (Array.isArray(lesson.items)) {
+    lesson.items.forEach(sub => {
+      if (!sub || typeof sub !== "object") return;
+      const k = String(sub.kind || "").toLowerCase();
+
+      if (k === "spelling" && (sub.word || sub.letters)) {
+        frag.appendChild(renderSpellingBoard({
+          word: (sub.word || (sub.letters || []).join("") || "").toUpperCase(),
+          letters: (sub.letters || (String(sub.word || "").toUpperCase().split("")))
+        }));
+        return;
+      }
+
+      if (k === "quiz") {
+        frag.appendChild(renderQuizCard(sub));
+        return;
+      }
+
+      if (k === "icon_grid" || k === "icons") {
+        frag.appendChild(renderIconGrid({
+          count: Number(sub.data?.count ?? sub.count ?? 1),
+          emoji: sub.data?.emoji || sub.emoji || "🔵",
+          cols: Number(sub.data?.columns ?? sub.columns ?? 5)
+        }));
+        return;
+      }
+
+      if (k === "ten_frame") {
+        if (sub.data?.emoji || sub.data?.iconUrl) {
+          frag.appendChild(renderIconGrid({
+            count: Number(sub.data?.count ?? 0) + Number(sub.data?.second_count ?? 0),
+            emoji: sub.data?.emoji || "",
+            cols: 5
+          }));
+        } else {
+          frag.appendChild(renderTenFrame({
+            count: Number(sub.data?.count ?? sub.count ?? 0),
+            second_count: Number(sub.data?.second_count ?? sub.second_count ?? 0),
+            title: sub.title || "Ten Frame"
+          }));
+        }
+        return;
+      }
+
+      if (k === "number_line") {
+        const svg = renderNumberLineSVG({
+          min: Number(sub.data?.min ?? sub.min ?? 0),
+          max: Number(sub.data?.max ?? sub.max ?? 10),
+          tick: Number(sub.data?.tick ?? sub.tick ?? 1),
+          path: Array.isArray(sub.data?.path) ? sub.data.path : (Array.isArray(sub.path) ? sub.path : [])
+        });
+        if (svg) frag.appendChild(svg);
+        return;
+      }
+
+      if (k === "diagram" || k === "mermaid") {
+        const txt = sub.data?.mermaid || (Array.isArray(sub.items) ? sub.items.join("\n") : "");
+        renderMermaid(txt).then(node => { if (node) frag.appendChild(node); });
+        return;
+      }
+
+      // Fallback: render sub board via JSON path
+      if (k) {
+        // Reuse the main renderer for any other kinds
+        const holder = document.createElement("div");
+        // Pass through as if it were a top-level board
+        try { renderBoardFromJSON(sub); } catch {}
+        return;
+      }
+    });
+  }
+
+  // Toolbar (PDF) – keep existing
+  let tb = document.getElementById("lessonToolbar");
+  if (!tb) {
+    tb = document.createElement("div");
+    tb.id = "lessonToolbar";
+    tb.style.margin = "8px 0 0";
+    tb.innerHTML = `<button id="saveLessonPdf" class="btn">Save Lesson PDF</button>`;
+    frag.appendChild(tb);
+    document.getElementById("saveLessonPdf")?.addEventListener("click", exportBoardToPDF);
+  }
+
+  return frag;
+}
+function renderTenFrame(data = {}) {
+  const { count = 0, second_count = 0, title, object, sprite } = data;
+  const svgNS = "http://www.w3.org/2000/svg";
+  const W = 420, H = 160, PAD = 24;
+  const cols = 5, rows = 2;
+  const cw = (W - PAD*2) / cols, ch = (H - PAD*2) / rows;
+
+  const svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.style.width = "100%";
+  svg.style.height = "auto";
+  svg.style.background = "#0f1d46";
+  svg.style.border = "1px solid #283056";
+  svg.style.borderRadius = "8px";
+
+  // grid boxes
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const rect = document.createElementNS(svgNS, "rect");
+      rect.setAttribute("x", PAD + c*cw);
+      rect.setAttribute("y", PAD + r*ch);
+      rect.setAttribute("width", cw);
+      rect.setAttribute("height", ch);
+      rect.setAttribute("fill", "none");
+      rect.setAttribute("stroke", "var(--border)");
+      rect.setAttribute("stroke-width", "2");
+      svg.appendChild(rect);
+    }
+  }
+
+  // painter: circle OR image
+  const spriteUrl = sprite || iconUrlFor(object);
+  const placeItem = (i, tint = "#90e0ef") => {
+    const r = Math.floor(i / cols);
+    const c = i % cols;
+    const x = PAD + c*cw, y = PAD + r*ch;
+
+    if (spriteUrl) {
+      const img = document.createElementNS(svgNS, "image");
+      // inset to fit nicely inside the cell
+      const pad = Math.min(cw, ch) * 0.18;
+      img.setAttributeNS(null, "href", spriteUrl);
+      img.setAttribute("x", x + pad);
+      img.setAttribute("y", y + pad);
+      img.setAttribute("width", cw - pad*2);
+      img.setAttribute("height", ch - pad*2);
+      img.setAttribute("preserveAspectRatio", "xMidYMid meet");
+      svg.appendChild(img);
+    } else {
+      // fallback dot
+      const cx = x + cw/2;
+      const cy = y + ch/2;
+      const circle = document.createElementNS(svgNS, "circle");
+      circle.setAttribute("cx", cx);
+      circle.setAttribute("cy", cy);
+      circle.setAttribute("r", Math.min(cw, ch) * 0.22);
+      circle.setAttribute("fill", tint);
+      svg.appendChild(circle);
+    }
+  };
+
+  const a = Math.max(0, Math.min(10, Number(count) || 0));
+  const b = Math.max(0, Math.min(10 - a, Number(second_count) || 0));
+  for (let i = 0; i < a; i++) placeItem(i, "#90e0ef");     // first amount
+  for (let i = a; i < a + b; i++) placeItem(i, "#f8c555"); // second amount
+
+  return svg;
+}
+
+// ==== PATCH[RENDER_BOARD_FROM_TEXT_V3] START ====
+
+// Drop-in replacement. Baseline-preserving: keeps prior behavior and hooks.
+function renderBoardFromText(text) {
+  if (!boardContent) return;
+  ensureBoardToolbar();                 // keep toolbar
+  snapshotBoardIfAny("Previous Board");// save before overwrite
+
+  const s = String(text || "").trim();
+  if (!s) return;
+
+  // Track topic (unchanged)
+  try {
+    const t = currentTopicFromBoard(null, s);
+    if (t) window.__CURRENT_TOPIC__ = t;
+    if (isChild() && studyMode && t) updateMastery(t, "seen");
+  } catch {}
+
+  // Pictures (also hides preview if none)
+  const img = parseImageFromText(s);
+  setBoardImageFromURL(img);
+
+  // --- 1) TWO-OPERAND OBJECT ADDITION FIRST (show BOTH sets)
+  const objAdd = parseObjectAdditionFromText(s);
+  if (objAdd) {
+    boardContent.innerHTML = "";
+    const { a, b, object } = objAdd;
+    const title = `Add ${a} + ${b} ${object}${(a + b) !== 1 && !/s$/.test(object) ? "s" : ""}`;
+    const node = renderTenFrame({ count: a, second_count: b, title, object });
+    boardContent.appendChild(node);
+    recordLessonSection(title, boardContent);
+    try { positionInkOverBoard(); } catch {}
+    return;
+  }
+
+  // --- 2) K-Mode “counting nouns” (single number) → icon grid
+  if (isChild() && studyMode) {
+    const spec = parseCountingFromText(s);
+    if (spec && (spec.emoji || spec.imageUrl || spec.count)) {
+      boardContent.innerHTML = "";
+
+      const title = document.createElement("div");
+      title.style.cssText = "font-weight:600;margin:0 0 8px";
+      title.textContent = "Counting " + (spec.noun?.endsWith("s") ? spec.noun : (spec.noun || "objects") + "s");
+      boardContent.appendChild(title);
+
+      boardContent.appendChild(renderIconGrid({
+        count: spec.count,
+        columns: 5,
+        emoji: spec.emoji || "",
+        imageUrl: spec.imageUrl || ""
+      }));
+      recordLessonSection(title.textContent, boardContent);
+      try { positionInkOverBoard(); } catch {}
+      return;
+    }
+  }
+
+  // --- 3) Generic counting (single number) as a fallback
+  const cnt = parseCountingFromText(s);
+  if (cnt) {
+    boardContent.innerHTML = "";
+
+    const title = document.createElement("div");
+    title.style.cssText = "font-weight:600;margin:0 0 8px";
+    title.textContent = "Counting " + (cnt.noun?.endsWith("s") ? cnt.noun : (cnt.noun || "objects") + "s");
+    boardContent.appendChild(title);
+
+    boardContent.appendChild(renderIconGrid({
+      count: cnt.count,
+      columns: 5,
+      emoji: cnt.emoji || "",
+      imageUrl: cnt.imageUrl || ""
+    }));
+    recordLessonSection(title.textContent, boardContent);
+    try { positionInkOverBoard(); } catch {}
+    return;
+  }
+
+  // --- 4) Math / LaTeX
+  if (containsMath(s)) {
+    boardContent.innerHTML = "";
+    renderMathToBoard(s);
+    recordLessonSection("Math Notes", boardContent);
+    try { positionInkOverBoard(); } catch {}
+    return;
+  }
+
+  // --- 5) Shapes
+  const shape = parseShapeInstruction(s);
+  if (shape) {
+    boardContent.innerHTML = "";
+    boardContent.appendChild(renderShapeSVG(shape));
+    recordLessonSection("Shape", boardContent);
+    try { positionInkOverBoard(); } catch {}
+    return;
+  }
+
+  // --- 6) Fenced code & Mermaid
+  const fence = parseCodeFence(s);
+  if (fence) {
+    boardContent.innerHTML = "";
+    if (fence.language === "mermaid") {
+      renderMermaid(fence.code).then(node => {
+        if (node) {
+          boardContent.appendChild(node);
+          recordLessonSection("Diagram", boardContent);
+        }
+      });
+    } else {
+      boardContent.appendChild(
+        renderCodeBlock({ language: fence.language, code: fence.code, title: "Code Example" })
+      );
+      recordLessonSection("Code Example", boardContent);
+    }
+    try { positionInkOverBoard(); } catch {}
+    return;
+  }
+
+  // --- 7) Spelling
+  const spell = parseSpellingFromText(s);
+  if (spell) {
+    boardContent.innerHTML = "";
+    boardContent.appendChild(renderSpellingBoard(spell));
+    recordLessonSection("Spelling Notes", boardContent);
+    try { positionInkOverBoard(); } catch {}
+    return;
+  }
+
+  // --- 8) Poem / verse
+  if (looksLikePoem(s)) {
+    boardContent.innerHTML = "";
+    boardContent.appendChild(renderPoem(s));
+    recordLessonSection("Poem Notes", boardContent);
+    try { positionInkOverBoard(); } catch {}
+    return;
+  }
+
+  // --- 9) Text fallbacks
+  if (/\n/.test(s)) {
+    const pre = document.createElement("pre");
+    pre.style.margin = "0";
+    pre.style.whiteSpace = "pre-wrap";
+    pre.textContent = s;
+    boardContent.innerHTML = "";
+    boardContent.appendChild(pre);
+    recordLessonSection("Notes", boardContent);
+    try { positionInkOverBoard(); } catch {}
+    return;
+  }
+
+  // Bullet steps from sentences
+  const bits = s.split(/(?<=[.!?])\s+/).filter(Boolean).slice(0, 12);
+  const ol = document.createElement("ol");
+  ol.style.margin = "0";
+  ol.style.paddingLeft = "18px";
+  bits.forEach(b => {
+    const li = document.createElement("li");
+    li.textContent = b;
+    ol.appendChild(li);
+  });
+  boardContent.innerHTML = "";
+  boardContent.appendChild(ol);
+  recordLessonSection("Steps", boardContent);
+}
+// ==== PATCH[RENDER_BOARD_FROM_TEXT_V3] END ====
+
+/* ==== PATCH[SILENCE_GUARD] START ==== */
 async function startSilenceTimer() {
   clearSilenceTimer();
   if (!voiceEnabled) return;
@@ -424,7 +1350,13 @@ async function startSilenceTimer() {
     try {
       if (!listening || talking || document.hidden || nudgesSent >= max) return;
 
-      // Kid mode adaptivity
+      // Do not auto-nudge or auto-advance while awaiting a learner answer
+      if (typeof isAwaitingResponse === "function" && isAwaitingResponse()) {
+        startSilenceTimer(); // keep the watchdog alive, but don't interrupt
+        return;
+      }
+
+      // Child mode adaptivity remains (but respects awaiting above)
       if (isChild() && studyMode) {
         if (childFlow.phase === "explaining") { startSilenceTimer(); return; }
         if (childFlow.awaiting) {
@@ -439,15 +1371,11 @@ async function startSilenceTimer() {
         }
       }
 
-      // Normal proactive nudge
-      // ==== PATCH[SILENCE_NUDGE_DWELL_GUARD] START ====
-// Inside startSilenceTimer() timeout handler, right before calling callChat(...)
-if (!canAutoAdvanceBoard()) {
-  // Respect board dwell; reschedule the timer and do nothing now.
-  startSilenceTimer();
-  return;
-}
-// ==== PATCH[SILENCE_NUDGE_DWELL_GUARD] END ====
+      if (!canAutoAdvanceBoard?.()) {
+        startSilenceTimer();
+        return;
+      }
+
       const data = await callChat({ user_text: "", include_seed: false, no_reply: true, source: "nudge_proactive" });
       const reply = (data.reply ?? data.text ?? "").trim();
       if (!reply) return;
@@ -455,21 +1383,20 @@ if (!canAutoAdvanceBoard()) {
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
+
       if ((data.board && renderBoardFromJSON(data.board)) || shouldUpdateBoard("", reply)) {
         if (!data.board) renderBoardFromText(reply);
       }
-      // ==== PATCH[SILENCE_MARK_BOARD] START ====
-markBoardUpdate();
-// ==== PATCH[SILENCE_MARK_BOARD] END ====
+      markBoardUpdate?.();
       nudgesSent++;
-      if (voiceEnabled){
-       await speakInChunks(reply);
-       startSilenceTimer();
+      if (voiceEnabled) {
+        await speakInChunks(reply);
+        startSilenceTimer();
       }
-
     } catch {}
   }, ms);
 }
+/* ==== PATCH[SILENCE_GUARD] END ==== */
 // pause cost when tab not visible / leaving page
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { stopFlow(); } else if (!listening && voiceEnabled) { /* optional: require a tap */ }
@@ -533,8 +1460,6 @@ function learnerKey() {
   const age   = Number(ageEl?.value || 0);
   return `${first || "anon"}_${age || 0}`;
 }
-
-// ==== PATCH[AUTH_GUARDS_FIRESTORE] START ====
 
 // Load the learner profile ONLY if the caller is the signed-in user.
 // Falls back to an in-memory default profile when not signed in or blocked by rules.
@@ -600,11 +1525,6 @@ async function saveLearnerProfile() {
   }
 }
 
-// ==== PATCH[AUTH_GUARDS_FIRESTORE] END ====
-
-// userProfile.mastery = {
-//   "<topic-slug>": { seen: 3, correct_streak: 2, mastered: true, last: 1712345678901 }
-// }
 function slugTopic(s="") {
   return String(s).toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
@@ -659,9 +1579,6 @@ function appendBubble(sender, text) {
         + Voice toggle and board visibility
    =========================================== */
 
-// ==== PATCH[MODE_TOGGLE_HANDLERS] START ====
-// CHANGE: Minimal toggle UX; no layout changes.
-
 function updateBoardVisibility(){
   const onMobile = MOBILE_MQ.matches;
   if (onMobile) {
@@ -715,9 +1632,228 @@ function sleep(ms){ return new Promise(r=>setTimeout(r, ms)); }
    B11. Study Board helpers & renderers (ten-frame, scenes, spelling)
    ================================================================= */
 
-// ==== PATCH[BOARD_SNAPSHOT_TOOLBAR_HISTORY] START ====
-// Snapshots, Toolbar, and History panel for Study Board
+let inkEnabled = false;
+let inkCanvas = null;
+let inkCtx = null;
+let isInking = false;
+let lastInk = { x: 0, y: 0 };
+// Submit an answer coming from the Study Board UI.
+// Shows feedback, updates mastery, triggers normal chat turn flow, and restarts SR.
+async function submitBoardAnswer(answerText, meta = {}) {
+  try {
+    window.lastUserAction = Date.now();
+    // allow board to update on the coach reply
+    window.boardPinned = false;
 
+    // Echo a tiny "You" bubble (optional)
+    appendBubble("you", String(answerText));
+
+    const data = await callChat({
+      user_text: String(answerText),
+      include_seed: false,
+      source: "board_answer",
+      // let the backend know what we answered to (optional, but useful)
+      question_meta: meta || {}
+    });
+
+    const reply = (data.reply ?? data.text ?? "").trim();
+    if (reply) {
+      appendBubble("coach", reply);
+      history.push({ sender: "coach", text: reply });
+      lastCoach = reply;
+
+      // Prefer JSON board; else heuristic text board
+      let didJSON = !!(data.board && renderBoardFromJSON(data.board));
+      if (!didJSON && shouldUpdateBoard(answerText, reply)) {
+        renderBoardFromText(reply);
+        didJSON = true;
+      }
+      if (didJSON && typeof markBoardUpdate === "function") markBoardUpdate();
+
+      if (voiceEnabled) {
+        await speakInChunks(reply);
+        startSilenceTimer();
+      }
+    }
+  } catch (e) {
+    console.warn("[submitBoardAnswer] failed:", e);
+    setStatus("Answer failed — try again?");
+  } finally {
+    // Make sure SR is alive even if no speech happened
+    if (voiceEnabled) ensureSRStart(0);
+  }
+}
+// Always use this version, even if another copy exists earlier
+window.clearBoardOnly = function clearBoardOnly() {
+  if (!window.boardContent) return;
+  try {
+    boardContent.innerHTML = "";
+    // also clear any board title you store on the wrapper
+    const wrap = document.getElementById("studyBoard");
+    wrap?.setAttribute("data-title", "");
+    // if you show the preview image, hide it
+    window.boardPreviewWrap && (boardPreviewWrap.style.display = "none");
+    window.boardPreview?.removeAttribute?.("src");
+    // clear the "pinned" state so next coach message may draw again
+    window.boardPinned = false;
+    window.markBoardUpdate && markBoardUpdate();
+  } catch (e) {
+    console.warn("clearBoardOnly failed:", e);
+  }
+};
+
+// (Re)wire the three board buttons defensively
+(function wireBoardButtonsOnce(){
+  if (window.__WIRED_BOARD_BTNS__) return;
+  window.__WIRED_BOARD_BTNS__ = true;
+
+  const $ = (id) => document.getElementById(id);
+  $("btnBoardClear")?.addEventListener("click", window.clearBoardOnly);
+  $("btnInkClear")?.addEventListener("click", window.clearInk || (()=>{}));
+  $("btnDrawToggle")?.addEventListener("click", window.toggleDraw || (function(){
+    // tiny fallback if you don't already have a toggle
+    window.drawEnabled = !window.drawEnabled;
+    const b = $("btnDrawToggle");
+    if (b) b.textContent = window.drawEnabled ? "Draw: ON" : "Draw";
+    window.positionInkOverBoard && positionInkOverBoard();
+  }));
+})();
+
+let boardArchive = null;
+
+function ensureBoardArchive() {
+  if (!ENABLE_INLINE_ARCHIVE) return;        // <— no UI container
+  if (!studyBoard) return;
+  if (boardArchive && boardArchive.parentNode) return;
+  boardArchive = document.getElementById("boardArchive");
+  if (!boardArchive) {
+    boardArchive = document.createElement("div");
+    boardArchive.id = "boardArchive";
+    boardArchive.style.cssText = "display:flex;flex-direction:column;gap:8px;margin:0 0 12px 0;";
+    if (boardContent && boardContent.parentNode === studyBoard) {
+      studyBoard.insertBefore(boardArchive, boardContent);
+    } else {
+      studyBoard.insertBefore(boardArchive, studyBoard.firstChild || null);
+    }
+  }
+}
+
+function archiveCurrentBoard(label = "Previous Board") {
+  // Keep the logging you already do elsewhere; just skip inline UI.
+  if (!ENABLE_INLINE_ARCHIVE) return;
+
+  ensureBoardArchive();
+  if (!boardArchive || !boardContent) return;
+  const html = (boardContent.innerHTML || "").trim();
+  if (!html) return;
+
+  const when = new Date().toLocaleTimeString();
+  const details = document.createElement("details");
+  details.className = "arch";
+  details.open = false;
+  details.style.cssText = "background:#0b1231;border:1px solid #283056;border-radius:10px;padding:8px";
+
+  const summary = document.createElement("summary");
+  summary.textContent = `${label} — ${when}`;
+  summary.style.cssText = "cursor:pointer;font-weight:600;outline:none";
+  details.appendChild(summary);
+
+  const body = document.createElement("div");
+  body.className = "arch-body";
+  body.style.cssText = "margin-top:8px";
+  body.innerHTML = html;
+  details.appendChild(body);
+
+  boardArchive.prepend(details);
+  while (boardArchive.children.length > 10) boardArchive.lastElementChild?.remove();
+}
+
+// One-time cleanup if you already have old buttons on screen:
+try { document.getElementById("boardArchive")?.remove(); } catch {}
+
+
+// Keep the last 10 board renderings for quick restore (survives refresh)
+const RECENTS_MAX = 0;
+let __recentBoards = [];
+
+// Restore on load
+try {
+  const rawRec = localStorage.getItem("sunny.board.recents");
+  if (rawRec) __recentBoards = JSON.parse(rawRec) || [];
+} catch {}
+
+function pushRecentBoard(title, html) {
+  const item = { title: String(title || "Board"), html: String(html || ""), ts: Date.now() };
+  __recentBoards.unshift(item);
+  if (__recentBoards.length > RECENTS_MAX) __recentBoards.length = RECENTS_MAX;
+  try { localStorage.setItem("sunny.board.recents", JSON.stringify(__recentBoards)); } catch {}
+  renderRecentsStrip();
+}
+
+function ensureRecentsStrip() {
+  if (!studyBoard) return null;
+  let strip = document.getElementById("boardRecents");
+  if (strip) return strip;
+
+  strip = document.createElement("div");
+  strip.id = "boardRecents";
+  strip.style.cssText = "margin:8px 0 4px;display:flex;gap:8px;overflow-x:auto;";
+
+  // place the strip just ABOVE the board content for visibility
+  if (boardContent && boardContent.parentNode) {
+    boardContent.parentNode.insertBefore(strip, boardContent);
+  } else {
+    studyBoard.appendChild(strip);
+  }
+  return strip;
+}
+
+function renderRecentsStrip() {
+  const strip = ensureRecentsStrip();
+  if (!strip) return;
+  strip.innerHTML = "";
+  __recentBoards.forEach((sec, idx) => {
+    const btn = document.createElement("button");
+    btn.className = "btn btn-small";
+    const when = new Date(sec.ts).toLocaleTimeString();
+    btn.textContent = `${sec.title || "Board"} • ${when}`;
+    btn.addEventListener("click", () => {
+      snapshotBoardIfAny("Before Restore (Recents)");
+      if (boardContent) {
+        boardContent.innerHTML = sec.html;
+        markBoardUpdate();
+      }
+    });
+    strip.appendChild(btn);
+  });
+}
+// Render strip immediately if we had recents
+if (__recentBoards.length) { setTimeout(renderRecentsStrip, 0); }
+
+// Snapshots, Toolbar, and History panel for Study Board
+// Hard-disable the old "last 10 boards" feature (no buttons, no saving).
+(() => {
+  // 1) Forget any old saved items
+  try { localStorage.removeItem("sunny.board.recents"); } catch {}
+
+  // 2) Remove strip if it was already injected
+  document.addEventListener("DOMContentLoaded", () => {
+    try { document.getElementById("boardRecents")?.remove(); } catch {}
+  });
+
+  // 3) Shadow any earlier helpers to no-ops
+  window.__recentBoards = [];
+  window.pushRecentBoard = function(){ /* disabled */ };
+  window.ensureRecentsStrip = function(){
+    const el = document.getElementById("boardRecents");
+    if (el) el.remove();
+    return null;
+  };
+  window.renderRecentsStrip = function(){
+    const el = document.getElementById("boardRecents");
+    if (el) el.remove();
+  };
+})();
 function snapshotBoardIfAny(label = "") {
   if (!boardContent) return;
   const html = (boardContent.innerHTML || "").trim();
@@ -727,13 +1863,15 @@ function snapshotBoardIfAny(label = "") {
   const title = label || (window.__CURRENT_TOPIC__ ? window.__CURRENT_TOPIC__.replace(/-/g, " ") : "Board Snapshot");
   recordLessonSection(title, wrap);
 }
-
+// 1
 function clearBoardOnly() {
+  archiveCurrentBoard(label || "Previous Board");
   if (!boardContent) return;
   boardContent.innerHTML = "";
   if (boardPreviewWrap) { boardPreviewWrap.style.display = "none"; }
   if (boardPreview) { boardPreview.removeAttribute("src"); }
   boardPinned = false;
+  try { clearInk(); positionInkOverBoard(); } catch {}
 }
 
 function exportAllSectionsPDF() {
@@ -775,31 +1913,192 @@ function exportAllSectionsPDF() {
   }
 }
 
+// Ensure studyBoard is positioned so absolute children place correctly
+if (studyBoard && getComputedStyle(studyBoard).position === "static") {
+  studyBoard.style.position = "relative";
+}
+
+function ensureInkLayer() {
+  if (!studyBoard || !boardContent) return null;
+  if (inkCanvas && inkCanvas.isConnected) return inkCanvas;
+
+  inkCanvas = document.createElement("canvas");
+  inkCanvas.id = "inkCanvas";
+  inkCanvas.style.position = "absolute";
+  inkCanvas.style.pointerEvents = "none"; // toggled on when enabled
+  inkCanvas.style.top = "0";
+  inkCanvas.style.left = "0";
+  inkCanvas.style.width = "0px";
+  inkCanvas.style.height = "0px";
+  inkCanvas.style.background = "transparent";
+  inkCanvas.style.zIndex = "5"; // above board content, below modals
+  studyBoard.appendChild(inkCanvas);
+  inkCtx = inkCanvas.getContext("2d");
+  positionInkOverBoard();
+  return inkCanvas;
+}
+
+function devicePixelRatioSafe() {
+  return Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+}
+
+function positionInkOverBoard() {
+  if (!studyBoard || !boardContent) return;
+  if (!inkCanvas) return;
+
+  const hostRect = studyBoard.getBoundingClientRect();
+  const boardRect = boardContent.getBoundingClientRect();
+
+  const left = boardRect.left - hostRect.left + studyBoard.scrollLeft;
+  const top  = boardRect.top  - hostRect.top  + studyBoard.scrollTop;
+
+  const cssW = Math.max(1, boardContent.clientWidth);
+  const cssH = Math.max(1, boardContent.clientHeight);
+
+  inkCanvas.style.left = `${left}px`;
+  inkCanvas.style.top = `${top}px`;
+  inkCanvas.style.width = `${cssW}px`;
+  inkCanvas.style.height = `${cssH}px`;
+
+  const dpr = devicePixelRatioSafe();
+  inkCanvas.width  = Math.round(cssW * dpr);
+  inkCanvas.height = Math.round(cssH * dpr);
+
+  if (inkCtx) {
+    inkCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    inkCtx.lineCap = "round";
+    inkCtx.lineJoin = "round";
+    inkCtx.lineWidth = 3;
+    inkCtx.strokeStyle = "#90e0ef";
+  }
+}
+
+function inkPointFromEvent(e) {
+  const rect = inkCanvas.getBoundingClientRect();
+  const x = e.clientX - rect.left;
+  const y = e.clientY - rect.top;
+  return { x, y };
+}
+
+function inkPointerDown(e) {
+  if (!inkEnabled || !inkCtx) return;
+  e.preventDefault();
+  isInking = true;
+  const p = inkPointFromEvent(e);
+  lastInk = p;
+  inkCtx.beginPath();
+  inkCtx.moveTo(p.x, p.y);
+  lastUserAction = Date.now();
+}
+
+function inkPointerMove(e) {
+  if (!inkEnabled || !isInking || !inkCtx) return;
+  e.preventDefault();
+  const p = inkPointFromEvent(e);
+  inkCtx.lineTo(p.x, p.y);
+  inkCtx.stroke();
+  lastInk = p;
+}
+
+function inkPointerUp(e) {
+  if (!inkEnabled || !inkCtx) return;
+  e.preventDefault();
+  isInking = false;
+}
+
+function wireInkEvents() {
+  if (!inkCanvas) return;
+  // Use pointer events for mouse/pen/touch
+  inkCanvas.addEventListener("pointerdown", inkPointerDown);
+  inkCanvas.addEventListener("pointermove", inkPointerMove);
+  window.addEventListener("pointerup", inkPointerUp);
+}
+
+function unwireInkEvents() {
+  if (!inkCanvas) return;
+  inkCanvas.removeEventListener("pointerdown", inkPointerDown);
+  inkCanvas.removeEventListener("pointermove", inkPointerMove);
+  window.removeEventListener("pointerup", inkPointerUp);
+}
+
+function enableInkDrawing() {
+  ensureInkLayer();
+  if (!inkCanvas) return;
+  inkEnabled = true;
+  inkCanvas.style.pointerEvents = "auto";
+  wireInkEvents();
+  positionInkOverBoard();
+}
+
+function disableInkDrawing() {
+  inkEnabled = false;
+  isInking = false;
+  if (inkCanvas) inkCanvas.style.pointerEvents = "none";
+  unwireInkEvents();
+}
+
+// keep ink layer aligned on resize/zoom/board changes
+window.addEventListener("resize", () => { positionInkOverBoard(); });
+
 function ensureBoardToolbar() {
   if (!studyBoard) return;
-  let tb = document.getElementById("boardTopToolbar");
-  if (tb) return;
 
-  tb = document.createElement("div");
-  tb.id = "boardTopToolbar";
-  tb.style.cssText = "display:flex;gap:8px;align-items:center;margin:8px 0 10px;flex-wrap:wrap";
-  tb.innerHTML = `
-    <button class="btn" id="btnBoardSavePdf">Save PDF</button>
-    <button class="btn" id="btnBoardSaveAll">Save ALL (PDF)</button>
-    <button class="btn" id="btnBoardHistory">History</button>
-    <button class="btn" id="btnBoardClear">Clear</button>
-  `;
-  // Insert toolbar above the board content
-  if (boardContent && boardContent.parentNode) {
-    boardContent.parentNode.insertBefore(tb, boardContent);
-  } else {
+  let tb = document.getElementById("boardBottomToolbar");
+  if (!tb) {
+    tb = document.createElement("div");
+    tb.id = "boardBottomToolbar";
+    // bottom bar look
+    tb.style.cssText = `
+      display:flex; gap:8px; align-items:center; flex-wrap:wrap;
+      margin:12px 0 0; padding-top:10px; border-top:1px solid #283056;
+      position:relative;
+    `;
+    tb.innerHTML = `
+      <button class="btn" id="btnBoardSavePdf">Save PDF</button>
+      <button class="btn" id="btnBoardSaveAll">Save ALL (PDF)</button>
+      <button class="btn" id="btnBoardHistory">History</button>
+      <span style="flex:1 1 auto"></span>
+      <button class="btn" id="btnDrawToggle">Draw</button>
+      <button class="btn" id="btnInkClear">Clear Ink</button>
+      <button class="btn" id="btnBoardClear">Clear</button>
+    `;
+  }
+
+  // Ensure toolbar sits *after* boardContent (bottom of the board)
+  if (studyBoard && tb.parentNode !== studyBoard) {
+    studyBoard.appendChild(tb);
+  } else if (studyBoard && studyBoard.lastElementChild !== tb) {
     studyBoard.appendChild(tb);
   }
 
-  document.getElementById("btnBoardSavePdf")?.addEventListener("click", exportBoardToPDF);
-  document.getElementById("btnBoardSaveAll")?.addEventListener("click", exportAllSectionsPDF);
-  document.getElementById("btnBoardClear")?.addEventListener("click", () => { snapshotBoardIfAny("Before Clear"); clearBoardOnly(); });
-  document.getElementById("btnBoardHistory")?.addEventListener("click", toggleHistoryPanel);
+  // Wire once
+  if (!tb.__wired) {
+    tb.__wired = true;
+
+    document.getElementById("btnBoardSavePdf")?.addEventListener("click", exportBoardToPDF);
+    document.getElementById("btnBoardSaveAll")?.addEventListener("click", exportAllSectionsPDF);
+    document.getElementById("btnBoardHistory")?.addEventListener("click", toggleHistoryPanel);
+
+    // Draw / Clear Ink (uses your existing ink helpers if present)
+    // ==== PATCH[INK_BUTTON_WIRING] START ====
+// after you create tb.innerHTML and insert the toolbar:
+document.getElementById("btnDrawToggle")?.addEventListener("click", () => {
+  inkEnabled ? disableInkDrawing() : enableInkDrawing();
+  // simple UI affordance
+  const b = document.getElementById("btnDrawToggle");
+  if (b) b.textContent = inkEnabled ? "Draw: ON" : "Draw";
+});
+
+document.getElementById("btnInkClear")?.addEventListener("click", () => {
+  clearInk();
+});
+
+document.getElementById("btnBoardClear")?.addEventListener("click", () => {
+  snapshotBoardIfAny("Before Clear"); // no-op if you disabled history
+  clearBoardOnly();
+});
+// ==== PATCH[INK_BUTTON_WIRING] END ====
+  }
 }
 
 function toggleHistoryPanel() {
@@ -874,7 +2173,6 @@ function toggleHistoryPanel() {
   modal.querySelector("#btnHistExportAll")?.addEventListener("click", exportAllSectionsPDF);
   document.body.appendChild(modal);
 }
-// ==== PATCH[BOARD_SNAPSHOT_TOOLBAR_HISTORY] END ====
 
 function resetConversationState() {
   history = [];
@@ -901,7 +2199,41 @@ function renderSteps(items=[], title="Steps"){
   wrap.appendChild(ol);
   return wrap;
 }
+async function notifyChatOfAnswer(userTxt) {
+  try {
+    const data = await callChat({ user_text: userTxt, include_seed: false, source: "quiz_answer" });
+    const reply = (data.reply ?? data.text ?? "").trim();
 
+    if (reply) {
+      appendBubble("coach", reply);
+      history.push({ sender: "coach", text: reply });
+      lastCoach = reply;
+
+      const didJSON = !!(data.board && renderBoardFromJSON(data.board));
+      if (!didJSON) {
+        // If the reply implies a new visual, force-board immediately (bypass dwell)
+        if (wantsNewBoardFromReply(reply)) {
+          renderBoardFromText(reply);
+        } else if (shouldUpdateBoard("", reply)) {
+          renderBoardFromText(reply);
+        }
+      }
+      markBoardUpdate();
+
+      if (voiceEnabled) await speakInChunks(reply);
+    }
+  } catch (e) {
+    console.warn("[quiz] notifyChatOfAnswer failed:", e);
+  } finally {
+    // Make sure SR/silence are in a good state after the interaction
+    if (voiceEnabled) {
+      startSilenceTimer();
+      ensureSRStart(0);
+    }
+  }
+}
+
+// ==== PATCH[QUIZ_AWAITING_SAFE_SUBMIT] START ====
 function renderQuizCard(quiz){
   // quiz: { question, choices:[...], answerIndex, rationale }
   const card = document.createElement("div");
@@ -913,39 +2245,34 @@ function renderQuizCard(quiz){
   q.style.marginBottom = "8px";
   card.appendChild(q);
 
+  // Mark "awaiting answer" as soon as the quiz is shown
+  try { setAwaitingResponse(true); } catch {}
+  try { if (isChild() && studyMode) { childFlow.awaiting = true; } } catch {}
+
   const list = document.createElement("div");
-
   (quiz.choices || []).forEach((c, idx) => {
-    // Support choices given as strings or objects like {label, value} / {text, value}
-    const label = (c && typeof c === "object")
-      ? (c.label ?? c.text ?? String(c))
-      : String(c);
-    const choicePayload = (c && typeof c === "object")
-      ? (c.value ?? c.label ?? c.text ?? String(c))
-      : String(c);
-
     const b = document.createElement("button");
     b.className = "btn";
     b.style.margin = "4px 6px 4px 0";
-    b.textContent = label;
+    b.textContent = c;
 
     b.addEventListener("click", async () => {
-      try { lastUserAction = Date.now(); } catch {}
+      // prevent double clicks
+      list.querySelectorAll("button").forEach(x => x.disabled = true);
 
-      const correct = (idx === (quiz.answerIndex | 0));
+      const correct = (idx === (quiz.answerIndex|0));
 
-      // Update simple mastery signal for kids
+      // mastery bookkeeping (unchanged)
       try {
         const topic = window.__CURRENT_TOPIC__ || currentTopicFromBoard({ title: quiz?.question }, null);
         if (isChild() && studyMode) updateMastery(topic, correct ? "correct" : "wrong");
       } catch {}
 
-      // Local feedback
+      // feedback
       const fb = document.createElement("div");
       fb.style.marginTop = "8px";
       fb.textContent = correct ? "✅ Correct! Great job." : "❌ Not quite. Let's review…";
       card.appendChild(fb);
-
       if (!correct && quiz.rationale) {
         const r = document.createElement("div");
         r.style.marginTop = "6px";
@@ -953,24 +2280,26 @@ function renderQuizCard(quiz){
         card.appendChild(r);
       }
 
-      // Optional praise via TTS
+      // short audio cue
       if (voiceEnabled) {
         const say = correct ? "Great job! That's correct." : "Almost. Let me show you how on the board.";
         try { await speakInChunks(say); } catch {}
       }
 
-      // ==== PIPELINE HANDOFF (advances the lesson without requiring speech) ====
+      // we got an answer — stop awaiting
+      try { setAwaitingResponse(false); } catch {}
+      try { if (isChild() && studyMode) { childFlow.awaiting = false; } } catch {}
+
+      // submit the answer text back into the tutor flow
+      const answerText = String(c);
       try {
-        const text = String(choicePayload);
-        if (isChild() && studyMode) {
-          await handleChildAnswer(text);      // kid-aware path you already have
+        if (isChild() && studyMode && typeof handleChildAnswer === "function") {
+          await handleChildAnswer(answerText);
         } else {
-          await chatTurn(text);               // normal typed-turn path
+          await chatTurn(answerText);
         }
       } catch (e) {
-        console.warn("[quiz] answer submit failed:", e);
-      } finally {
-        try { ensureSRStart(0); } catch {}    // make sure SR is live again
+        console.warn("[quiz] submit failed", e);
       }
     }, { once: true });
 
@@ -980,60 +2309,7 @@ function renderQuizCard(quiz){
   card.appendChild(list);
   return card;
 }
-
-function renderTenFrame(data = {}) {
-  const { count = 0, second_count = 0, title } = data;
-  const svgNS = "http://www.w3.org/2000/svg";
-  const W = 420, H = 160, PAD = 24;
-  const cols = 5, rows = 2;
-  const cw = (W - PAD*2) / cols, ch = (H - PAD*2) / rows;
-
-  const svg = document.createElementNS(svgNS, "svg");
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.style.width = "100%";
-  svg.style.height = "auto";
-  svg.style.background = "#0f1d46";
-  svg.style.border = "1px solid #283056";
-  svg.style.borderRadius = "8px";
-
-  // grid boxes
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const rect = document.createElementNS(svgNS, "rect");
-      rect.setAttribute("x", PAD + c*cw);
-      rect.setAttribute("y", PAD + r*ch);
-      rect.setAttribute("width", cw);
-      rect.setAttribute("height", ch);
-      rect.setAttribute("fill", "none");
-      rect.setAttribute("stroke", "var(--border)");
-      rect.setAttribute("stroke-width", "2");
-      svg.appendChild(rect);
-    }
-  }
-
-  // dots
-  const putDot = (i, color) => {
-    const r = Math.floor(i / cols);
-    const c = i % cols;
-    const cx = PAD + c*cw + cw/2;
-    const cy = PAD + r*ch + ch/2;
-    const circle = document.createElementNS(svgNS, "circle");
-    circle.setAttribute("cx", cx);
-    circle.setAttribute("cy", cy);
-    circle.setAttribute("r", Math.min(cw, ch) * 0.22);
-    circle.setAttribute("fill", color);
-    svg.appendChild(circle);
-  };
-
-  const a = Math.max(0, Math.min(10, Number(count) || 0));
-  const b = Math.max(0, Math.min(10 - a, Number(second_count) || 0));
-  for (let i = 0; i < a; i++) putDot(i, "#90e0ef");     // first amount
-  for (let i = a; i < a + b; i++) putDot(i, "#f8c555"); // second amount
-
-  return svg;
-}
-
-// ===== Generic shapes scene (multi-part drawings & labels) ====================
+// ==== PATCH[QUIZ_AWAITING_SAFE_SUBMIT] END ====
 
 function renderShapesScene(spec = {}) {
   const svgNS = "http://www.w3.org/2000/svg";
@@ -1217,8 +2493,6 @@ function renderShapesScene(spec = {}) {
   return svg;
 }
 
-// end of renderShapesScene
-
 function isGatekeepingPrompt(text){
   const t = (text || "").toLowerCase();
   return /\b(say (yes|ok)|tell me (yes|ok)|are you ready|should we start|do you want to (continue|learn)|give me (a )?thumbs? up|tap ok)\b/.test(t);
@@ -1226,13 +2500,16 @@ function isGatekeepingPrompt(text){
 
 let gateAutoTries = 0;
 async function autoContinueGate(){
-  // ==== PATCH[AUTOCONTINUE_DWELL_GUARD] START ====
-// At the top of autoContinueGate()
+// ==== PATCH[AUTOCONTINUE_AWAITING_GUARD] START ====
+if (typeof isAwaitingResponse === "function" && isAwaitingResponse()) {
+  return; // do not auto-continue while awaiting a child answer
+}
+// ==== PATCH[AUTOCONTINUE_AWAITING_GUARD] END ====
+
 if (!canAutoAdvanceBoard()) {
   // Too soon to auto-advance the lesson; keep the current board visible
   return;
 }
-// ==== PATCH[AUTOCONTINUE_DWELL_GUARD] END ====
 
   if (!isChild() || !studyMode) return;
   if (gateAutoTries >= 2) return;        // prevent loops
@@ -1250,9 +2527,7 @@ if (!canAutoAdvanceBoard()) {
 
     const didJSON = !!(data.board && renderBoardFromJSON(data.board));
     if (!didJSON) renderBoardFromText(reply);
-    // ==== PATCH[AUTOCONTINUE_MARK_BOARD] START ====
 markBoardUpdate();
-// ==== PATCH[AUTOCONTINUE_MARK_BOARD] END ====
 
     appendBubble("coach", reply);
     history.push({ sender: "coach", text: reply });
@@ -1358,172 +2633,137 @@ function recordLessonSection(title, node){
       ts: Date.now()
     };
     __lessonLog.push(section);
-    localStorage.setItem("sunny.lesson.log",
+    // NEW: keep a quick-access copy of the last 10
+    pushRecentBoard(section.title, section.html);
+
+    localStorage.setItem(
+      "sunny.lesson.log",
       JSON.stringify(__lessonLog).slice(0, 500000)
     );
   } catch (e) {
     console.warn("recordLessonSection failed:", e);
   }
 }
-function clearLessonSections(){
-  try {
-    __lessonLog = [];
-    localStorage.removeItem("sunny.lesson.log");
-  } catch {}
+
+(function patchBoardToolbarButtons(){
+  const tb = document.getElementById("boardTopToolbar");
+  if (!tb) return;
+  if (!tb.querySelector("#btnDrawToggle")) {
+    const drawBtn = document.createElement("button");
+    drawBtn.className = "btn";
+    drawBtn.id = "btnDrawToggle";
+    drawBtn.textContent = "Draw";
+    tb.appendChild(drawBtn);
+  }
+  if (!tb.querySelector("#btnInkClear")) {
+    const clrBtn = document.createElement("button");
+    clrBtn.className = "btn";
+    clrBtn.id = "btnInkClear";
+    clrBtn.textContent = "Clear Ink";
+    tb.appendChild(clrBtn);
+  }
+})();
+// Simple ink layer over #boardContent
+let drawEnabled = false;
+let drawCanvas = null, drawCtx = null;
+let drawing = false, lastX = 0, lastY = 0;
+let drawStrokeWidth = 3;
+
+function ensureDrawOverlay() {
+  if (!boardContent) return null;
+  if (getComputedStyle(boardContent).position === "static") {
+    boardContent.style.position = "relative"; // non-invasive: keep layout, enable abs child
+  }
+  if (drawCanvas) return drawCanvas;
+
+  drawCanvas = document.createElement("canvas");
+  drawCanvas.id = "boardDraw";
+  drawCanvas.style.cssText = "position:absolute;inset:0;touch-action:none;z-index:5;pointer-events:none;";
+  boardContent.appendChild(drawCanvas);
+  drawCtx = drawCanvas.getContext("2d");
+
+  const resize = () => {
+    const dpr = window.devicePixelRatio || 1;
+    const { width, height } = boardContent.getBoundingClientRect();
+    drawCanvas.style.width = width + "px";
+    drawCanvas.style.height = height + "px";
+    drawCanvas.width = Math.max(1, Math.floor(width * dpr));
+    drawCanvas.height = Math.max(1, Math.floor(height * dpr));
+    drawCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    drawCtx.lineCap = "round";
+    drawCtx.lineJoin = "round";
+    drawCtx.strokeStyle = "#f8c555";
+    drawCtx.lineWidth = drawStrokeWidth;
+  };
+  resize();
+
+  // keep sized with board
+  const ro = new ResizeObserver(resize);
+  try { ro.observe(boardContent); } catch {}
+
+  const pos = (e) => {
+    const r = drawCanvas.getBoundingClientRect();
+    const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left;
+    const y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top;
+    return { x, y };
+  };
+
+  const start = (e) => {
+    if (!drawEnabled) return;
+    lastUserAction = Date.now();
+    drawing = true;
+    const p = pos(e);
+    lastX = p.x; lastY = p.y;
+    e.preventDefault();
+  };
+  const move = (e) => {
+    if (!drawing || !drawEnabled) return;
+    const p = pos(e);
+    drawCtx.beginPath();
+    drawCtx.moveTo(lastX, lastY);
+    drawCtx.lineTo(p.x, p.y);
+    drawCtx.stroke();
+    lastX = p.x; lastY = p.y;
+    e.preventDefault();
+  };
+  const end = () => { drawing = false; };
+
+  drawCanvas.addEventListener("pointerdown", start);
+  drawCanvas.addEventListener("pointermove", move);
+  drawCanvas.addEventListener("pointerup", end);
+  drawCanvas.addEventListener("pointerleave", end);
+  drawCanvas.addEventListener("touchstart", start, { passive: false });
+  drawCanvas.addEventListener("touchmove", move, { passive: false });
+  drawCanvas.addEventListener("touchend", end);
+
+  return drawCanvas;
 }
 
-// ----------------------------------------------------
-function renderBoardFromJSON(board){
-  if (!board || !boardContent) return false;
-  try {
-    ensureBoardToolbar();            // <-- PATCH: make toolbar available
-    snapshotBoardIfAny("Previous Board");  // <-- PATCH: save current before overwrite
-    const kind  = String(board.kind || "").toLowerCase();
-    const data  = board.data || {};
-    const items = board.items || [];
-
-    boardContent.innerHTML = "";
-
-    // optional title
-    const title = board.title || data.title;
-    // In renderBoardFromJSON, after you compute `title`:
-    window.__CURRENT_TOPIC__ = slugTopic(title || board?.kind || "");
-    try {
-      const topic = currentTopicFromBoard(board, null) || window.__CURRENT_TOPIC__;
-      if (isChild() && studyMode) updateMastery(topic, "seen");
-    } catch {}
-
-    if (title) {
-      const t = document.createElement("div");
-      t.style.fontWeight = "600";
-      t.style.margin = "0 0 8px";
-      t.textContent = String(title);
-      boardContent.appendChild(t);
-    }
-    // Scenes / shapes (unchanged)
-    if (kind === "shapes" || kind === "scene" || (Array.isArray(data.shapes) && data.shapes.length)) {
-      boardContent.appendChild(renderShapesScene(data));
-      recordLessonSection(title || "Scene", boardContent); return true;
-    }
-
-    if (kind === "ten_frame") {
-      boardContent.appendChild(renderTenFrame(data));
-      recordLessonSection(title || "Ten Frame", boardContent); return true;
-    }
-
-    if (kind === "number_line") {
-      const spec = { min:Number(data.min ?? 0), max:Number(data.max ?? 10), tick:Number(data.tick ?? 1), path:Array.isArray(data.path)?data.path:[] };
-      const svg = renderNumberLineSVG(spec);
-      if (svg) boardContent.appendChild(svg);
-      recordLessonSection(title || "Number Line", boardContent); return true;
-    }
-
-    if (kind === "spelling" && (data.word || data.letters)) {
-      const word = (data.word || (data.letters || []).join("") || "").toUpperCase();
-      const letters = (data.letters || word.split("")).map(x => String(x).toUpperCase());
-      boardContent.appendChild(renderSpellingBoard({ word, letters }));
-      recordLessonSection(title || `Spell ${word}`, boardContent); return true;
-    }
-
-    // Math formula via LaTeX
-    if (kind === "formula" && data.latex) {
-      renderMathToBoard("$$" + data.latex + "$$");
-      recordLessonSection(title || "Formula", boardContent); return true;
-    }
-
-    // Generic code: any language + optional highlights + optional waveform
-    if (kind === "code" || data.code || board.language) {
-      const language = (data.language || board.language || "").toLowerCase();
-      const code     = data.code || (Array.isArray(items) ? items.join("\n") : "");
-      const highlights = Array.isArray(board.highlights) ? board.highlights
-                         : Array.isArray(data.highlights) ? data.highlights : [];
-      boardContent.appendChild(
-        renderCodeBlock({ language, code, title: title || (language ? `${language.toUpperCase()} Code` : "Code"), highlights })
-      );
-      const waveSpec = board.wave || data.wave || null;
-if (waveSpec) {
-  const d = document.createElement("div");
-  d.style.marginTop = "10px";
-  boardContent.appendChild(d);
-  // Fire-and-forget: the helper loads WaveDrom and renders when ready
-  renderWaveDrom(d, waveSpec);
-}
-      recordLessonSection(title || "Code", boardContent); return true;
-    }
-
-// Diagrams (Mermaid)
-if (kind === "diagram" || kind === "mermaid" || data.mermaid) {
-  const txt = data.mermaid || (Array.isArray(items) ? items.join("\n") : "");
-  // Keep function sync; append when ready
-  renderMermaid(txt).then(node => {
-    if (node) {
-      boardContent.appendChild(node);
-      recordLessonSection(title || "Diagram", boardContent);
-    }
-  });
-  return true;
-}
-    // Steps (domain-agnostic)
-    if (kind === "steps") {
-      boardContent.appendChild(renderSteps(data.items || items || [], title || "Steps"));
-      recordLessonSection(title || "Steps", boardContent); return true;
-    }
-
-    // Quiz/check-for-understanding
-    if (kind === "quiz") {
-      boardContent.appendChild(renderQuizCard(data));
-      recordLessonSection(title || "Quick Check", boardContent); return true;
-    }
-    
-    if (kind === "poem") {
-      boardContent.appendChild(renderPoem((items && items.join("\n")) || data.text || ""));
-      recordLessonSection(title || "Poem", boardContent);
-      return true;
-    }
-
-    if (kind === "list" || Array.isArray(items)) {
-      const ul = document.createElement("ul");
-      ul.style.margin = "0"; ul.style.paddingLeft = "18px";
-      (items || []).forEach(s => {
-        const li = document.createElement("li");
-        li.textContent = String(s);
-        ul.appendChild(li);
-      });
-      boardContent.appendChild(ul);
-      recordLessonSection(title || "Lesson Points", boardContent);
-      return true;
-    }
-
-    // NEW: structured lesson (generic — code in ANY language, bullets, optional diagram/quiz)
-    if (kind === "lesson") {
-      boardContent.innerHTML = "";
-      const sec = renderLessonBoard(data || {});
-      if (sec) boardContent.appendChild(sec);
-      recordLessonSection(title || data?.title || "Lesson", boardContent);
-      return true;
-    }
-
-    // NEW: standalone waveform (e.g., protocols / timing)
-    if (kind === "waveform") {
-      boardContent.innerHTML = "";
-      const w = renderWaveformSVG(data || {});
-      if (w) boardContent.appendChild(w);
-      recordLessonSection(title || data?.title || "Waveform", boardContent);
-      return true;
-    }
-
-    // Fallback: show JSON as formatted text (debug)
-    const pre = document.createElement("pre");
-    pre.textContent = JSON.stringify(board, null, 2);
-    boardContent.appendChild(pre);
-    recordLessonSection(title || "Board", boardContent);
-    return true;
-
-  } catch (e) {
-    console.warn("[board] JSON render failed:", e);
-    return false;
+function setDrawEnabled(on) {
+  ensureDrawOverlay();
+  drawEnabled = !!on;
+  if (drawCanvas) drawCanvas.style.pointerEvents = drawEnabled ? "auto" : "none";
+  const btn = document.getElementById("btnDrawToggle");
+  if (btn) {
+    btn.textContent = drawEnabled ? "Draw: ON" : "Draw";
+    btn.setAttribute("aria-pressed", drawEnabled ? "true" : "false");
   }
 }
+
+function clearInk() {
+  if (!drawCanvas || !drawCtx) return;
+  drawCtx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
+}
+
+document.getElementById("btnDrawToggle")?.addEventListener("click", () => {
+  setDrawEnabled(!drawEnabled);
+});
+document.getElementById("btnInkClear")?.addEventListener("click", clearInk);
+
+// Make sure overlay exists once the page is ready / board first shown
+setTimeout(() => { ensureDrawOverlay(); }, 0);
+
+
 // LESSON & WAVEFORM RENDERERS + PDF EXPORT + SESSION LOG
 function renderWaveformSVG(spec = {}) {
   const svgNS = "http://www.w3.org/2000/svg";
@@ -1623,52 +2863,6 @@ function logLessonSection(section){
   } catch {}
 }
 
-function renderLessonBoard(lesson = {}) {
-  if (!boardContent) return;
-  boardContent.innerHTML = "";
-
-  const title = document.createElement("div");
-  title.style.fontWeight="700"; title.style.margin="0 0 6px";
-  title.textContent = lesson.title || "Lesson";
-  boardContent.appendChild(title);
-
-  if (Array.isArray(lesson.key_points) && lesson.key_points.length) {
-    const ul = document.createElement("ul");
-    ul.style.paddingLeft = "18px"; ul.style.margin = "6px 0 10px";
-    lesson.key_points.forEach(pt => {
-      const li = document.createElement("li");
-      li.innerHTML = `<span class="kp">${escapeHtml(pt)}</span>`;
-      li.addEventListener("click", ()=> li.classList.toggle("hi")); // tap to highlight
-      ul.appendChild(li);
-    });
-    boardContent.appendChild(ul);
-  }
-
-  if (lesson.code?.text) {
-    const pre = document.createElement("pre");
-    pre.className = "lesson-code";
-    pre.textContent = String(lesson.code.text || "");
-    boardContent.appendChild(pre);
-  }
-
-  if (lesson.waveform) {
-    const svg = renderWaveformSVG(lesson.waveform);
-    if (svg) boardContent.appendChild(svg);
-  }
-
-  // Toolbar (PDF export)
-  let tb = document.getElementById("lessonToolbar");
-  if (!tb) {
-    tb = document.createElement("div");
-    tb.id = "lessonToolbar";
-    tb.style.margin = "8px 0 0";
-    tb.innerHTML = `<button id="saveLessonPdf" class="btn">Save Lesson PDF</button>`;
-    boardContent.appendChild(tb);
-    document.getElementById("saveLessonPdf")?.addEventListener("click", exportBoardToPDF);
-  }
-
-  logLessonSection(lesson);
-}
 
 function exportBoardToPDF(){
   try{
@@ -1742,6 +2936,7 @@ function parseSpellingFromText(text){
   return { word: word.toUpperCase(), letters };
 }
 
+// Replaces renderSpellingBoard to fit letters between ruled lines and center nicely.
 function renderSpellingBoard(spell){
   const { word, letters } = spell;
 
@@ -1756,46 +2951,69 @@ function renderSpellingBoard(spell){
 
   // SVG trace board
   const svgNS = "http://www.w3.org/2000/svg";
+  const SVG_W = 1000, SVG_H = 260;
+  const PADX = 40;
+  const linesY = [70, 120, 170]; // top/mid/base
+  const innerW = SVG_W - PADX * 2;
+  const availH = linesY[2] - linesY[0]; // vertical band height where glyphs must live
+
+  // Choose a font-size that fits inside ruled lines
+  const fontSize = Math.min(Math.round(availH * 0.84), 140);
+
+  // Baseline: push a bit above the base line so caps sit inside band
+  const yBaseline = (linesY[0] + linesY[2]) / 2 + Math.round(fontSize * 0.30);
+
+  // Estimate spacing so the word fits the inner width without overflow
+  const L = letters.length;
+  const glyphW = fontSize * 0.62;                 // average cap width ≈ 0.6–0.65 em
+  const slack  = innerW * 0.92 - L * glyphW;      // 8% side margins
+  const spacing = Math.max(6, Math.min(28, Math.floor(slack / Math.max(1, L - 1))));
+
   const svg = document.createElementNS(svgNS, "svg");
-  svg.setAttribute("viewBox", "0 0 1000 260");
+  svg.setAttribute("viewBox", `0 0 ${SVG_W} ${SVG_H}`);
   svg.classList.add("spell-trace");
+  svg.style.width = "100%";
+  svg.style.height = "auto";
 
   // Ruled lines (top/mid/baseline)
-  const linesY = [70, 120, 170];
   linesY.forEach((y, i) => {
     const ln = document.createElementNS(svgNS, "line");
-    ln.setAttribute("x1", "40"); ln.setAttribute("x2", "960");
-    ln.setAttribute("y1", y);    ln.setAttribute("y2", y);
+    ln.setAttribute("x1", String(PADX));
+    ln.setAttribute("x2", String(SVG_W - PADX));
+    ln.setAttribute("y1", String(y));
+    ln.setAttribute("y2", String(y));
     ln.setAttribute("stroke", i === 2 ? "#90e0ef" : "#283056");
     ln.setAttribute("stroke-width", i === 2 ? "3" : "2");
     if (i === 1) ln.setAttribute("stroke-dasharray", "6 6");
     svg.appendChild(ln);
   });
 
-  // Filled text (under)
+  // Under-fill
   const fill = document.createElementNS(svgNS, "text");
-  fill.setAttribute("x","500"); fill.setAttribute("y","165");
-  fill.setAttribute("text-anchor","middle");
-  fill.setAttribute("dominant-baseline","middle");
-  fill.setAttribute("font-size","180");
-  fill.setAttribute("font-family","system-ui, -apple-system, Segoe UI, Roboto, sans-serif");
-  fill.setAttribute("fill","#0b1231"); // board-ish fill
-  fill.style.letterSpacing = "14px";
+  fill.setAttribute("x", String(SVG_W / 2));
+  fill.setAttribute("y", String(yBaseline));
+  fill.setAttribute("text-anchor", "middle");
+  fill.setAttribute("dominant-baseline", "alphabetic");
+  fill.setAttribute("font-size", String(fontSize));
+  fill.setAttribute("font-family", "system-ui, -apple-system, Segoe UI, Roboto, sans-serif");
+  fill.setAttribute("fill", "#0b1231");
+  fill.style.letterSpacing = `${spacing}px`;
   fill.textContent = word;
   svg.appendChild(fill);
 
-  // Stroke outline (over)
+  // Stroke outline on top
   const outline = document.createElementNS(svgNS, "text");
-  outline.setAttribute("x","500"); outline.setAttribute("y","165");
-  outline.setAttribute("text-anchor","middle");
-  outline.setAttribute("dominant-baseline","middle");
-  outline.setAttribute("font-size","180");
-  outline.setAttribute("font-family","system-ui, -apple-system, Segoe UI, Roboto, sans-serif");
-  outline.setAttribute("fill","none");
-  outline.setAttribute("stroke","var(--border)");
-  outline.setAttribute("stroke-width","6");
-  outline.setAttribute("paint-order","stroke");
-  outline.style.letterSpacing = "14px";
+  outline.setAttribute("x", String(SVG_W / 2));
+  outline.setAttribute("y", String(yBaseline));
+  outline.setAttribute("text-anchor", "middle");
+  outline.setAttribute("dominant-baseline", "alphabetic");
+  outline.setAttribute("font-size", String(fontSize));
+  outline.setAttribute("font-family", "system-ui, -apple-system, Segoe UI, Roboto, sans-serif");
+  outline.setAttribute("fill", "none");
+  outline.setAttribute("stroke", "var(--border)");
+  outline.setAttribute("stroke-width", "6");
+  outline.setAttribute("paint-order", "stroke");
+  outline.style.letterSpacing = `${spacing}px`;
   outline.textContent = word;
   svg.appendChild(outline);
 
@@ -1814,6 +3032,8 @@ function renderSpellingBoard(spell){
 
   return wrap;
 }
+// ==== PATCH[SPELLING_FITLINES] END ====
+
 function showBoard(on){
   if (!studyBoard) return;
   studyBoard.hidden = !on; // show when true, hide when false
@@ -1822,105 +3042,6 @@ function showBoard(on){
 function showAvatar(on){
   if (!avatarCanvas) return;
   avatarCanvas.style.display = on ? "block" : "none";
-}
-
-function renderBoardFromText(text){
-  if (!boardContent) return;
-  ensureBoardToolbar();                    // <-- PATCH
-  snapshotBoardIfAny("Previous Board");    // <-- PATCH
-  const s = (text || "").trim();
-  try {
-    const t = currentTopicFromBoard(null, s);
-    if (t) window.__CURRENT_TOPIC__ = t;
-    if (isChild() && studyMode && t) updateMastery(t, "seen");
-  } catch {}
-  if (!s) return;
-
-  // Pictures (also hides preview if none)
-  const img = parseImageFromText(s);
-  setBoardImageFromURL(img);
-
-  // Math / LaTeX
-  if (containsMath(s)) {
-    renderMathToBoard(s);
-    recordLessonSection("Math Notes", boardContent);
-    return;
-  }
-
-  // Shapes / simple drawings
-  const shape = parseShapeInstruction(s);
-  if (shape) {
-    boardContent.innerHTML = "";
-    boardContent.appendChild(renderShapeSVG(shape));
-    recordLessonSection("Shape", boardContent);
-    return;
-  }
-
-// [B40] --- Generic fenced code & mermaid support (REPLACE)
-const fence = parseCodeFence(s);
-if (fence) {
-  boardContent.innerHTML = "";
-  if (fence.language === "mermaid") {
-    renderMermaid(fence.code).then(node => {
-      if (node) {
-        boardContent.appendChild(node);
-        recordLessonSection("Diagram", boardContent);
-      }
-    });
-  } else {
-    boardContent.appendChild(
-      renderCodeBlock({ language: fence.language, code: fence.code, title: "Code Example" })
-    );
-    recordLessonSection("Code Example", boardContent);
-  }
-  return;
-}
-  // Spelling (big board)
-  const spell = parseSpellingFromText(s);
-  if (spell) {
-    boardContent.innerHTML = "";
-    boardContent.appendChild(renderSpellingBoard(spell));
-    recordLessonSection("Spelling Notes", boardContent);
-    return;
-  }
-
-  // Poem / verse
-  if (looksLikePoem(s)) {
-    boardContent.innerHTML = "";
-    boardContent.appendChild(renderPoem(s));
-    recordLessonSection("Poem Notes", boardContent);
-    return;
-  }
-
-  // Fallbacks:
-  // (A) Preserve multi-line structure if present
-if (/\n/.test(s)) {
-  const pre = document.createElement("pre");
-  pre.style.margin = "0";
-  pre.style.whiteSpace = "pre-wrap";
-  pre.textContent = s;
-  boardContent.innerHTML = "";
-  boardContent.appendChild(pre);
-  // ==== PATCH[BOARD_FALLBACK_RECORD_PRE] ====
-  recordLessonSection("Notes", boardContent);
-  // ==== /PATCH ====
-  return;
-}
-  // (B) Bullet steps (sentences)
-  const bits = s.split(/(?<=[.!?])\s+/).filter(Boolean).slice(0, 12);
-  const ol = document.createElement("ol");
-  ol.style.margin = "0";
-  ol.style.paddingLeft = "18px";
-  bits.forEach(b => {
-    const li = document.createElement("li");
-    li.textContent = b;
-    ol.appendChild(li);
-  });
-  boardContent.innerHTML = "";
-boardContent.appendChild(ol);
-// ==== PATCH[BOARD_FALLBACK_RECORD_STEPS] ====
-recordLessonSection("Steps", boardContent);
-// ==== /PATCH ====
 }
 
 function setBoardPreviewFromFile(file){
@@ -2415,7 +3536,16 @@ markBoardUpdate();
    B15. Board heuristics & thresholds
    ================================= */
 
-// ==== PATCH[BOARD_HEURISTICS] START ====
+// ==== PATCH[WANTS_NEW_BOARD] START ====
+function wantsNewBoardFromReply(text = "") {
+  const t = String(text || "").toLowerCase().trim();
+  if (!t) return false;
+  // short “ok/yes/ready” acknowledgements should NOT replace the board
+  if (t.length <= 40 && /\b(ok|okay|yes|yep|ready|sounds good|great)\b/.test(t)) return false;
+  // prefer updating when the reply implies visuals/steps/diagram/quiz/code/math
+  return /(\b(draw|show|steps?|board|diagram|quiz|lesson|practice)\b)|```|\\\(|\\\[|\$/.test(t) || t.includes("\n");
+}
+// ==== PATCH[WANTS_NEW_BOARD] END ====
 
 function getSilenceProfile(){
   if (isChild())   return { ms: 6000,  max: 6 };  // fast follow-ups, more tries
@@ -2438,19 +3568,16 @@ function looksLikeTeachingText(s){
 }
 
 function shouldUpdateBoard(userText, reply){
-  // ==== PATCH[BOARD_DWELL_IN_HEURISTIC] START ====
-// Insert at the very top of shouldUpdateBoard(userText, reply)
+if (isAwaitingResponse()) return false;
 if (boardPinned && (Date.now() - boardLastUpdatedAt) < MIN_BOARD_DWELL_MS) {
   return false; // recently updated & pinned → don't overwrite
 }
-// ==== PATCH[BOARD_DWELL_IN_HEURISTIC] END ====
   if (interpreterMode) return true;
   // 👶 Always mirror to the board for young kids in Study mode
   if (isChild() && studyMode) return true;
   return looksLikeTeachingText(userText) || looksLikeTeachingText(reply);
 }
 
-// [B20b] ADAPTIVE KID FLOW (phase-aware nudges & answer handling)
 const childFlow = { phase: "idle", awaiting: false, lastQuestionAt: 0 };
 
 function isQuestion(s){ return /\?\s*$/.test(String(s||"").trim()); }
@@ -2597,8 +3724,6 @@ function detectVietnamese(text) {
   return /\b(xin chao|cam on|vui long|khong|duoc|anh|chi|em|toi|ban|bai|hoc|gia su|bai tap)\b/.test(t);
 }
 
-// CHANGE: TTS mutex / cancellation primitives
-// CHANGE: TTS mutex / cancellation primitives
 let ttsToken = 0;          // increments on each new playback
 let ttsController = null;
 let ttsUrl = null;
@@ -2809,8 +3934,6 @@ await new Promise((resolve) => {
     await speakWeb(t);
   }
 }
-
-// ===== WebAudio TTS path for iOS (prevents route flipping) =====
 // ---- Desktop mic warm-up (prompts for mic permission once) ----
 let micPrimed = false;
 async function warmupMicOnce() {
@@ -2920,15 +4043,10 @@ async function speakInChunks(text) {
     await speakSmart(piece);  // iOS uses WebAudio, others use <audio>
   }
 }
-
-
 /* ====================================
    B18. Chat turn pipeline & responses
    ==================================== */
 
-// ==== PATCH[ECHO_GUARD_v2] START ====
-// Non-overwriting shim so call-sites can use a global name without
-// replacing the canonical singleton. If the singleton exists, alias it;
 // otherwise provide a small fallback and publish it once.
 (function () {
   if (typeof window.looksLikeEcho === "function") {
@@ -2958,14 +4076,14 @@ async function speakInChunks(text) {
   if (typeof window.shouldIgnoreSRTranscript !== "function") window.shouldIgnoreSRTranscript = looksLikeEcho;
   if (typeof window.looksAliveEcho !== "function") window.looksAliveEcho = looksLikeEcho;
 })();
-// ==== PATCH[ECHO_GUARD_v2] END ====
 
-// ---------- Chat turn ----------
+// ==== PATCH[CHAT_TURN_SYNC] START ====
 async function chatTurn(userText){
-  // ==== PATCH[UNPIN_ON_USER_TURN] START ====
-  // At the very beginning of chatTurn(userText)
+  // user took a turn -> unpin and no longer awaiting
   boardPinned = false;
-  // ==== PATCH[UNPIN_ON_USER_TURN] END ====
+  try { if (userText) setAwaitingResponse(false); } catch {}
+  nudgesSent = 0;
+
   try {
     setStatus("Thinking…");
 
@@ -2974,21 +4092,13 @@ async function chatTurn(userText){
     // Merge memory updates (unchanged)
     if (data && data.memory_update) {
       const mu = data.memory_update;
-
-      // In-memory merge
-      if (mu.memory_summary) {
-        userProfile.memory_summary = mu.memory_summary;
-      }
+      if (mu.memory_summary) userProfile.memory_summary = mu.memory_summary;
       if (mu.goals_add && mu.goals_add.length) {
         const existing = new Set((userProfile.goals || []).map(String));
         mu.goals_add.forEach(g => existing.add(String(g)));
         userProfile.goals = Array.from(existing).slice(0, 12);
       }
-      if (mu.prefs) {
-        userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
-      }
-
-      // Persist to Firestore when signed in
+      if (mu.prefs) userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
       try {
         const uid = auth.currentUser?.uid;
         if (uid) {
@@ -2999,38 +4109,54 @@ async function chatTurn(userText){
             lastMemoryUpdatedAt: Date.now()
           }, { merge: true });
         }
-      } catch (e) {
-        console.warn("Memory save failed (will try again next time):", e);
-      }
+      } catch (e) { console.warn("Memory save failed (will try again next time):", e); }
     }
 
-    // ✅ Define reply BEFORE it’s referenced anywhere
+    // Coach reply
     const reply = ((data && (data.reply ?? data.text)) || "").trim();
     if (modelEl) modelEl.textContent = `Model: ${data?.model_used || data?.model || "?"}`;
 
-    // Study Board updates (JSON preferred; fallback to text + heuristics)
-    let didJSONBoard = false;
+    // If coach asked a question, mark "awaiting"
     try {
-      didJSONBoard = !!(data?.board && renderBoardFromJSON(data.board));
-      if (didJSONBoard) {
+      const asked = /\?\s*$/.test(reply);
+      if (asked) setAwaitingResponse(true);
+    } catch {}
+
+    // ---------- Study Board updates ----------
+    let didBoard = false;
+
+    try {
+      // 1) JSON board wins
+      if (data?.board) {
+        didBoard = !!renderBoardFromJSON(data.board);
+      }
+
+      // 2) If no JSON, consider text-driven update cautiously
+      if (!didBoard) {
+        const wantsNew = (typeof wantsNewBoardFromReply === "function")
+          ? wantsNewBoardFromReply(reply)
+          : /\b(draw|show|steps?|board|diagram|quiz|lesson|practice)\b/i.test(reply) || /```|\\\(|\\\[|\$/.test(reply);
+        if (shouldUpdateBoard(userText, reply) && wantsNew) {
+          renderBoardFromText(reply);
+          didBoard = true;
+        }
+      }
+
+      if (didBoard) {
         boardPinned = true;
-        markBoardUpdate();
-      } else if (shouldUpdateBoard(userText, reply)) {
-        renderBoardFromText(reply);
-        boardPinned = true;
-        markBoardUpdate();
+        markBoardUpdate();               // start dwell window
+        try { positionInkOverBoard?.(); } catch {}
       }
     } catch (e) {
       console.warn("[chatTurn] board render failed:", e);
     }
 
-    // Coach reply: bubbles, history, kid flow, TTS
+    // ---------- Coach bubble + TTS ----------
     if (reply) {
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
       try { onCoachReplyForKid?.(reply); } catch {}
-
       if (voiceEnabled) {
         await speakInChunks(reply);
         startSilenceTimer();
@@ -3043,7 +4169,7 @@ async function chatTurn(userText){
     setStatus("Ready");
   }
 }
-
+// ==== PATCH[CHAT_TURN_SYNC] END ====
 /* ============================================================
    B19. SpeechRecognition (robust lifecycle + interpreter mode)
    ============================================================ */
@@ -3122,8 +4248,6 @@ function setASRHUD(s) {
   asrHUD.textContent = s || "";
 }
 
-// ==== PATCH[ECHO_GUARD_v2] START ====
-// Drop-in replacement. Keeps the same signature used by SR finals.
 function looksLikeEcho(transcript = "", lastCoach = "") {
   const now = Date.now();
 
@@ -3259,9 +4383,10 @@ if (!finalTxt) {
   setASRHUD((interimTxt || "").trim());
   return; // no network calls on interims
 }
-    setASRHUD("");
+setASRHUD("");
+try { setAwaitingResponse(false); } catch {}
+const txt = finalTxt.trim();
 
-    const txt = finalTxt.trim();
     if (isSquelched()) {
       if (AUDIO_DEBUG) console.log("[SR] squelched final:", txt);
       cycleSRSoon(120);
@@ -3330,6 +4455,11 @@ if (interpreterMode) {
 }
 
 cycleSRSoon(40);
+// ==== PATCH[SR_FINAL_CLEAR_AWAITING] START ====
+try { setAwaitingResponse(false); } catch {}
+try { if (isChild() && studyMode) { childFlow.awaiting = false; } } catch {}
+nudgesSent = 0;   // reset proactive-nudge budget after a user answer
+// ==== PATCH[SR_FINAL_CLEAR_AWAITING] END ====
 await chatTurn(txt);
   };
 
@@ -3386,35 +4516,9 @@ function stopSR(){
   recognizer = null;
   clearSilenceTimer();
 }
-
-
 /* ===========================================
    B20. <audio> element hooks (SR coordination)
    =========================================== */
-
-// ===== iOS-only mic pause for <audio> playback (duplex elsewhere) =====
-/*
-audioEl?.addEventListener("play", () => {
-  talking = true;                 // flip for ALL platforms
-  if (USE_WEB_AUDIO_TTS) stopSR();                       // hard-pause SR while speaking
-  setStatus("Speaking…");
-});
-audioEl?.addEventListener("ended", () => {
-  talking = false;
-  ttsEndedAt = Date.now();                             // ✅ record end
-  cooldown = true;                // small buffer after TTS everywhere
-  const cd = getTTSCooldown();
-  setTimeout(() => { cooldown = false; }, cd);
-  ensureSRStart(getTTSCooldown() + 20);
-});
-
-audioEl?.addEventListener("error", () => {
-  talking = false;
-  cooldown = true;
-  const cd = getTTSCooldown();
-  setTimeout(() => { cooldown = false; ensureSRStart(0); }, cd);
-});
-*/
 
 /* We pause SR on ALL platforms during audio playback to avoid self-hear. */
 
@@ -3436,13 +4540,30 @@ audioEl?.addEventListener("error", () => {
   // If TTS errors, still release the squelch so SR can resume
   finishTTS();
 });
-
-
-
 /* =========================================
    B21. Start/Stop flow & typed message send
    ========================================= */
-// ==== PATCH[START_FLOW_V2] ======================================
+// Provide safe, idempotent fallbacks if these helpers are missing.
+// Place this BEFORE startFlow is defined.
+
+if (typeof window.clearLessonSections !== "function") {
+  window.clearLessonSections = function clearLessonSections() {
+    try {
+      // Wipe the in-memory log and the persisted session log
+      window.__lessonLog = Array.isArray(window.__lessonLog) ? [] : [];
+      localStorage.removeItem("sunny.lesson.log");
+    } catch {}
+  };
+}
+if (typeof window.initLessonSession !== "function") {
+  window.initLessonSession = function initLessonSession() {
+    try {
+      window.__lessonLog = [];
+      localStorage.setItem("sunny.lesson.sessionId", String(Date.now()));
+      localStorage.removeItem("sunny.lesson.log");
+    } catch {}
+  };
+}
 async function startFlow(){
   if (listening) return;
 
@@ -3518,8 +4639,6 @@ async function startFlow(){
     running   = false;
   }
 }
-// ==== /PATCH[START_FLOW_V2] =====================================
-
 function stopFlow(){
   listening = false;
   running   = false;
@@ -3556,8 +4675,6 @@ async function sendTypedMessage(){
     textEl?.focus();
   }
 }
-
-
 /* ======================================
    B22. Auth state wiring & UI transitions
    ====================================== */
@@ -3811,8 +4928,53 @@ function injectMobileUIOnce(){
   refreshModeMenu();
   updateBoardVisibility();
 }
-
+/* ============================
+   One-time UI wiring (guarded)
+   ============================ */
+if (window.__SUNNY_WIRED__) {
+  console.warn("Skipping duplicate UI wiring");
+} else {
+  window.__SUNNY_WIRED__ = true;
+}
+// ==== PATCH[AWAITING_STATE] START ====
+// Small global "awaiting answer" flag used to pause auto-nudges and auto-continue.
+(function () {
+  if (typeof window.__SUNNY_AWAITING__ !== "boolean") window.__SUNNY_AWAITING__ = false;
+  if (typeof window.isAwaitingResponse !== "function") {
+    window.isAwaitingResponse = function () {
+      try { return !!window.__SUNNY_AWAITING__; } catch (_) { return false; }
+    };
+  }
+  if (typeof window.setAwaitingResponse !== "function") {
+    window.setAwaitingResponse = function (v) {
+      try { window.__SUNNY_AWAITING__ = !!v; } catch (_) {}
+    };
+  }
+})();
+// ==== PATCH[AWAITING_STATE] END ====
 // DOM ready
+/* ==== PATCH[AUTH_WIRING] START ==== */
+function ensureAuthButtonWiring(){
+  const map = [
+    ["loginBtn",  () => startLoginFlow?.()],
+    ["signupBtn", () => startSignupFlow?.()]
+  ];
+  for (const [id, fn] of map) {
+    const el = document.getElementById(id);
+    if (!el || el.dataset.wired === "1") continue;
+    el.dataset.wired = "1";
+    el.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      try { warmupIOSAudio?.(); } catch {}
+      try { warmupMicOnce?.(); } catch {}
+      fn?.();
+    });
+  }
+}
+document.addEventListener("DOMContentLoaded", ensureAuthButtonWiring);
+(new MutationObserver(() => ensureAuthButtonWiring()))
+  .observe(document.body, { childList: true, subtree: true });
+/* ==== PATCH[AUTH_WIRING] END ==== */
 window.addEventListener("DOMContentLoaded", () => {
   // Prime iOS audio & mic on first gesture
   ["touchstart","pointerdown","mousedown","click"].forEach(evt => {
