@@ -36,7 +36,6 @@ ACCEPTANCE CRITERIA:
   - [ ] (bug) is gone
   - [ ] No console errors/warnings introduced
 OUTPUT: Use the RESPONSE TEMPLATE REQUIRED.
-
 =========================================================
    BLOCK MAP (for quick navigation)
    B01. Firebase imports & init
@@ -65,7 +64,6 @@ OUTPUT: Use the RESPONSE TEMPLATE REQUIRED.
    B24. Final status seed
 ========================================================= 
 */
-
 /* ===========================
    B01. Firebase imports & init
    =========================== */
@@ -192,7 +190,24 @@ const boardPreview     = document.getElementById("boardPreview");
 const avatarCanvas     = document.getElementById("avatarCanvas");
 const DEBUG_BOARD = true;
 function dbgBoard(...args){ if (DEBUG_BOARD) console.debug("[board]", ...args); }
+// === De-dupe consecutive coach messages & make auto-advance conservative ===
+let __lastCoachNorm = "";
+const normText = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+function shouldShowCoach(text) {
+  const n = normText(text);
+  if (!n) return false;
+  if (n === __lastCoachNorm) return false;   // drop exact repeat
+  __lastCoachNorm = n;
+  return true;
+}
 
+// If no canAutoAdvanceBoard is provided elsewhere, disable auto-advance by default.
+if (typeof window.canAutoAdvanceBoard !== "function") {
+  window.canAutoAdvanceBoard = () => false;
+}
+
+// Feature switch: keep backend nudges OFF to avoid repeat lessons/questions
+const ENABLE_PROACTIVE_CHAT = false;
 // ---------- Elements ----------
 const $           = (s) => document.querySelector(s);
 const logEl       = $("#log");
@@ -235,7 +250,7 @@ const CONFIG = {
 const AUDIO_DEBUG = false;
 
 /* =================
-   B04. Global state
+   Global Variables and States 
    ================= */
 
 let userProfile = {}; 
@@ -251,22 +266,31 @@ let lastCoach   = "";
 let running     = false;
 let currentLang = (langEl?.value || "en-US");
 let lastUserAction = Date.now();
-
+let __turnSeq = 0;
 // Keeps the Study Board visible until the learner answers a question.
 let __awaitingUser = false;
 // --- TURN GUARD (prevents out-of-order UI updates)
 let __turnCounter = 0;
-
-
-
+// === Turn tokens: only the newest turn is allowed to render/speak ===
+let __TURN_SEQ = 0;
+let __ACTIVE_TURN = 0;
+function buildObjective(){
+  const age = Number(ageEl?.value || userProfile.age || 5);
+  if (age <= 6 && !userProfile.assessed_v1) {
+    return "Quick baseline for a 5-year-old across spelling (CVC), phonemic awareness, print concepts, counting to 10, add within 5, shape recognition, simple logic (same/different), and fine-motor/letter formation readiness. Use tiny oral questions, immediate praise, and visuals when helpful.";
+  }
+  if (age <= 6) {
+    return "Keep a playful learning loop for a 5-year-old: short teachable moments using visuals; rotate math within 10, CVC spelling/reading, letter tracing, and simple logic. Track mastery and revisit weak areas.";
+  }
+  return "Teach with small visual steps; adapt to skill gaps; track mastery.";
+}
+function nextTurn(){ __ACTIVE_TURN = ++__TURN_SEQ; return __ACTIVE_TURN; }
+function isActiveTurn(t){ return t === __ACTIVE_TURN; }
 function beginTurn() { return ++__turnCounter; }
-
 function isTurnCurrent(token) { return token === __turnCounter; }
-
 function isAwaitingResponse() {
   return !!__awaitingUser;
 }
-
 function setAwaitingResponse(v) {
   __awaitingUser = !!v;
   if (__awaitingUser) {
@@ -278,7 +302,6 @@ async function emitUserAnswer(text, meta = {}) {
   try { stopListening?.(); } catch {}
   return chatTurn(String(text || "").trim());
 }
-
 // Detect replies that expect the learner to answer
 function replyExpectsAnswer(text=""){
   const t = String(text).toLowerCase();
@@ -328,7 +351,6 @@ function parseObjectFromText(text = "", title = "") {
   if (m) return { item: m[1], count: 3 }; // default to 3 as a friendly starter
   return null;
 }
-
 function renderIconGrid({count=1, emoji="🔵", cols=5} = {}){
   const wrap = document.createElement("div");
   wrap.className = "icon-grid";
@@ -341,7 +363,6 @@ function renderIconGrid({count=1, emoji="🔵", cols=5} = {}){
   }
   return wrap;
 }
-
 function renderIconRow({ item, count = 1, title = "" } = {}) {
   const wrap = document.createElement("div");
   wrap.style.cssText = "display:flex;flex-wrap:wrap;gap:22px;align-items:center;padding:8px 2px;";
@@ -368,7 +389,6 @@ function renderIconRow({ item, count = 1, title = "" } = {}) {
   }
   return wrap;
 }
-
 // If you kept the Twemoji OBJECT_ICON_MAP and singularize() from the new patch,
 // this tries OpenMoji first (if OPENMOJI_CP exists) then Twemoji.
 window.iconUrlFor = window.iconUrlFor || function iconUrlFor(noun) {
@@ -409,7 +429,6 @@ function parseObjectAdditionFromText(text = "") {
 
   return { a, b, object: noun || "star" }; // default to a star if no noun found
 }
-
 // very forgiving; finds a noun and a number in the teacher text
 function parseCountingFromText(text = "") {
   const s = String(text || "").toLowerCase();
@@ -439,7 +458,6 @@ function parseCountingFromText(text = "") {
 
   return { count, noun, emoji, imageUrl };
 }
-
 // ==== PATCH[INLINE_BOARD_IN_TEXT] START ====
 // Try to extract a JSON object/array from text (supports ```json fences).
 function tryParseJSON(raw) {
@@ -453,7 +471,6 @@ function tryParseJSON(raw) {
   if (a1 !== -1 && a2 > a1) { try { return JSON.parse(t.slice(a1, a2 + 1)); } catch {} }
   return null;
 }
-
 function parseInlineBoardJSON(text = "") {
   const s = String(text);
   // Prefer fenced blocks
@@ -466,12 +483,9 @@ function parseInlineBoardJSON(text = "") {
   if (parsed && (parsed.kind || (Array.isArray(parsed) && parsed[0]?.kind))) return parsed;
   return null;
 }
-// ==== PATCH[INLINE_BOARD_IN_TEXT] END ====
-
 /* =============================
    B05. Inactivity auto-pause UI
    ============================= */
-
 // Count real user gestures as “activity”
 ['click','keydown','touchstart','pointerdown','focus'].forEach(ev =>
   window.addEventListener(ev, () => { lastUserAction = Date.now(); }, { passive: true })
@@ -484,41 +498,33 @@ document.addEventListener('visibilitychange', () => {
 
 // Periodically nudge SR in case some browsers stop delivering events.
 const SR_KEEPALIVE_MS = 12000;
-setInterval(() => {
-  try {
-    if (voiceEnabled && !talking && !document.hidden) {
-      ensureSRStart(0); // idempotent, respects lifecycle
-    }
-  } catch {}
-}, SR_KEEPALIVE_MS);
-
-// Check every 15s; pause only if we’re actively “listening” and not speaking
+ // ensure single timer
+ if (window.__SR_KEEPALIVE_ID__) clearInterval(window.__SR_KEEPALIVE_ID__);
+ window.__SR_KEEPALIVE_ID__ = setInterval(() => {
+   try {
+     if (listening && voiceEnabled && !talking && !cooldown && !document.hidden) {
+       ensureSRStart(0); // idempotent
+     }
+   } catch {}
+ }, SR_KEEPALIVE_MS);
 const INACTIVITY_MS   = 2 * 60 * 1000;  // 2 minutes
 const INACTIVITY_TICK = 15000;          // 15 seconds
-
-setInterval(() => {
-  if (listening && !talking && (Date.now() - lastUserAction) > INACTIVITY_MS) {
+if (window.__INACTIVITY_ID__) clearInterval(window.__INACTIVITY_ID__);
+window.__INACTIVITY_ID__ = setInterval(() => {
+  if (
+    listening &&
+    !talking &&
+    !isAwaitingResponse() &&            // ⬅️ don’t pause while expecting an answer
+    (Date.now() - lastUserAction) > INACTIVITY_MS
+  ) {
     stopFlow();
     setStatus("Paused for inactivity");
   }
 }, INACTIVITY_TICK);
-
 // CHANGE: mode-aware UI + voice toggle defaults
 let currentAge = Number(ageEl?.value || 18);
 let voiceEnabled = true;          // global voice state (all modes)
 let userToggledVoice = false;     // track manual override to not clobber later
-
-function needsAssessment() {
-  const a = Number(userProfile.age ?? ageEl?.value ?? 18);
-  const needed = a < 13 && !userProfile.assessed_v1;
-  console.debug("[needsAssessment]", {
-    age: a,
-    assessed_v1: !!userProfile.assessed_v1,
-    result: needed
-  });
-  return needed;
-}
-
 const MIN_BOARD_DWELL_MS = 6000;   // require 6s on screen before auto-advancing
 let boardLastUpdatedAt = 0;
 function markBoardUpdate() {
@@ -529,18 +535,13 @@ function canAutoAdvanceBoard() {
   return !boardPinned || (Date.now() - boardLastUpdatedAt) >= MIN_BOARD_DWELL_MS;
 }
 const MOBILE_MQ = window.matchMedia("(max-width: 520px)");
-
 /* ==========================================================
    B06. Platform detection & AudioContext unlock (iOS Safari)
    ========================================================== */
-
-
-
 const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) ||
                (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
 let audioCtx = null, ttsGain = null, ttsSource = null;
-
 async function ensureAudioContext() {
   if (!IS_IOS) return true;
   if (!audioCtx) {
@@ -561,32 +562,25 @@ async function ensureAudioContext() {
   }
   return audioCtx?.state === "running";
 }
-
 // Unlock on the first gesture
 ["pointerdown","touchstart","click","keydown"].forEach(ev => {
   window.addEventListener(ev, () => { ensureAudioContext(); }, { once:true, passive:true });
 });
-
 /* ===============================================
    B07. iOS WebAudio TTS support (player & cooldown)
    =============================================== */
-
 // ==== SAFE iOS WebAudio TTS (doesn't touch desktop/Android) ====
 // Use WebAudio for TTS on iOS to prevent audio route flips (speaker <-> mic)
 const USE_WEB_AUDIO_TTS = IS_IOS; // set to false to disable quickly
-
 let waSource = null;    // current BufferSource if using WebAudio
 let ttsStartedAt = 0;   // desktop echo guard window
 let ttsEndedAt = 0;     // mark precise end for echo window
-
 // Platform-aware TTS cooldown
 const IOS_COOLDOWN_MS = 350;   // enough to avoid iOS self-hear
 const DESKTOP_COOLDOWN_MS = 100; // snappy desktop restart
-
 function getTTSCooldown() {
   return USE_WEB_AUDIO_TTS ? IOS_COOLDOWN_MS : DESKTOP_COOLDOWN_MS;
 }
-
 // iOS-only WebAudio player for MP3 bytes (ArrayBuffer/Uint8Array/Blob).
 async function playTTS_iOS(mp3Bytes, fallbackText = "") {
   if (!(await ensureAudioContext())) {
@@ -656,23 +650,18 @@ async function playTTS_iOS(mp3Bytes, fallbackText = "") {
     try { await speakWeb(fallbackText || " "); } catch {}
   }
 }
-
 /* ====================================
    B08. Silence watchdog (proactive T&L)
    ==================================== */
-
 // --- Silence watchdog (global) ---
 let silenceTimer = null;
 const SILENCE_MS = 30000;                 // from 7000 → 30s
 const MAX_NUDGES = 2;
 let nudgesSent = 0;
-
 // Helper to detect a child that looks like a board spec
 function isBoardLike(x) {
   return !!(x && typeof x === "object" && (x.kind || x.data || x.items));
 }
-
-
 /**
  * Render a board JSON spec into the study board.
  * Supports composite boards (sequence/stack/group/list with board-like children).
@@ -682,21 +671,64 @@ function isBoardLike(x) {
  *   - mount:  DOM node to render into (defaults to boardContent)
  */
 
-
 function clearSilenceTimer() {
   if (silenceTimer) {
     clearTimeout(silenceTimer);
     silenceTimer = null;
   }
 }
+async function renderBoardForTurn({ data, turnId }) {
+  if (!isActiveTurn(turnId) || !data?.board) return false;
 
-// ==== PATCH[RENDER_LESSON_BOARD] START ====
+  // Prefer exact renderer by kind; fall back to your existing generic ones.
+  const b = data.board;
+  let ok = false;
 
-// ==== PATCH[RENDER_LESSON_BOARD] END ====
+  // Always use JSON title/question; never derive from free text.
+  try {
+    if (b.kind === "number_line.v2")       ok = !!renderNumberLineSVG(b.spec) && commitBoardNode(renderNumberLineSVG(b.spec), b, turnId);
+    else if (b.kind === "spelling.v2")     ok = commitBoardNode(renderSpellingBoard(b.spec), b, turnId);
+    else if (b.kind === "shapes.v1")       ok = commitBoardNode(renderShapesScene(b.spec), b, turnId);
+    else                                    ok = commitBoardNode(renderBoardFromJSON(b), b, turnId); // your existing JSON handler
+  } catch (e) {
+    console.warn("[renderBoardForTurn] failed:", e);
+  }
+  if (ok) { boardPinned = true; markBoardUpdate?.(); try { positionInkOverBoard?.(); } catch {} }
+  return ok;
 
+  function commitBoardNode(node, meta, tId){
+    if (!node || (tId && !isActiveTurn(tId))) return false;
+    if (!boardContent) return false;
+
+    // Compose header block (title/question) from JSON ONLY
+    const wrap = document.createElement("div");
+    wrap.innerHTML = "";
+    if (meta.title) {
+      const h = document.createElement("div");
+      h.style.cssText="font-weight:700;margin:0 0 6px";
+      h.textContent = meta.title;
+      wrap.appendChild(h);
+    }
+    if (meta.question) {
+      const q = document.createElement("div");
+      q.style.cssText="opacity:.9;margin:0 0 10px";
+      q.textContent = meta.question;
+      wrap.appendChild(q);
+    }
+    wrap.appendChild(node);
+
+    // Atomic replace
+    boardContent.innerHTML = "";
+    boardContent.appendChild(wrap);
+    boardContent.dataset.turn = String(tId || 0);
+    window.boardLastUpdatedAt = Date.now();
+    return true;
+  }
+}
 function renderBoardFromJSON(board, opts = {}) {
   const nested = !!opts.nested;
   const mount  = opts.mount || boardContent;
+  const parentTitle = opts.parentTitle || "";
   if (!board || !mount) return false;
 
   try {
@@ -719,19 +751,24 @@ function renderBoardFromJSON(board, opts = {}) {
     } catch {}
 
     // Optional title (smaller inside nested blocks)
-    if (titleText) {
+ if (titleText) {
+    // Skip duplicate title when nested under an identical parent title
+    const sameAsParent = nested && parentTitle &&
+                         slugTopic(titleText) === slugTopic(parentTitle);
+    if (!sameAsParent) {
       const t = document.createElement("div");
       t.style.fontWeight = nested ? "600" : "700";
       t.style.margin = nested ? "4px 0 6px" : "0 0 8px";
       t.textContent = String(titleText);
       mount.appendChild(t);
     }
+  }
 
     // ---------- Composite boards ----------
     const isCompositeKind = ["sequence", "stack", "group", "list"].includes(kind);
     const hasBoardChildren = Array.isArray(items) && items.some(isBoardLike);
 
-    if (isCompositeKind && hasBoardChildren || (!kind && hasBoardChildren)) {
+      if ((isCompositeKind && hasBoardChildren) || (!kind && hasBoardChildren)) {
       // Render each child board in order
       const wrapper = document.createElement("div");
       wrapper.style.display = "flex";
@@ -755,7 +792,7 @@ function renderBoardFromJSON(board, opts = {}) {
         sec.style.borderRadius = "10px";
         sec.style.padding = "6px 0";
         // Render child into this section (nested = true to avoid double toolbar/snapshot)
-        renderBoardFromJSON(child, { nested: true, mount: sec });
+        renderBoardFromJSON(child, { nested: true, mount: sec, parentTitle: titleText || "" });
         wrapper.appendChild(sec);
       });
 
@@ -765,20 +802,18 @@ function renderBoardFromJSON(board, opts = {}) {
       return true;
     }
 
-    if (kind === "lesson") {
-   const lessonObj = {
-    ...(data || {}),
-    title: title || data?.title || "Lesson",
-    // include items array whether it is in data or top-level
-    items: Array.isArray(data?.items) ? data.items : (Array.isArray(items) ? items : [])
-  };
-  const sec = renderLessonBoard(lessonObj);
-  if (sec) boardContent.appendChild(sec);
-  recordLessonSection(lessonObj.title, boardContent);
-  try { positionInkOverBoard?.(); } catch {}
-  return true;
-}
-
+if (kind === "lesson") {
+ const lessonObj = {
+   ...(data || {}),
+   title: titleText || data?.title || "Lesson",
+   items: Array.isArray(data?.items) ? data.items : (Array.isArray(items) ? items : [])
+ };
+ const sec = renderLessonBoard(lessonObj);
+ if (sec) mount.appendChild(sec);
+ recordLessonSection(lessonObj.title, mount);
+ try { positionInkOverBoard?.(); } catch {}
+ return true;
+ }
     // ---------- Icon grid (emoji/image counting) ----------
     if (kind === "icon_grid" || data.emoji || data.iconUrl) {
       const node = renderIconGrid({
@@ -923,8 +958,15 @@ function renderBoardFromJSON(board, opts = {}) {
     }
 
     // ---------- Quiz ----------
-    if (kind === "quiz") {
-      mount.appendChild(renderQuizCard(data));
+  if (kind === "quiz") {
+    const q = {
+    question: board?.question ?? data?.question ?? "",
+    choices:  Array.isArray(board?.choices) ? board.choices
+            : Array.isArray(data?.choices) ? data.choices : [],
+    answerIndex: board?.answerIndex ?? data?.answerIndex ?? 0,
+    rationale:   board?.rationale ?? data?.rationale
+  };
+  mount.appendChild(renderQuizCard(q));
       recordLessonSection(titleText || "Quick Check", mount);
       try { positionInkOverBoard(); } catch {}
       try { setAwaitingResponse(true); } catch {}
@@ -962,7 +1004,7 @@ if (kind === "list") {
   });
 
   boardContent.appendChild(ul);
-  recordLessonSection(title || "Lesson Points", boardContent);
+  recordLessonSection(titleText || "Lesson Points", boardContent);
   try { positionInkOverBoard(); } catch {}
   return true;
 }
@@ -982,14 +1024,12 @@ if (kind === "list") {
 }
 function renderLessonBoard(lesson = {}) {
   const frag = document.createDocumentFragment();
-
   // Title
   const titleEl = document.createElement("div");
   titleEl.style.fontWeight = "700";
   titleEl.style.margin = "0 0 6px";
   titleEl.textContent = lesson.title || "Lesson";
   frag.appendChild(titleEl);
-
   // Key points
   if (Array.isArray(lesson.key_points) && lesson.key_points.length) {
     const ul = document.createElement("ul");
@@ -1032,19 +1072,14 @@ function renderLessonBoard(lesson = {}) {
         return;
       }
 
-      if (k === "quiz") {
-        frag.appendChild(renderQuizCard(sub));
-        return;
-      }
-
-      if (k === "icon_grid" || k === "icons") {
-        frag.appendChild(renderIconGrid({
-          count: Number(sub.data?.count ?? sub.count ?? 1),
-          emoji: sub.data?.emoji || sub.emoji || "🔵",
-          cols: Number(sub.data?.columns ?? sub.columns ?? 5)
-        }));
-        return;
-      }
+if (k === "icon_grid" || k === "icons") {
+  frag.appendChild(renderIconGrid({
+    count: Number(sub.data?.count ?? sub.count ?? 1),
+    emoji: sub.data?.emoji || sub.emoji || "🔵",
+    columns: Number(sub.data?.columns ?? sub.columns ?? 5) // ← use 'columns'
+  }));
+  return;
+}
 
       if (k === "ten_frame") {
         if (sub.data?.emoji || sub.data?.iconUrl) {
@@ -1110,7 +1145,6 @@ function renderTenFrame(data = {}) {
   const W = 420, H = 160, PAD = 24;
   const cols = 5, rows = 2;
   const cw = (W - PAD*2) / cols, ch = (H - PAD*2) / rows;
-
   const svg = document.createElementNS(svgNS, "svg");
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.style.width = "100%";
@@ -1172,10 +1206,6 @@ function renderTenFrame(data = {}) {
 
   return svg;
 }
-
-// ==== PATCH[RENDER_BOARD_FROM_TEXT_V3] START ====
-
-// Drop-in replacement. Baseline-preserving: keeps prior behavior and hooks.
 function renderBoardFromText(text) {
   if (!boardContent) return;
   ensureBoardToolbar();                 // keep toolbar
@@ -1338,9 +1368,6 @@ function renderBoardFromText(text) {
   boardContent.appendChild(ol);
   recordLessonSection("Steps", boardContent);
 }
-// ==== PATCH[RENDER_BOARD_FROM_TEXT_V3] END ====
-
-/* ==== PATCH[SILENCE_GUARD] START ==== */
 async function startSilenceTimer() {
   clearSilenceTimer();
   if (!voiceEnabled) return;
@@ -1371,33 +1398,24 @@ async function startSilenceTimer() {
         }
       }
 
-      if (!canAutoAdvanceBoard?.()) {
-        startSilenceTimer();
-        return;
-      }
+if (!canAutoAdvanceBoard?.()) { startSilenceTimer(); return; }
 
-      const data = await callChat({ user_text: "", include_seed: false, no_reply: true, source: "nudge_proactive" });
-      const reply = (data.reply ?? data.text ?? "").trim();
-      if (!reply) return;
-
-      appendBubble("coach", reply);
-      history.push({ sender: "coach", text: reply });
-      lastCoach = reply;
-
-      if ((data.board && renderBoardFromJSON(data.board)) || shouldUpdateBoard("", reply)) {
-        if (!data.board) renderBoardFromText(reply);
-      }
-      markBoardUpdate?.();
-      nudgesSent++;
-      if (voiceEnabled) {
-        await speakInChunks(reply);
-        startSilenceTimer();
-      }
+if (!ENABLE_PROACTIVE_CHAT) {
+  // Local, gentle nudge — do NOT call backend or touch the board.
+  const nudge = "Your turn—what do you think?";
+  if (shouldShowCoach(nudge)) {
+    appendBubble("coach", nudge);
+    history.push({ sender: "coach", text: nudge });
+    lastCoach = nudge;
+    if (voiceEnabled) await speakInChunks(nudge);
+  }
+  nudgesSent++;
+  startSilenceTimer();
+  return;
+}
     } catch {}
   }, ms);
 }
-/* ==== PATCH[SILENCE_GUARD] END ==== */
-// pause cost when tab not visible / leaving page
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) { stopFlow(); } else if (!listening && voiceEnabled) { /* optional: require a tap */ }
 });
@@ -1451,7 +1469,6 @@ async function warmupIOSAudio() {
     console.warn("[iOS] warmup failed (will still try to speak later):", e);
   }
 }
-
 /* ======================================
    B09. Small helpers & message rendering
    ====================================== */
@@ -1460,7 +1477,6 @@ function learnerKey() {
   const age   = Number(ageEl?.value || 0);
   return `${first || "anon"}_${age || 0}`;
 }
-
 // Load the learner profile ONLY if the caller is the signed-in user.
 // Falls back to an in-memory default profile when not signed in or blocked by rules.
 async function loadLearnerProfile(uid) {
@@ -1477,7 +1493,6 @@ async function loadLearnerProfile(uid) {
     };
     return;
   }
-
   try {
     const key = learnerKey();
     const ref = doc(db, "users", uid, "learners", key);
@@ -1504,7 +1519,6 @@ async function loadLearnerProfile(uid) {
     };
   }
 }
-
 // Save the learner profile ONLY if signed in; no-op otherwise.
 // Logs permission issues but does not crash the app.
 async function saveLearnerProfile() {
@@ -1535,21 +1549,538 @@ function currentTopicFromBoard(board, reply) {
   return m ? slugTopic(m[0]) : null;
 }
 
-function updateMastery(topic, outcome) {
+// Keep your updateMastery(topic, outcome) exactly as-is; it already
+// ---------------- Mastery tracking (backward compatible) ----------------
+
+// Tunables
+const MASTER_MIN_ATTEMPTS   = 3;   // need at least this many graded tries
+const MASTER_STREAK_OK      = 2;   // 2-in-a-row correct is enough to master
+const MASTER_MIN_ACCURACY   = 0.80; // guardrail: overall accuracy gate for mastery
+const REVIEW_SOON_HOURS     = 6;   // after a wrong answer, bring it back soon
+const REVIEW_EASY_GROWTH    = 1.7; // correct answers grow the interval ~x1.7
+
+/**
+ * Update mastery for a topic.
+ * Backward compatible:
+ * - updateMastery(topic, "correct"|"wrong")
+ * Extended (optional):
+ * - updateMastery(topic, "correct", {source:"quiz", difficulty:2, seconds:14})
+ * - updateMastery(topic, { correct:true, source:"board", difficulty:1 })
+ */
+function updateMastery(topic, outcomeOrMeta, maybeMeta) {
   if (!topic) return;
+
+  // Normalize inputs
+  let outcome = typeof outcomeOrMeta === "string" ? outcomeOrMeta : (
+    outcomeOrMeta && typeof outcomeOrMeta === "object" && outcomeOrMeta.correct === true ? "correct" : "wrong"
+  );
+  const meta = (typeof outcomeOrMeta === "object" && !Array.isArray(outcomeOrMeta))
+    ? (outcomeOrMeta || {})
+    : (maybeMeta || {});
+
+  const now = Date.now();
   const m = userProfile.mastery || {};
-  const entry = m[topic] || { seen: 0, correct_streak: 0, mastered: false, last: 0 };
+  const entry = m[topic] || {
+    // counters
+    seen: 0, attempts: 0, correct: 0, wrong: 0,
+    // streaks
+    correct_streak: 0, wrong_streak: 0,
+    // spaced repetition
+    interval_days: 0, ease: 2.5, next_review_at: 0,
+    // status
+    mastered: false, last: 0, first: now,
+    // misc
+    last_outcome: null, last_source: null, last_difficulty: null, total_seconds: 0
+  };
+
+  // bookkeeping
   entry.seen += 1;
-  entry.last = Date.now();
-  if (outcome === "correct") entry.correct_streak += 1;
-  if (outcome === "wrong")   entry.correct_streak  = 0;
-  entry.mastered = entry.mastered || (entry.correct_streak >= 2); // 2-in-a-row => mastered
+  entry.attempts += 1;
+  entry.last = now;
+  entry.last_source = meta.source || entry.last_source || null;
+  entry.last_difficulty = (meta.difficulty != null ? Number(meta.difficulty) : entry.last_difficulty);
+  if (meta.seconds) entry.total_seconds += Number(meta.seconds) || 0;
+
+  // outcome updates
+  if (outcome === "correct") {
+    entry.correct += 1;
+    entry.correct_streak = (entry.correct_streak || 0) + 1;
+    entry.wrong_streak = 0;
+
+    // grow interval (very simple SR: 0→1→~2→~3→~5… days)
+    entry.interval_days = entry.interval_days ? Math.round(entry.interval_days * REVIEW_EASY_GROWTH) + 1 : 1;
+    entry.next_review_at = now + entry.interval_days * 86400000;
+
+  } else { // "wrong"
+    entry.wrong += 1;
+    entry.wrong_streak = (entry.wrong_streak || 0) + 1;
+    entry.correct_streak = 0;
+
+    // reset interval and review soon
+    entry.interval_days = 0;
+    entry.next_review_at = now + REVIEW_SOON_HOURS * 3600000;
+    entry.mastered = false; // a miss un-masters the skill (until reconfirmed)
+  }
+
+  entry.last_outcome = outcome;
+
+  // rolling accuracy
+  entry.accuracy = entry.correct / Math.max(1, entry.attempts);
+
+  // mastery decision:
+  // master if: enough attempts AND (2-in-a-row OR good accuracy with some streak)
+  if (
+    entry.attempts >= MASTER_MIN_ATTEMPTS &&
+    (
+      entry.correct_streak >= MASTER_STREAK_OK ||
+      (entry.accuracy >= MASTER_MIN_ACCURACY && entry.correct_streak >= 1)
+    )
+  ) {
+    entry.mastered = true;
+    // if newly mastered, push review further out
+    if (entry.interval_days < 3) {
+      entry.interval_days = 3;
+      entry.next_review_at = now + entry.interval_days * 86400000;
+    }
+  }
+
+  // persist
   m[topic] = entry;
   userProfile.mastery = m;
   saveLearnerProfile().catch(()=>{});
 }
 
+// One-line helper to grade from UI or backend results
+function onGraded(topic, isCorrect){
+  try { updateMastery(topic, isCorrect ? "correct" : "wrong"); } catch {}
+}
+window.onGraded = onGraded;
+
+// ---------------- Topic map + gap selection ----------------
+
+// Expandable topic map for a typical 5-year-old. Feel free to grow.
+const TOPICS_5Y = {
+  math: [
+    "count-to-10","count-to-20",
+    "addition-to-5","addition-to-10",
+    "number-line-0-10","shapes-basic"
+  ],
+  reading: [
+    "phonemic-awareness","letter-sounds-a-z",
+    "cvc-words","sight-words-1"
+  ],
+  writing: [
+    "letter-formation-uppercase","letter-formation-lowercase",
+    "write-name"
+  ],
+  logic: [
+    "same-different","simple-patterns","sort-by-attribute"
+  ]
+};
+
+/**
+ * Returns a prioritized list of topics that need attention.
+ * Order: never-seen first, then low-accuracy / recent wrongs, then not-yet-mastered.
+ */
+function getSkillGapsForBackend(limit = 20){
+  const m = userProfile.mastery || {};
+  const all = Object.values(TOPICS_5Y).flat();
+
+  // Score: higher = bigger gap
+  function gapScore(s){
+    if (!s) return 100; // never seen → top priority
+    if (s.mastered) return -1; // drop mastered ones
+    let score = 0;
+    // recent wrongs matter
+    if ((s.wrong_streak || 0) >= 1) score += 20 * Math.min(3, s.wrong_streak);
+    // low accuracy matters
+    const acc = (s.correct || 0) / Math.max(1, s.attempts || 0);
+    if ((s.attempts || 0) >= 2) {
+      if (acc < 0.5) score += 30;
+      else if (acc < 0.7) score += 18;
+      else if (acc < 0.8) score += 10;
+    }
+    // stale review window (past due) nudges priority
+    if (s.next_review_at && s.next_review_at < Date.now()) score += 6;
+    // fewer attempts → still learning
+    if ((s.attempts || 0) < MASTER_MIN_ATTEMPTS) score += 4;
+    return score;
+  }
+
+  const ranked = all
+    .map(t => ({ topic: t, s: m[t], score: gapScore(m[t]) }))
+    .filter(x => x.score >= 0) // drop mastered
+    .sort((a,b) => b.score - a.score)
+    .slice(0, limit);
+
+  return ranked.map(x => x.topic);
+}
+
 // ---------- Helpers ----------
+// ==== PATCH[BOARD_EMOJI_OVERLAY_HELPER] START ====
+// CHANGE: If the board shows no emoji after render, overlay an emoji grid.
+// WHY: Some renderers show counters only; we want apples/stars visible.
+
+function boardHasEmoji(){
+  try {
+    const root = document.getElementById("studyBoard");
+    if (!root) return false;
+    const nodes = root.querySelectorAll("#studyBoard *");
+    for (const n of nodes) {
+      if (/[\p{Extended_Pictographic}]/u.test(n.textContent || "")) return true;
+    }
+    return false;
+  } catch { return false; }
+}
+
+function ensureEmojiOverlayIfMissing(reply){
+  try {
+    const root = document.getElementById("studyBoard");
+    if (!root) return;
+    if (boardHasEmoji()) return; // already has emoji, nothing to do
+
+    const prior = (typeof window.__BOARD_STATE__ === "object") ? window.__BOARD_STATE__ : null;
+    const recon = (typeof reconcileStudyBoardFromCoach === "function")
+      ? reconcileStudyBoardFromCoach(reply, prior)
+      : null;
+    if (!recon) return;
+
+    // Render emoji grid at top of board
+    if (typeof ensureAutoIconGrid === "function") {
+      let wrap = document.getElementById("boardAutoIcons");
+      if (!wrap) {
+        wrap = document.createElement("div");
+        wrap.id = "boardAutoIcons";
+        const first = root.firstChild;
+        if (first) root.insertBefore(wrap, first);
+        else root.appendChild(wrap);
+      } else {
+        wrap.innerHTML = "";
+      }
+      ensureAutoIconGrid({ title: recon.title, icon: recon.icon, count: recon.count });
+    }
+  } catch (e) {
+    console.warn("[board overlay] failed:", e);
+  }
+}
+// ==== PATCH[BOARD_EMOJI_OVERLAY_HELPER] END ====
+
+// ==== PATCH[BOARD_ICON_FALLBACK_RENDERER] START ====
+// CHANGE: DOM fallback now renders N icons PLUS 3 quick-answer chips (N-1, N, N+1).
+// WHY: Make the board immediately instructive and tappable without JSON.
+
+function ensureAutoIconGrid({ title, icon, count }) {
+  try {
+    const root = document.getElementById("studyBoard");
+    if (!root) return false;
+
+    // Container
+    let wrap = document.getElementById("boardAutoIcons");
+    if (!wrap) {
+      wrap = document.createElement("div");
+      wrap.id = "boardAutoIcons";
+      wrap.style.margin = "8px 12px 0";
+      root.appendChild(wrap);
+    } else {
+      wrap.innerHTML = "";
+    }
+
+    // Title (small)
+    if (title) {
+      const h = document.createElement("div");
+      h.textContent = title;
+      h.style.fontSize = "14px";
+      h.style.opacity = "0.85";
+      h.style.marginBottom = "6px";
+      wrap.appendChild(h);
+    }
+
+    // Icon grid
+    const grid = document.createElement("div");
+    grid.style.display = "grid";
+    grid.style.gridTemplateColumns = "repeat(auto-fit, minmax(32px, 40px))";
+    grid.style.gap = "8px 10px";
+    for (let i = 0; i < Math.max(0, count|0); i++) {
+      const s = document.createElement("div");
+      s.setAttribute("data-auto-icon", "1");
+      s.style.fontSize = "28px";
+      s.style.lineHeight = "1.2";
+      s.style.userSelect = "none";
+      s.textContent = icon || "🍎";
+      grid.appendChild(s);
+    }
+    wrap.appendChild(grid);
+
+    // Prompt + quick-answer row (only when count is small & no existing board items)
+    const n = Math.max(0, count|0);
+    if (n >= 1 && n <= 12) {
+      const prompt = document.createElement("div");
+      prompt.textContent = "How many in total? Tap the answer.";
+      prompt.style.margin = "10px 0 6px";
+      prompt.style.fontSize = "13px";
+      prompt.style.opacity = "0.9";
+      wrap.appendChild(prompt);
+
+      const row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.flexWrap = "wrap";
+      row.style.gap = "8px";
+
+      // Candidate options: n-1, n, n+1 (clamp to >=0, unique)
+      const candidates = Array.from(new Set([Math.max(0, n-1), n, n+1]));
+      for (const c of candidates) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = String(c);
+        btn.setAttribute("data-board-item", String(c));
+        btn.setAttribute("aria-label", `Answer ${c}`);
+        btn.style.padding = "6px 10px";
+        btn.style.borderRadius = "999px";
+        btn.style.border = "none";
+        btn.style.cursor = "pointer";
+        btn.style.fontSize = "14px";
+        btn.style.background = "var(--chip-bg, #1e3a8a)";
+        btn.style.color = "white";
+
+        btn.addEventListener("click", () => {
+          // Build a minimal JSON so server can grade (client-side marks correct option)
+          const items = candidates.map(v => ({ id: String(v), label: String(v), correct: v === n }));
+          window.__LAST_BOARD_JSON__ = {
+            kind: "quiz",
+            title: title || "Count the apples",
+            icon: icon || "🍎",
+            count: n,
+            items,
+            prompt: "Tap the correct total."
+          };
+          try { handleBoardSelect?.(String(c)); } catch {}
+          try { handleBoardAction?.("submit"); } catch {}
+          try { if (listening && voiceEnabled) ensureSRStart(20); } catch {}
+        });
+
+        row.appendChild(btn);
+      }
+      wrap.appendChild(row);
+    }
+
+    // Keep SR alive on board touches
+    ["pointerdown","pointerup","click","focusin","input","touchend"].forEach(evt=>{
+      wrap.addEventListener(evt, () => { try { if (listening && voiceEnabled) ensureSRStart(20); } catch {} }, { passive:true });
+    });
+
+    return true;
+  } catch (e) {
+    console.warn("[board fallback] render failed:", e);
+    return false;
+  }
+}
+// ==== PATCH[BOARD_ICON_FALLBACK_RENDERER] END ====
+
+// WHY: Ensure board reflects final total across narration (fixes single-operand bug).
+
+(function(){
+  if (!window.__BOARD_STATE__) window.__BOARD_STATE__ = { icon: "🍎", noun: "apples", count: 0, title: "" };
+
+  function pickEmojiFromText(txt){
+    const m = String(txt||"").match(/[\p{Extended_Pictographic}]/u);
+    return m ? m[0] : null;
+  }
+  function pickNounFromText(txt){
+    const t = String(txt||"").toLowerCase();
+    if (/\b(apples?)\b/.test(t)) return "apples";
+    if (/\b(stars?)\b/.test(t))  return "stars";
+    if (/\b(blocks?)\b/.test(t)) return "blocks";
+    if (/\b(hearts?)\b/.test(t)) return "hearts";
+    return null;
+  }
+  function extractBaseCount(txt){
+    const m = String(txt||"").toLowerCase().match(/\b(\d+)\s+(apples?|stars?|blocks?|hearts?)\b/);
+    return m ? { base: parseInt(m[1],10), noun: m[2].replace(/s\b/,"s") } : null;
+  }
+  function sumAll(re, txt){
+    let s = 0, m;
+    const t = String(txt||"").toLowerCase();
+    while ((m = re.exec(t))) s += parseInt(m[1],10) || 0;
+    return s;
+  }
+  function parseOps(txt){
+    const t = String(txt||"").toLowerCase();
+    const add = sumAll(/\b(?:add|plus|\+|more|increase(?:\s+by)?)\s*(\d+)\b/g, t) +
+                sumAll(/\b(\d+)\s*(?:more)\b/g, t);
+    const sub = sumAll(/\b(?:minus|remove|take\s*away|less|decrease(?:\s+by)?)\s*(\d+)\b/g, t);
+    const totalMatch = t.match(/\b(?:total|altogether|in\s+total)\s*(?:is|=)?\s*(\d+)\b/) ||
+                       t.match(/\b(\d+)\s+(?:in\s+total|total|altogether)\b/);
+    const total = totalMatch ? parseInt(totalMatch[1],10) : null;
+    return { add, sub, total };
+  }
+  function readCurrentIconCountFromDOM(){
+    const root = document.getElementById("studyBoard");
+    if (!root) return null;
+    const auto = root.querySelectorAll("#boardAutoIcons [data-auto-icon='1']");
+    if (auto && auto.length) return auto.length;
+    const maybe = root.querySelectorAll("#studyBoard span, #studyBoard div");
+    let emojis = 0;
+    maybe.forEach(n => { if (/[\p{Extended_Pictographic}]/u.test(n.textContent||"")) emojis++; });
+    return emojis || null;
+  }
+
+  window.reconcileStudyBoardFromCoach = function(reply, priorBoard){
+    try {
+      const state = window.__BOARD_STATE__;
+      const txt   = String(reply||"");
+      const emoji = pickEmojiFromText(txt) || pickEmojiFromText(state.title) || state.icon || "🍎";
+      const noun  = pickNounFromText(txt) || state.noun || "apples";
+
+      const baseFromText = extractBaseCount(txt);
+      let count = (typeof priorBoard?.count === "number") ? priorBoard.count
+               : (readCurrentIconCountFromDOM() ?? null);
+      if (count == null) count = (baseFromText?.base != null) ? baseFromText.base
+                          : (typeof state.count === "number" ? state.count : 0);
+
+      const { add, sub, total } = parseOps(txt);
+      if (total !== null) count = total;
+      else count = Math.max(0, (count|0) + (add|0) - (sub|0));
+
+      state.icon  = emoji;
+      state.noun  = noun;
+      state.count = count;
+      state.title = txt.slice(0, 72);
+
+      return { kind: "icons", title: noun ? (`Adding ${noun[0].toUpperCase()}${noun.slice(1)}`) : "Adding", icon: emoji, count };
+    } catch (e) {
+      console.warn("[board reconcile] failed:", e);
+      return null;
+    }
+  };
+})();
+// ==== PATCH[BOARD_RECONCILE_FROM_REPLY] END ====
+// ==== PATCH[BOARD_INTERACT_WIRING] START ====
+// CHANGE: Enable click/select/submit on Study Board and keep SR alive.
+// WHY: Make board interactive without breaking voice UX.
+
+function wireBoardInteractions(){
+  const root = document.getElementById("studyBoard");
+  if (!root || root.dataset.interactWired === "1") return;
+  root.dataset.interactWired = "1";
+
+  const resume = () => { try { if (listening && voiceEnabled) ensureSRStart(20); } catch {} };
+
+  root.addEventListener("click", (e)=>{
+    const act  = e.target.closest?.("[data-board-action]");
+    const item = e.target.closest?.("[data-board-item]");
+    if (item) { handleBoardSelect?.(item.dataset.boardItem); resume(); }
+    if (act)  { handleBoardAction?.(act.dataset.boardAction); resume(); }
+  }, { passive:true });
+
+  ["pointerdown","pointerup","touchend","input","focusin"].forEach(ev=>{
+    root.addEventListener(ev, resume, { passive:true });
+  });
+}
+
+document.addEventListener("DOMContentLoaded", wireBoardInteractions);
+try { new MutationObserver(wireBoardInteractions).observe(document.body, { childList:true, subtree:true }); } catch {}
+// ==== PATCH[BOARD_INTERACT_WIRING] END ====
+// ==== PATCH[BOARD_INTERACT_HANDLERS] START ====
+// CHANGE: Translate board interactions into board_event → /chat and update board.
+// WHY: Make the Study Board truly interactive and round-trip with server.
+
+function currentBoardSnapshot(){
+  const snap = window.__BOARD_STATE__ ? { ...window.__BOARD_STATE__ } : {};
+  try { if (window.__LAST_BOARD_JSON__) Object.assign(snap, window.__LAST_BOARD_JSON__); } catch {}
+  return snap;
+}
+
+async function sendBoardEvent(evt){
+  try {
+    const payload = { board_event: { ...evt } };
+    if (evt.includeState) payload.board_event.board_state = currentBoardSnapshot();
+
+    // callChat should already exist and return { reply, board, ... }
+    const data = await callChat(payload);
+
+    // Merge memory/progress (assessment/memory/mastery)
+    try { await mergeMemoryAndProgressFromResponse?.(data); } catch {}
+
+    // Prefer server board JSON (JSON wins)
+    if (data?.board) {
+      try {
+        renderBoardFromJSON?.(data.board);
+        window.__LAST_BOARD_JSON__ = data.board;
+      } catch (e) {
+        console.warn("[board_event] render JSON failed; falling back:", e);
+      }
+    } else if (data?.reply) {
+      // Try reconcile → fallback icon grid
+      const recon = window.reconcileStudyBoardFromCoach?.(data.reply, window.__BOARD_STATE__);
+      if (recon) {
+        try {
+          renderBoardFromJSON?.(recon);
+          window.__LAST_BOARD_JSON__ = recon;
+        } catch {
+          ensureAutoIconGrid?.({ title: recon.title, icon: recon.icon, count: recon.count });
+        }
+      }
+    }
+
+    // Keep emoji overlay consistent
+    try { ensureEmojiOverlayIfMissing?.(data?.reply || ""); } catch {}
+    // (TTS of server 'reply' should happen via your existing chat pipeline, if desired)
+  } catch (e) {
+    console.warn("[board_event] send failed:", e);
+  }
+}
+
+function handleBoardSelect(id){
+  try {
+    // Optimistic selection in local JSON (single-select UX)
+    const json = window.__LAST_BOARD_JSON__;
+    if (json?.items) json.items = json.items.map(x => ({ ...x, selected: (x.id === id) }));
+    window.__LAST_BOARD_JSON__ = json;
+  } catch {}
+  return sendBoardEvent({ type:"select", target_id:id, includeState:true });
+}
+
+function handleBoardAction(action){
+  return sendBoardEvent({ type: action, includeState:true });
+}
+// ==== PATCH[BOARD_INTERACT_HANDLERS] END ====
+function updateModelLabel(data) {
+  if (!modelEl || !data) return;
+  const model =
+    data.model_used ||
+    data.model ||
+    data.modelName ||           // future-proofing if you add this later
+    modelEl.textContent.replace(/^Model:\s*/i, "") || "gpt-4o"; // keep last known or default
+  modelEl.textContent = `Model: ${model}`;
+}
+
+function applyExpect(expect){
+  if (!expect) return;
+  try { setAwaitingResponse(true); } catch {}
+  try { if (isChild() && studyMode) childFlow.awaiting = true; } catch {}
+  // You can extend this later (e.g., highlight input widgets by type)
+}
+// ==== PATCH[EXPECT_APPLY_NORMALIZE] START ====
+// Ensure applyExpect exists and normalizes the shape we use in SR → board answers.
+if (typeof window.applyExpect !== "function") {
+  window.applyExpect = function(ex) {
+    try {
+      if (!ex || typeof ex !== "object") { window.__EXPECT__ = null; return; }
+      const out = { type: ex.type || null, topic: ex.topic || null };
+      if (out.type === "choice" && Array.isArray(ex.choices)) {
+        out.choices = ex.choices.map(c =>
+          typeof c === "string" ? c : (c?.label ?? c?.text ?? c?.id ?? String(c))
+        );
+      } else if (out.type === "number") {
+        out.choices = null;
+      }
+      window.__EXPECT__ = out;
+    } catch {
+      window.__EXPECT__ = null;
+    }
+  };
+}
+// ==== PATCH[EXPECT_APPLY_NORMALIZE] END ====
 function isVisible(el) {
   if (!el) return false;
   const s = window.getComputedStyle(el);
@@ -1584,8 +2115,7 @@ function updateBoardVisibility(){
   if (onMobile) {
     showBoard(!!studyMode);
   } else {
-    if (isChild())   showBoard(!!studyMode);
-    else             showBoard(true);
+    showBoard(true);
   }
 }
 MOBILE_MQ.addEventListener?.("change", updateBoardVisibility);
@@ -1722,7 +2252,7 @@ window.clearBoardOnly = function clearBoardOnly() {
 let boardArchive = null;
 
 function ensureBoardArchive() {
-  if (!ENABLE_INLINE_ARCHIVE) return;        // <— no UI container
+  if (!window.ENABLE_INLINE_ARCHIVE) return;        // <— no UI container
   if (!studyBoard) return;
   if (boardArchive && boardArchive.parentNode) return;
   boardArchive = document.getElementById("boardArchive");
@@ -1740,8 +2270,7 @@ function ensureBoardArchive() {
 
 function archiveCurrentBoard(label = "Previous Board") {
   // Keep the logging you already do elsewhere; just skip inline UI.
-  if (!ENABLE_INLINE_ARCHIVE) return;
-
+  if (!window.ENABLE_INLINE_ARCHIVE) return;
   ensureBoardArchive();
   if (!boardArchive || !boardContent) return;
   const html = (boardContent.innerHTML || "").trim();
@@ -1767,10 +2296,8 @@ function archiveCurrentBoard(label = "Previous Board") {
   boardArchive.prepend(details);
   while (boardArchive.children.length > 10) boardArchive.lastElementChild?.remove();
 }
-
 // One-time cleanup if you already have old buttons on screen:
 try { document.getElementById("boardArchive")?.remove(); } catch {}
-
 
 // Keep the last 10 board renderings for quick restore (survives refresh)
 const RECENTS_MAX = 0;
@@ -1863,17 +2390,6 @@ function snapshotBoardIfAny(label = "") {
   const title = label || (window.__CURRENT_TOPIC__ ? window.__CURRENT_TOPIC__.replace(/-/g, " ") : "Board Snapshot");
   recordLessonSection(title, wrap);
 }
-// 1
-function clearBoardOnly() {
-  archiveCurrentBoard(label || "Previous Board");
-  if (!boardContent) return;
-  boardContent.innerHTML = "";
-  if (boardPreviewWrap) { boardPreviewWrap.style.display = "none"; }
-  if (boardPreview) { boardPreview.removeAttribute("src"); }
-  boardPinned = false;
-  try { clearInk(); positionInkOverBoard(); } catch {}
-}
-
 function exportAllSectionsPDF() {
   try {
     const w = window.open("", "_blank", "noopener");
@@ -1972,7 +2488,6 @@ function positionInkOverBoard() {
     inkCtx.strokeStyle = "#90e0ef";
   }
 }
-
 function inkPointFromEvent(e) {
   const rect = inkCanvas.getBoundingClientRect();
   const x = e.clientX - rect.left;
@@ -2470,7 +2985,6 @@ function renderShapesScene(spec = {}) {
       el.setAttribute("points", pts);
       styleEl(el, s);
       if (t === "polyline" && !s.fill) el.setAttribute("fill", "none");
-
     } else if (t === "path") {
       // Path is passed through; recommend authoring with margin in mind
       el = document.createElementNS(svgNS, "path");
@@ -2499,21 +3013,16 @@ function isGatekeepingPrompt(text){
 }
 
 let gateAutoTries = 0;
+let __nudgeSeq = 0;
+
 async function autoContinueGate(){
-// ==== PATCH[AUTOCONTINUE_AWAITING_GUARD] START ====
-if (typeof isAwaitingResponse === "function" && isAwaitingResponse()) {
-  return; // do not auto-continue while awaiting a child answer
-}
-// ==== PATCH[AUTOCONTINUE_AWAITING_GUARD] END ====
-
-if (!canAutoAdvanceBoard()) {
-  // Too soon to auto-advance the lesson; keep the current board visible
-  return;
-}
-
+  if (typeof isAwaitingResponse === "function" && isAwaitingResponse()) return;
+  if (!canAutoAdvanceBoard()) return;
   if (!isChild() || !studyMode) return;
-  if (gateAutoTries >= 2) return;        // prevent loops
+  if (gateAutoTries >= 2) return;
   gateAutoTries++;
+
+  const myNudge = ++__nudgeSeq;
 
   try{
     const data = await callChat({
@@ -2521,20 +3030,25 @@ if (!canAutoAdvanceBoard()) {
       include_seed: false,
       source: "auto_yes_child"
     });
+    if (myNudge !== __nudgeSeq) return;
 
     const reply = (data.reply ?? data.text ?? "").trim();
     if (!reply) return;
 
-    const didJSON = !!(data.board && renderBoardFromJSON(data.board));
-    if (!didJSON) renderBoardFromText(reply);
-markBoardUpdate();
-
+    // Bubble first
     appendBubble("coach", reply);
     history.push({ sender: "coach", text: reply });
     lastCoach = reply;
 
-    if (voiceEnabled) await speakInChunks(reply);
-    startSilenceTimer();
+    // Board after bubble
+    const didJSON = !!(data.board && renderBoardFromJSON(data.board));
+    if (!didJSON) renderBoardFromText(reply);
+    markBoardUpdate();
+
+    if (voiceEnabled) {
+      await speakInChunks(reply);
+      startSilenceTimer();
+    }
   } catch(e){
     console.warn("auto-continue failed", e);
   }
@@ -2609,8 +3123,233 @@ function renderNumberLineSVG(spec){
 
   return svg;
 }
+// ==== PATCH[EXPECT_ANSWER_BRIDGE_DECIMALS] START ====
+// REPLACE maybeAnswerFromText with this version (supports arbitrary integers & decimals, EN+VI).
+function maybeAnswerFromText(userText) {
+  try {
+    const ex = (window.__EXPECT__ || null);
+    if (!ex) return false;
 
-// [B318] helper
+    const raw = (userText || "").trim();
+    if (!raw) return false;
+
+    // Normalize prefixes and trailing punctuation
+    let cleaned = raw.toLowerCase().trim()
+      .replace(/^(the\s+answer\s+is|answer\s*[:\-]?|the\s*answer|đáp\s*án\s*là|dap\s*an\s*la|chọn|chon|option|lựa\s*chọn|lua\s*chon)\s*/i, "")
+      .replace(/[，。､、,.;!?\s]+$/,"")
+      .replace(/\u2212/g, "-") // Unicode minus → '-'
+      .trim();
+
+    // Strip diacritics (keep original too for exact matches)
+    const stripDia = s => { try { return s.normalize("NFD").replace(/\p{Diacritic}/gu, ""); } catch { return s; } };
+    const cleanedNoDia = stripDia(cleaned);
+
+// ==== PATCH[EXPECT_ANSWER_EVENT_SHAPE] START ====
+// Ensure we emit a proper board_event with type:"answer" and include the board_state.
+function sendAns(payload){
+  try {
+    const state = (typeof window.__BOARD_STATE__ === "object") ? window.__BOARD_STATE__ : null;
+    const evt = { type: "answer", ...payload, board_state: state };
+    if (typeof window.sendBoardEvent === "function") { window.sendBoardEvent(evt); return; }
+    if (typeof window.notifyChatOfAnswer === "function") { window.notifyChatOfAnswer(evt); return; }
+  } catch {}
+}
+// ==== PATCH[EXPECT_ANSWER_EVENT_SHAPE] END ====
+    // --- Numeric string parser with locale-aware separators (., ,) ---
+    function parseNumericToken(str) {
+      if (!str) return null;
+      // keep spaces/underscores inside numbers but normalize them away
+      let s = str.replace(/[\s_]+/g, "");
+      const hasDot = s.includes(".");
+      const hasComma = s.includes(",");
+
+      if (hasDot && hasComma) {
+        // Assume '.' is decimal, ',' is thousands → drop commas
+        s = s.replace(/,/g, "");
+      } else if (hasComma && !hasDot) {
+        // If only ',' present, treat single ',' with 1–2 digits after it as decimal separator; else thousands
+        const last = s.lastIndexOf(",");
+        const digitsAfter = last >= 0 ? s.length - last - 1 : 0;
+        if (last >= 0 && digitsAfter > 0 && digitsAfter <= 2) {
+          s = s.replace(",", ".");                // decimal comma (e.g., 12,5)
+        } else {
+          s = s.replace(/,/g, "");                // thousands commas
+        }
+      }
+      // Now s should be parseable as JS float
+      const n = Number.parseFloat(s);
+      return Number.isFinite(n) ? n : null;
+    }
+
+    // --- English number words → float (supports "minus", "point"/"dot") ---
+    function parseEnglishNumberWords(s) {
+      if (!s) return null;
+      s = s.replace(/-/g, " ").replace(/\band\b/g, " ").trim();
+      // Split around decimal marker
+      const decIdx = s.search(/\b(point|dot)\b/);
+      let intPart = s, fracPart = "";
+      if (decIdx >= 0) {
+        intPart = s.slice(0, decIdx).trim();
+        fracPart = s.slice(decIdx).replace(/\b(point|dot)\b/, "").trim();
+      }
+
+      const SMALL = {
+        "zero":0,"one":1,"two":2,"three":3,"four":4,"five":5,"six":6,"seven":7,"eight":8,"nine":9,
+        "ten":10,"eleven":11,"twelve":12,"thirteen":13,"fourteen":14,"fifteen":15,"sixteen":16,"seventeen":17,"eighteen":18,"nineteen":19
+      };
+      const TENS = { "twenty":20,"thirty":30,"forty":40,"fifty":50,"sixty":60,"seventy":70,"eighty":80,"ninety":90 };
+      const SCALES = { "hundred":100,"thousand":1e3,"million":1e6,"billion":1e9,"trillion":1e12 };
+
+      let total = 0, group = 0, seen = false, sign = 1;
+      for (const tok of intPart.split(/\s+/)) {
+        if (!tok) continue;
+        if (tok === "negative" || tok === "minus") { sign = -1; seen = true; continue; }
+        if (SMALL.hasOwnProperty(tok)) { group += SMALL[tok]; seen = true; continue; }
+        if (TENS.hasOwnProperty(tok))  { group += TENS[tok];  seen = true; continue; }
+        if (tok === "hundred") { group = (group || 1) * 100; seen = true; continue; }
+        if (SCALES.hasOwnProperty(tok)) { total += (group || 1) * SCALES[tok]; group = 0; seen = true; continue; }
+        // ignore other words
+      }
+      if (!seen && !fracPart) return null;
+      let value = sign * (total + group);
+
+      if (fracPart) {
+        // Fraction can be read digit-by-digit: "point five two" -> .52
+        const DIG = { "zero":0,"oh":0,"o":0,"one":1,"two":2,"three":3,"four":4,"five":5,"six":6,"seven":7,"eight":8,"nine":9 };
+        let fracDigits = "";
+        for (const tok of fracPart.split(/\s+/)) {
+          if (!tok) continue;
+          if (/^\d+$/.test(tok)) { fracDigits += tok; continue; }
+          if (DIG.hasOwnProperty(tok)) { fracDigits += String(DIG[tok]); continue; }
+          // Stop at unknown tokens
+          break;
+        }
+        if (fracDigits) {
+          value += (sign * parseInt(fracDigits, 10)) / Math.pow(10, fracDigits.length);
+        }
+      }
+      return Number.isFinite(value) ? value : null;
+    }
+
+    // --- Vietnamese number words → float (supports "âm/trừ", "phẩy/chấm") ---
+    function parseVietnameseNumberWords(s) {
+      if (!s) return null;
+      const t = stripDia(s).replace(/-/g, " ").trim(); // normalize
+      // Split around decimal marker
+      const decIdx = t.search(/\b(phay|phay.|cham|cham.)\b/);
+      let intPart = t, fracPart = "";
+      if (decIdx >= 0) {
+        intPart = t.slice(0, decIdx).trim();
+        fracPart = t.slice(decIdx).replace(/\b(phay|phay.|cham|cham.)\b/, "").trim();
+      }
+
+      const DIGIT = {
+        "khong":0,"mot":1,"hai":2,"ba":3,"bon":4,"tu":4,"nam":5,"lam":5,"sau":6,"bay":7,"tam":8,"chin":9
+      };
+      const IGNORE = new Set(["le","linh","va"]); // lẻ/linh/và
+      const TEN = "muoi";          // mười / mươi (heuristic)
+      const HUNDRED = "tram";      // trăm
+      const THOUSAND = ["nghin","ngan"]; // nghìn/ngàn
+      const MILLION = "trieu";     // triệu
+      const BILLION = "ty";        // tỷ
+
+      let total = 0, group = 0, seen = false, sign = 1;
+      for (const tok of intPart.split(/\s+/)) {
+        if (!tok) continue;
+        if (tok === "am" || tok === "tru") { sign = -1; seen = true; continue; }
+        if (IGNORE.has(tok)) continue;
+
+        if (DIGIT.hasOwnProperty(tok)) { group += DIGIT[tok]; seen = true; continue; }
+        if (tok === TEN) {
+          // if already have units, treat as "mươi" (×10); otherwise "mười" (+10)
+          group = group > 0 ? group * 10 : group + 10;
+          seen = true; continue;
+        }
+        if (tok === HUNDRED) { group = (group || 1) * 100; seen = true; continue; }
+        if (THOUSAND.includes(tok)) { total += (group || 1) * 1_000; group = 0; seen = true; continue; }
+        if (tok === MILLION)        { total += (group || 1) * 1_000_000; group = 0; seen = true; continue; }
+        if (tok === BILLION)        { total += (group || 1) * 1_000_000_000; group = 0; seen = true; continue; }
+      }
+      if (!seen && !fracPart) return null;
+      let value = sign * (total + group);
+
+      if (fracPart) {
+        // Read digits after decimal: "phẩy năm hai" -> .52
+        const DIG = { "khong":0,"khong.":0,"mot":1,"hai":2,"ba":3,"bon":4,"tu":4,"nam":5,"lam":5,"sau":6,"bay":7,"tam":8,"chin":9 };
+        let fracDigits = "";
+        for (const tok of fracPart.split(/\s+/)) {
+          if (!tok) continue;
+          if (/^\d+$/.test(tok)) { fracDigits += tok; continue; }
+          const d = DIG[tok];
+          if (typeof d === "number") { fracDigits += String(d); continue; }
+          // Stop at unknown tokens
+          break;
+        }
+        if (fracDigits) {
+          value += (sign * parseInt(fracDigits, 10)) / Math.pow(10, fracDigits.length);
+        }
+      }
+      return Number.isFinite(value) ? value : null;
+    }
+
+    // === NUMBER answers (accept any integer/decimal) ===
+    if (ex.type === "number") {
+      // Try explicit numeric token first
+      let n = parseNumericToken(cleaned);
+
+      // If not found, try EN/VI words
+      if (n === null || !Number.isFinite(n)) {
+        n = parseEnglishNumberWords(cleaned);
+        if (n === null) n = parseVietnameseNumberWords(cleaned);
+        if (n === null) n = parseVietnameseNumberWords(cleanedNoDia);
+      }
+
+      if (Number.isFinite(n)) {
+        sendAns({ kind:"answer", value:n, topic: ex.topic || null });
+        return true;
+      }
+    }
+
+    // === CHOICE answers (indices must be integers) ===
+    if (ex.type === "choice" && Array.isArray(ex.choices) && ex.choices.length) {
+      // Numeric index 1..N
+      const idxNum = cleaned.match(/\b(\d{1,3})\b/);
+      if (idxNum) {
+        const idx1 = parseInt(idxNum[1], 10);
+        if (Number.isInteger(idx1) && idx1 >= 1 && idx1 <= ex.choices.length) {
+          sendAns({ kind:"answer", value: ex.choices[idx1-1], index: idx1-1, topic: ex.topic || null });
+          return true;
+        }
+      }
+      // Single letter A..Z (accept "b", "b)", "b.")
+      const letterOnly = cleaned.match(/^[a-z](?:\)|\.)?$/);
+      if (letterOnly) {
+        const code = letterOnly[0].toUpperCase().charCodeAt(0) - 65; // A=0
+        if (code >= 0 && code < ex.choices.length) {
+          sendAns({ kind:"answer", value: ex.choices[code], index: code, topic: ex.topic || null });
+          return true;
+        }
+      }
+      // EN/VI number words → index (integers only)
+      let wordIdx = parseEnglishNumberWords(cleaned);
+      if (wordIdx === null) wordIdx = parseVietnameseNumberWords(cleaned);
+      if (wordIdx === null) wordIdx = parseVietnameseNumberWords(cleanedNoDia);
+      if (Number.isInteger(wordIdx) && wordIdx >= 1 && wordIdx <= ex.choices.length) {
+        sendAns({ kind:"answer", value: ex.choices[wordIdx-1], index: wordIdx-1, topic: ex.topic || null });
+        return true;
+      }
+      // Exact match of a choice text
+      const found = ex.choices.findIndex(c => String(c).toLowerCase() === cleaned);
+      if (found >= 0) {
+        sendAns({ kind:"answer", value: ex.choices[found], index: found, topic: ex.topic || null });
+        return true;
+      }
+    }
+  } catch {}
+  return false;
+}
+// ==== PATCH[EXPECT_ANSWER_BRIDGE_DECIMALS] END ====
+// [B18] helper
 async function renderWaveDrom(container, spec) {
   await ensureWaveDromLoaded();
   try {
@@ -2935,7 +3674,6 @@ function parseSpellingFromText(text){
   if (!word || !letters) return null;
   return { word: word.toUpperCase(), letters };
 }
-
 // Replaces renderSpellingBoard to fit letters between ruled lines and center nicely.
 function renderSpellingBoard(spell){
   const { word, letters } = spell;
@@ -2948,7 +3686,6 @@ function renderSpellingBoard(spell){
   title.className = "spell-title";
   title.textContent = `Let’s spell: ${word}`;
   wrap.appendChild(title);
-
   // SVG trace board
   const svgNS = "http://www.w3.org/2000/svg";
   const SVG_W = 1000, SVG_H = 260;
@@ -2956,25 +3693,20 @@ function renderSpellingBoard(spell){
   const linesY = [70, 120, 170]; // top/mid/base
   const innerW = SVG_W - PADX * 2;
   const availH = linesY[2] - linesY[0]; // vertical band height where glyphs must live
-
   // Choose a font-size that fits inside ruled lines
   const fontSize = Math.min(Math.round(availH * 0.84), 140);
-
   // Baseline: push a bit above the base line so caps sit inside band
   const yBaseline = (linesY[0] + linesY[2]) / 2 + Math.round(fontSize * 0.30);
-
   // Estimate spacing so the word fits the inner width without overflow
   const L = letters.length;
   const glyphW = fontSize * 0.62;                 // average cap width ≈ 0.6–0.65 em
   const slack  = innerW * 0.92 - L * glyphW;      // 8% side margins
   const spacing = Math.max(6, Math.min(28, Math.floor(slack / Math.max(1, L - 1))));
-
   const svg = document.createElementNS(svgNS, "svg");
   svg.setAttribute("viewBox", `0 0 ${SVG_W} ${SVG_H}`);
   svg.classList.add("spell-trace");
   svg.style.width = "100%";
   svg.style.height = "auto";
-
   // Ruled lines (top/mid/baseline)
   linesY.forEach((y, i) => {
     const ln = document.createElementNS(svgNS, "line");
@@ -3056,8 +3788,59 @@ function setBoardPreviewFromFile(file){
     boardPreview.removeAttribute("src");
   }
 }
-// ==== PATCH[BOARD_HELPERS] END ====
+// ==== PATCH[BOARD_EXPLAIN_HELPERS] START ====
+// Extract a simple "A + B" addition from prior board/question text.
+// Works for prompts like "2+3=?", "What is 4 + 5?".
+function _extractAdditionFromText(txt) {
+  if (!txt) return null;
+  const m = String(txt).match(/(-?\d+)\s*\+\s*(-?\d+)/);
+  if (!m) return null;
+  const a = parseInt(m[1], 10), b = parseInt(m[2], 10);
+  if (Number.isNaN(a) || Number.isNaN(b)) return null;
+  return { a, b, ans: a + b };
+}
 
+// Try to find an addition problem inside a prior quiz/style board JSON.
+function _extractAdditionFromBoard(prior) {
+  try {
+    if (!prior || typeof prior !== "object") return null;
+    // 1) Direct problem field
+    const p = prior?.data?.problem || prior?.title || "";
+    const direct = _extractAdditionFromText(p);
+    if (direct) return direct;
+
+    // 2) Walk quiz items
+    if (prior.kind === "quiz" && Array.isArray(prior.items)) {
+      for (const it of prior.items) {
+        const q = it?.q || it?.question || "";
+        const got = _extractAdditionFromText(q);
+        if (got) return got;
+      }
+    }
+  } catch {}
+  return null;
+}
+
+// Build a tiny math_steps board showing kid-friendly counting.
+function _buildAdditionStepsBoard({ a, b, ans }) {
+  const steps = [];
+  // Step 1: show the problem
+  steps.push({ step: `Bài toán: ${a} + ${b}` });
+  // Step 2: count up from the bigger number (kid-friendly)
+  const start = Math.max(a, b), add = Math.min(a, b);
+  steps.push({ step: `Bắt đầu từ số lớn hơn: ${start}` });
+  steps.push({ step: `Đếm thêm ${add} số: ${Array.from({length:add},(_,i)=>start+i+1).join(", ")}` });
+  steps.push({ step: `Kết quả: ${ans}` });
+
+  return {
+    kind: "math_steps",
+    title: "Làm thế nào để cộng",
+    items: steps,
+    data: { problem: `${a} + ${b}`, answer: String(ans) }
+  };
+}
+// ==== PATCH[BOARD_EXPLAIN_HELPERS] END ====
+// End of Study Board helpers
 
 /* ===================================================
    B12. Teaching renderers (images, math, shapes, poem)
@@ -3181,7 +3964,6 @@ async function renderMermaid(diagramText){
   }
   return container;
 }
-
 // -- Images (Markdown ![](...), data:image, or plain URL ending with .png/.jpg/.gif/.webp/.svg)
 function parseImageFromText(text){
   if (!text) return null;
@@ -3259,7 +4041,6 @@ function renderMathToBoard(text){
     }
   });
 }
-
 // -- Shapes / Drawing (basic: circle, square, rectangle, triangle + optional sizes)
 function parseShapeInstruction(text){
   const t = (text || "").toLowerCase();
@@ -3342,7 +4123,6 @@ function renderShapeSVG(spec){
 
   return svg;
 }
-
 // -- Poems (haiku/poem/limerick — or multiple short lines)
 function looksLikePoem(text){
   const t = (text || "");
@@ -3360,12 +4140,9 @@ function renderPoem(text){
   wrap.textContent = (text || "").trim();
   return wrap;
 }
-
 /* ==========================================
    B13. Mode application & age-based defaults
    ========================================== */
-
-// ==== PATCH[MODE_APPLY] START ====
 // Helpers to classify mode by age
 function isChild(){ return (currentAge|0) < 13; }
 function isTeen(){ return (currentAge|0) >= 13 && (currentAge|0) < 18; }
@@ -3388,7 +4165,6 @@ function setVoiceEnabled(flag){
     ensureSRStart(20);
   }
 }
-
 // Initialize defaults based on age (respect manual voice toggle)
 function initDefaultsForAge(ageVal){
   currentAge = Number(ageVal || 18);
@@ -3398,34 +4174,26 @@ function initDefaultsForAge(ageVal){
     else setVoiceEnabled(true); // adult default ON
   }
   if (isChild()){
-    studyMode = true;
-    showBoard(true);      
-    if (studyBtn) {
-    studyBtn.textContent = "Study: ON";
-    studyBtn.setAttribute("aria-pressed", "true");
-    }
+  studyMode = true; 
+  showBoard(true);
+  studyBtn.textContent = "Study: ON";
+  studyBtn.setAttribute("aria-pressed","true");
   } else if (isTeen()){
-    studyMode = true;
-    showBoard(true);
+  studyMode = true; 
+  showBoard(true);   // ← label not updated here
   } else {
-    studyMode = true;
-    showBoard(true);      // ADULT board ON by default (desktop)
+  studyMode = true; 
+  showBoard(true);   // ← label not updated here
   }
 }
-
 function applyModeUI(){
   initDefaultsForAge(currentAge);
   updateBoardVisibility();
 }
-// ==== PATCH[MODE_APPLY] END ====
-
-
 /* =============================
    B14. Camera / File helpers
    ============================= */
-
 let camStream = null;
-
 function openCameraModal() {
   if (!navigator.mediaDevices?.getUserMedia) {
     alert("Camera not supported in this browser.");
@@ -3446,7 +4214,6 @@ function openCameraModal() {
       cameraModal.style.display = "none";
     });
 }
-
 function closeCameraModal() {
   if (camStream) {
     camStream.getTracks().forEach(t => t.stop());
@@ -3470,7 +4237,6 @@ function captureFrame() {
   retakeBtn.style.display = "inline-block";
   sendSnapshotBtn.style.display = "inline-block";
 }
-
 function dataURLToBlob(dataURL) {
   const [head, data] = dataURL.split(',');
   const mime = head.match(/:(.*?);/)[1];
@@ -3479,13 +4245,13 @@ function dataURLToBlob(dataURL) {
   for (let i=0; i<bin.length; i++) arr[i] = bin.charCodeAt(i);
   return new Blob([arr], { type: mime });
 }
-
 async function sendFileToAnalyze(file, userPrompt = "Please help me with this.") {
   nudgesSent = 0;
-  lastUserAction = Date.now();   // add this line
+  lastUserAction = Date.now();
+
   const form = new FormData();
   form.append("file", file);
-  const uid = auth.currentUser?.uid || "";
+  const uid  = auth.currentUser?.uid || "";
   const name = `${firstNameEl?.value || ""} ${lastNameEl?.value || ""}`.trim() || "Friend";
   const age  = Number(ageEl?.value || 18);
   const mode = age < 13 ? "child" : age < 18 ? "teen" : "adult";
@@ -3496,35 +4262,50 @@ async function sendFileToAnalyze(file, userPrompt = "Please help me with this.")
   form.append("prompt", userPrompt);
   form.append("lang", currentLang);
 
-  setBoardPreviewFromFile(file);  // NEW: preview on board
+  setBoardPreviewFromFile(file);   // keep the inline preview
 
   setStatus("Analyzing…");
   try {
     const res = await fetch("/analyze", { method: "POST", body: form });
     if (!res.ok) throw new Error(await res.text());
-    const data = await res.json();
+
+    const data  = await res.json();
     const reply = (data.text || "I’ve received the file.").trim();
+    // ==== PATCH[CALL_MERGE_PROGRESS_ANALYZE] START ====
+    // ==== PATCH[MERGE_HOOK_ANALYZE] START ====
+    try { await mergeMemoryAndProgressFromResponse?.(data); } catch {}
+    // ==== PATCH[MERGE_HOOK_ANALYZE] END ====
+    // ==== PATCH[CALL_MERGE_PROGRESS_ANALYZE] END ====
+    // 1) Coach bubble first
     appendBubble("coach", reply);
     history.push({ sender: "coach", text: reply });
     lastCoach = reply;
 
-    // ✅ prefer JSON board from backend
-    if ((data.board && renderBoardFromJSON(data.board)) ||
-        shouldUpdateBoard(userPrompt, reply)) {
-    if (!data.board) renderBoardFromText(reply); // fallback
-    // ==== PATCH[ANALYZE_MARK_BOARD] START ====
-// Place after the board render section in sendFileToAnalyze()
-markBoardUpdate();
-// ==== PATCH[ANALYZE_MARK_BOARD] END ====
-    }
-
-    if (voiceEnabled){
-      await speakInChunks(reply);
-      setStatus("Listening…");
-      startSilenceTimer();
+    // 2) Start TTS but DO NOT await, so visuals can render immediately
+    if (voiceEnabled) {
+      speakInChunks(reply).then(() => {
+        setStatus("Listening…");
+        startSilenceTimer();
+      });
     } else {
       setStatus("Voice off");
     }
+
+    // 3) Then render the Study Board (JSON wins; text fallback if allowed)
+    let didBoard = false;
+    if (data.board) {
+      didBoard = !!renderBoardFromJSON(data.board);
+    } else if (shouldUpdateBoard(userPrompt, reply)) {
+      renderBoardFromText(reply);
+      didBoard = true;
+    }
+
+    if (didBoard) {
+      boardPinned = true;
+      markBoardUpdate();
+      try { positionInkOverBoard?.(); } catch {}
+    }
+
   } catch (e) {
     console.error(e);
     appendBubble("coach", "I couldn't analyze that file right now.");
@@ -3535,8 +4316,6 @@ markBoardUpdate();
 /* =================================
    B15. Board heuristics & thresholds
    ================================= */
-
-// ==== PATCH[WANTS_NEW_BOARD] START ====
 function wantsNewBoardFromReply(text = "") {
   const t = String(text || "").toLowerCase().trim();
   if (!t) return false;
@@ -3604,7 +4383,9 @@ async function handleChildAnswer(userTxt){
   // Backend evaluates; if wrong, it should return a teaching reply + board JSON
   const data = await callChat({ user_text: userTxt, include_seed: false, source: "child_answer" });
   const reply = (data.reply ?? data.text ?? "").trim();
-
+  // ==== PATCH[CALL_MERGE_PROGRESS_CHILD] START ====
+  try { await mergeMemoryAndProgressFromResponse?.(data); } catch {}
+  // ==== PATCH[CALL_MERGE_PROGRESS_CHILD] END ====
   if (reply) {
     appendBubble("coach", reply);
     history.push({ sender: "coach", text: reply });
@@ -3658,7 +4439,7 @@ async function callChat({ user_text = "", include_seed = false, no_reply = false
     chosen: assessmentNeeded ? "assessment_v1" : ((age <= 7 && studyMode) ? "proactive_teaching" : "warmup")
   });
 // ==== /PATCH[ASSESSMENT_FLAG] ===================================
-
+const capabilityParity = false; // chatGPT capability parity (adults only for now)
   const payload = {
     user_text,
     include_seed,
@@ -3693,8 +4474,6 @@ async function callChat({ user_text = "", include_seed = false, no_reply = false
   if (!res.ok) throw new Error("chat failed");
   return res.json();
 }
-
-
 /* ==============================================
    B17. TTS helpers (voices, cancel, speak paths)
    ============================================== */
@@ -3927,7 +4706,6 @@ await new Promise((resolve) => {
   });
 }
 // end of Else
-
   } catch (err) {
     if (err?.name === "AbortError" || /AbortError/i.test(String(err))) return;
     console.warn("Server TTS failed; using Web Speech fallback:", err);
@@ -3949,18 +4727,15 @@ async function warmupMicOnce() {
     setStatus("Mic blocked — click the lock icon → Site settings → Microphone: Allow");
   }
 }
-
 // speakWA
 async function speakWA(text) {
   if (!voiceEnabled) return;
   const t = (text ?? "").trim();
   if (!t) return;
-
   await ensureAudioContext();   // must be the unlocked one
   cancelSpeech();
   const myToken = ++ttsToken;
   ttsController = new AbortController();
-
   try {
     const res = await fetch("/tts", {
       method: "POST",
@@ -3968,12 +4743,10 @@ async function speakWA(text) {
       body: JSON.stringify({ text: t, voice: "alloy"}),
       signal: ttsController.signal
     });
-
     if (!res.ok) {
       const msg = await res.text().catch(() => "");
       throw new Error(`TTS HTTP ${res.status}${msg ? `: ${msg}` : ""}`);
     }
-
     const ct = (res.headers.get("content-type") || "").toLowerCase();
     if (!ct.includes("audio/")) {
       const txt = await res.text().catch(() => "");
@@ -4046,7 +4819,101 @@ async function speakInChunks(text) {
 /* ====================================
    B18. Chat turn pipeline & responses
    ==================================== */
+// ==== PATCH[ASSESSMENT_HELPERS] START ====
+// CHANGE: Add helpers for ~3-minute assessment cadence and persistence.
+// WHY: Ensure an initial (or stale) assessment runs and gets recorded.
 
+function needsAssessment(){
+  try {
+    const now = Date.now();
+    const last = Number(userProfile?.last_assessed_at || 0);
+    const stale = !last || (now - last) > (90 * 24 * 3600 * 1000); // ~90 days
+    return userProfile?.assessed_v1 !== true || stale;
+  } catch { return true; }
+}
+// ==== PATCH[ASSESSMENT_MARK_DONE] START ====
+// CHANGE: Helper to mark an assessment as complete and persist.
+// WHY: Complements existing needsAssessment(); avoids duplicate logic.
+
+async function markAssessmentDone(data){
+  try {
+    userProfile = userProfile || {};
+    userProfile.assessed_v1 = true;
+    userProfile.last_assessed_at = Date.now();
+
+    if (auth?.currentUser?.uid) {
+      await setDoc(doc(db, "users", auth.currentUser.uid), {
+        assessed_v1: true,
+        last_assessed_at: userProfile.last_assessed_at
+      }, { merge: true });
+    }
+
+    if (data?.mastery_update && typeof data.mastery_update === "object") {
+      userProfile.mastery = { ...(userProfile.mastery || {}), ...data.mastery_update };
+      if (auth?.currentUser?.uid) {
+        await setDoc(doc(db, "users", auth.currentUser.uid), {
+          mastery: userProfile.mastery
+        }, { merge: true });
+      }
+    }
+
+    try { localStorage.setItem("sunny.userProfile", JSON.stringify(userProfile)); } catch {}
+  } catch (e) {
+    console.warn("[assessment] markAssessmentDone failed:", e);
+  }
+}
+// ==== PATCH[MERGE_MEMORY_AND_PROGRESS] START ====
+// CHANGE: Merge memory/progress from backend replies and persist.
+// WHY: Track progress & preferences; keep sessions smarter over time.
+
+async function mergeMemoryAndProgressFromResponse(data){
+  try {
+    if (!data) return;
+
+    // Lightweight memory: summary/goals/prefs
+    if (data.memory_update && typeof data.memory_update === "object") {
+      const mu = data.memory_update;
+      userProfile = userProfile || {};
+      if (typeof mu.memory_summary === "string" && mu.memory_summary.trim()) {
+        userProfile.memory_summary = mu.memory_summary.trim();
+      }
+      if (Array.isArray(mu.goals_add) && mu.goals_add.length) {
+        const existing = Array.isArray(userProfile.goals) ? userProfile.goals : [];
+        userProfile.goals = Array.from(new Set([...existing, ...mu.goals_add]));
+      }
+      if (mu.prefs && typeof mu.prefs === "object") {
+        userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
+      }
+    }
+
+    // Mastery updates per topic
+    if (data.mastery_update && typeof data.mastery_update === "object") {
+      userProfile = userProfile || {};
+      userProfile.mastery = { ...(userProfile.mastery || {}), ...data.mastery_update };
+    }
+
+    // Assessment completion signal
+    if (data.assessment_done) {
+      await markAssessmentDone(data);
+    }
+
+    // Persist to Firestore if signed in
+    if (auth?.currentUser?.uid) {
+      await setDoc(doc(db, "users", auth.currentUser.uid), {
+        memory_summary: userProfile?.memory_summary || "",
+        goals: Array.isArray(userProfile?.goals) ? userProfile.goals : [],
+        prefs: userProfile?.prefs || {},
+        mastery: userProfile?.mastery || {}
+      }, { merge: true });
+    }
+
+    // Local backup for signed-out continuity
+    try { localStorage.setItem("sunny.userProfile", JSON.stringify(userProfile)); } catch {}
+  } catch (e) {
+    console.warn("[progress] mergeMemoryAndProgressFromResponse failed:", e);
+  }
+}
+// ==== PATCH[MERGE_MEMORY_AND_PROGRESS] END ====
 // otherwise provide a small fallback and publish it once.
 (function () {
   if (typeof window.looksLikeEcho === "function") {
@@ -4077,99 +4944,158 @@ async function speakInChunks(text) {
   if (typeof window.looksAliveEcho !== "function") window.looksAliveEcho = looksLikeEcho;
 })();
 
-// ==== PATCH[CHAT_TURN_SYNC] START ====
 async function chatTurn(userText){
-  // user took a turn -> unpin and no longer awaiting
   boardPinned = false;
+  // ==== PATCH[CHATTURN_SPEECH_ANSWER_SHORTCIRCUIT] START ====
+// If the utterance is a direct answer to the current board, handle locally and skip /chat.
+try {
+  const txt = (userText || "").trim();
+  if (txt && window.__EXPECT__ && maybeAnswerFromText(txt)) {
+    // maybeAnswerFromText dispatched the board event already; keep UI stable.
+    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Ready");
+    return;
+  }
+} catch {}
+// ==== PATCH[CHATTURN_SPEECH_ANSWER_SHORTCIRCUIT] END ====
   try { if (userText) setAwaitingResponse(false); } catch {}
   nudgesSent = 0;
-
+  try {
+  if (maybeAnswerFromText(userText)) {
+    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
+    return; // handled via board event; do NOT call /chat
+  }
+} catch {}
   try {
     setStatus("Thinking…");
+    const data  = await callChat({ user_text: userText, include_seed: false });
+    // ==== PATCH[CALL_MERGE_PROGRESS_CHAT] START ====
+    try { await mergeMemoryAndProgressFromResponse?.(data); } catch {}
+    // ==== PATCH[CALL_MERGE_PROGRESS_CHAT] END ====
+    updateModelLabel(data);
 
-    const data = await callChat({ user_text: userText, include_seed: false });
+    const reply  = ((data && (data.reply ?? data.text)) || "").trim();
+    const phase  = data?.phase || (data?.board ? "teach" : "talk");
+    const intent = data?.intent || (data?.board ? "teach" : "chat");
+    const expect = data?.expect || null;     // e.g., { type:"number", topic:"addition-to-5" }
+    const board  = data?.board || null;
+    applyExpect?.(expect);
 
-    // Merge memory updates (unchanged)
-    if (data && data.memory_update) {
-      const mu = data.memory_update;
-      if (mu.memory_summary) userProfile.memory_summary = mu.memory_summary;
-      if (mu.goals_add && mu.goals_add.length) {
-        const existing = new Set((userProfile.goals || []).map(String));
-        mu.goals_add.forEach(g => existing.add(String(g)));
-        userProfile.goals = Array.from(existing).slice(0, 12);
-      }
-      if (mu.prefs) userProfile.prefs = { ...(userProfile.prefs || {}), ...mu.prefs };
-      try {
-        const uid = auth.currentUser?.uid;
-        if (uid) {
-          await setDoc(doc(db, "users", uid), {
-            memory_summary: userProfile.memory_summary || "",
-            goals: userProfile.goals || [],
-            prefs: userProfile.prefs || {},
-            lastMemoryUpdatedAt: Date.now()
-          }, { merge: true });
-        }
-      } catch (e) { console.warn("Memory save failed (will try again next time):", e); }
-    }
-
-    // Coach reply
-    const reply = ((data && (data.reply ?? data.text)) || "").trim();
     if (modelEl) modelEl.textContent = `Model: ${data?.model_used || data?.model || "?"}`;
 
-    // If coach asked a question, mark "awaiting"
     try {
-      const asked = /\?\s*$/.test(reply);
-      if (asked) setAwaitingResponse(true);
+      const asked = /\?\s*$/.test(reply) ||
+                    /\b(your turn|can you|try this|answer this|what is|how many)\b/i.test(reply);
+      if (asked || expect) {
+        setAwaitingResponse(true);
+        if (isChild() && studyMode) childFlow.awaiting = true;
+      }
     } catch {}
 
-    // ---------- Study Board updates ----------
-    let didBoard = false;
-
-    try {
-      // 1) JSON board wins
-      if (data?.board) {
-        didBoard = !!renderBoardFromJSON(data.board);
-      }
-
-      // 2) If no JSON, consider text-driven update cautiously
-      if (!didBoard) {
-        const wantsNew = (typeof wantsNewBoardFromReply === "function")
-          ? wantsNewBoardFromReply(reply)
-          : /\b(draw|show|steps?|board|diagram|quiz|lesson|practice)\b/i.test(reply) || /```|\\\(|\\\[|\$/.test(reply);
-        if (shouldUpdateBoard(userText, reply) && wantsNew) {
-          renderBoardFromText(reply);
-          didBoard = true;
-        }
-      }
-
-      if (didBoard) {
-        boardPinned = true;
-        markBoardUpdate();               // start dwell window
-        try { positionInkOverBoard?.(); } catch {}
-      }
-    } catch (e) {
-      console.warn("[chatTurn] board render failed:", e);
-    }
-
-    // ---------- Coach bubble + TTS ----------
+    // 1) Bubble FIRST
     if (reply) {
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
       try { onCoachReplyForKid?.(reply); } catch {}
-      if (voiceEnabled) {
-        await speakInChunks(reply);
-        startSilenceTimer();
+
+      // 2) Start TTS but DON'T await (lets visuals update immediately)
+      // ==== PATCH[CHAT_ORDER_ENFORCE] START ====
+      // CHANGE: Defer starting TTS until after Study Board render.
+      // WHY: Enforce bubble → board → TTS per v5.3 (prevents audio-first jank).
+      const __pendingTTS = () => { try {
+        if (voiceEnabled) speakInChunks(reply).then(() => startSilenceTimer());
+      } catch {} };
+      // ==== PATCH[CHAT_ORDER_ENFORCE] END ====
+
+      // 3) THEN render the Study Board (JSON wins)
+      // ==== PATCH[BOARD_RENDER_SINGLE_SOURCE] START ====
+      // CHANGE: Make Study Board visuals match Sunny's narration by prioritizing JSON.
+      // WHY: Prevent mismatches between board content and GPT reply text.
+      let didBoard = false;
+
+      try {
+        if (board) {
+          // Always trust explicit board JSON
+          didBoard = !!renderBoardFromJSON(board);
+        } else {
+          // Only reconcile if GPT clearly wants a board
+          const wantsNew =
+            (typeof wantsNewBoardFromReply === "function")
+              ? wantsNewBoardFromReply(reply)
+              : /\b(draw|show|steps?|board|diagram|quiz|lesson|practice)\b/i.test(reply) ||
+                /```|\\\(|\\\[|\$/.test(reply);
+
+          if (wantsNew && shouldUpdateBoard(userText, reply)) {
+            const prior = (typeof window.__BOARD_STATE__ === "object") ? window.__BOARD_STATE__ : null;
+            const recon = (typeof reconcileStudyBoardFromCoach === "function")
+              ? reconcileStudyBoardFromCoach(reply, prior)
+              : null;
+
+            if (recon) {
+              didBoard = !!renderBoardFromJSON(recon);
+            }
+          }
+        }
+
+        if (didBoard) {
+          boardPinned = true;
+          markBoardUpdate();
+          try { positionInkOverBoard?.(); } catch {}
+          try { ensureEmojiOverlayIfMissing?.(reply); } catch {}
+        }
+      } catch (e) {
+        console.warn("[chatTurn] board render failed:", e);
+      }
+      // ==== PATCH[BOARD_RENDER_SINGLE_SOURCE] END ====
+      // ==== PATCH[SHOW_EXPLAIN_BOARD_FALLBACK] START ====
+// If Sunny promised to "show how" but no board came, synthesize a tiny steps board.
+try {
+  const wantsExplain = /\b(let me show|i'?ll show|here'?s how|để mình chỉ|mình sẽ chỉ)\b/i.test(reply);
+  const noBoardProvided = !board && !didBoard;
+  if (wantsExplain && noBoardProvided) {
+    const prior = (typeof window.__BOARD_STATE__ === "object") ? window.__BOARD_STATE__ : null;
+    const add = _extractAdditionFromBoard(prior);
+    if (add) {
+      const explainBoard = _buildAdditionStepsBoard(add);
+      if (explainBoard && typeof renderBoardFromJSON === "function") {
+        if (renderBoardFromJSON(explainBoard)) {
+          didBoard = true;
+          boardPinned = true;
+          markBoardUpdate?.();
+          try { positionInkOverBoard?.(); } catch {}
+        }
       }
     }
-
+  }
+} catch (e) {
+  console.warn("[chatTurn] explain fallback failed:", e);
+}
+// ==== PATCH[SHOW_EXPLAIN_BOARD_FALLBACK] END ====
+      // Play TTS after board render (still inside the `if (reply)` block)
+      try { __pendingTTS(); } catch {}
+    } // <-- ✅ close the if (reply) block
+    try {
+  if (!window.__EXPECT__) {
+    const b = board || (typeof window.__BOARD_STATE__ === "object" ? window.__BOARD_STATE__ : null);
+    if (b && typeof b === "object") {
+      const kind = String(b.kind || "").toLowerCase();
+      const meta = b.meta || {};
+      if (kind === "quiz" && Array.isArray(b.items) && b.items.length) {
+        const choices = b.items.map(it => it?.label ?? it?.text ?? it?.id);
+        window.applyExpect?.({ type: "choice", topic: meta.topic || null, choices });
+      } else if (/(number|ten[_ ]?frame|icons|count)/.test(kind)) {
+        // Common counting/number prompts → treat as numeric answer
+        window.applyExpect?.({ type: "number", topic: meta.topic || null });
+      }
+    }
+  }
+} catch {}
     setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
   } catch (e) {
     console.error("chatTurn failed", e);
     setStatus("Ready");
   }
 }
-// ==== PATCH[CHAT_TURN_SYNC] END ====
 /* ============================================================
    B19. SpeechRecognition (robust lifecycle + interpreter mode)
    ============================================================ */
@@ -4462,7 +5388,6 @@ nudgesSent = 0;   // reset proactive-nudge budget after a user answer
 // ==== PATCH[SR_FINAL_CLEAR_AWAITING] END ====
 await chatTurn(txt);
   };
-
   recognizer.onerror = (e) => {
     const err = e?.error || "";
     srRunning  = false;
@@ -4564,7 +5489,7 @@ if (typeof window.initLessonSession !== "function") {
     } catch {}
   };
 }
-async function startFlow(){
+async function startFlow() {
   if (listening) return;
 
   // Reset session state
@@ -4592,40 +5517,98 @@ async function startFlow(){
     ensureSRStart(0);             // start listening immediately
     console.debug("[startFlow] audio & SR primed");
 
-    // Seed turn
+    // ===== Seed turn from backend =====
     const seed  = await callChat({ include_seed: true });
-    const reply = (seed.reply ?? seed.text ?? "").trim();
-    modelEl.textContent = `Model: ${seed.model_used || seed.model || "?"}`;
+
+    // ---- unpack new envelope fields safely ----
+    const reply  = ((seed && (seed.reply ?? seed.text)) || "").trim();
+    const phase  = seed?.phase || (seed?.board ? "teach" : "talk");
+    const intent = seed?.intent || (seed?.board ? "teach" : "chat");
+    const expect = seed?.expect || null;     // e.g., { type: "number", topic: "addition-to-5" }
+    const board  = seed?.board || null;
+    updateModelLabel(seed); 
+    try { await mergeMemoryAndProgressFromResponse?.(seed); } catch {}
+    try { applyExpect?.(expect); } catch {}
+
+    if (modelEl) modelEl.textContent = `Model: ${seed?.model_used || seed?.model || "?"}`;
     console.groupCollapsed("[seed]");
-    console.log("model", seed.model_used || seed.model || "?");
-    console.log("reply", reply);
-    console.log("board?", !!seed.board && (seed.board.kind || Object.keys(seed.board||{})));
+    console.log("model", seed?.model_used || seed?.model || "?");
+    console.log("phase/intent", phase, intent, "expect:", expect);
+    console.log("board?", !!board && (board.kind || Object.keys(board||{})));
     console.groupEnd();
 
     if (reply) {
+      // 1) Chat bubble first (driver)
       appendBubble("coach", reply);
       history.push({ sender: "coach", text: reply });
       lastCoach = reply;
 
-      const didJSON = !!(seed.board && renderBoardFromJSON(seed.board));
-      if (!didJSON && studyMode) renderBoardFromText(reply);
-      boardPinned = didJSON || studyMode;
+      // If coach asked a question or we have an explicit expectation, mark awaiting
+      try {
+        const asked = /\?\s*$/.test(reply) ||
+                      /\b(your turn|can you|try this|answer this|what is|how many)\b/i.test(reply);
+        if (asked || expect) {
+          setAwaitingResponse(true);
+          if (isChild() && studyMode) childFlow.awaiting = true;
+        }
+      } catch {}
 
+      // 2) Start TTS but DO NOT await — lets visuals render immediately after
       cancelSpeech();
       if (voiceEnabled) {
-        await speakInChunks(reply);
-        startSilenceTimer();
+        speakInChunks(reply).then(() => {
+          startSilenceTimer();
+          setStatus(`Listening… (${currentLang})`);
+        });
+      } else {
+        setStatus("Voice off");
       }
 
+      // 3) Then render the Study Board (JSON wins; no premature text board)
+      let didBoard = false;
+      try {
+        if (board) {
+          didBoard = !!renderBoardFromJSON(board);
+          } else {
+    // First try: reconcile from coach narration (e.g., "add 3 more")
+    const prior = (typeof window.__BOARD_STATE__ === "object") ? window.__BOARD_STATE__ : null;
+    const recon = reconcileStudyBoardFromCoach?.(reply, prior) || null;
+    if (recon && shouldUpdateBoard("", reply)) {
+      didBoard = !!renderBoardFromJSON(recon);
+    } else {
+      // Fallback: seed text → board only when clearly lesson-like
+      const wantsNew = (typeof wantsNewBoardFromReply === "function")
+        ? wantsNewBoardFromReply(reply)
+        : /\b(draw|show|steps?|board|diagram|quiz|lesson|practice)\b/i.test(reply) || /```|\\\(|\\\[|\$/.test(reply);
+      if (shouldUpdateBoard("", reply) && wantsNew) {
+        renderBoardFromText(reply);
+        didBoard = true;
+      }
+    }
+  }
+
+        if (didBoard) {
+          boardPinned = true;
+          markBoardUpdate();               // start dwell window (prevents flicker)
+          try { positionInkOverBoard?.(); } catch {}
+  // ==== PATCH[BOARD_EMOJI_OVERLAY_HOOK_SEED] START ====
+          try { ensureEmojiOverlayIfMissing?.(reply); } catch {}
+  // ==== PATCH[BOARD_EMOJI_OVERLAY_HOOK_SEED] END ====
+        }
+      } catch (e) {
+        console.warn("[startFlow] board render failed:", e);
+      }
+
+      // Auto-continue small gate prompts for kids in Study mode
       if (isChild() && studyMode && isGatekeepingPrompt(reply)) {
         console.debug("[startFlow] auto-continue gate in child study mode");
         setTimeout(autoContinueGate, 1200);
       }
     } else {
       appendBubble("coach", "I had trouble starting. Try again?");
+      setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
     }
 
-    setStatus(voiceEnabled ? `Listening… (${currentLang})` : "Voice off");
     if (voiceEnabled) ensureSRStart(20);
     console.info("[startFlow] ready", { listening, voiceEnabled, lang: currentLang });
 
@@ -4778,7 +5761,31 @@ signupBtn  && (signupBtn.style.display  = "inline-flex");
 /* ============================================
    B23. Mobile UI injections & DOM ready wiring
    ============================================ */
+// ==== PATCH[BOARD_NONBLOCKING_SR] START ====
+// CHANGE: Ensure Study Board interactions never block SR; quickly resume mic.
+// WHY: Allow answering on the board while the app keeps listening.
 
+function wireBoardNonBlockingSR(){
+  const board = document.getElementById("studyBoard");
+  if (!board || board.dataset.srWired === "1") return;
+  board.dataset.srWired = "1";
+
+  const resume = () => {
+    try {
+      if (listening && voiceEnabled) ensureSRStart(20);
+    } catch {}
+  };
+
+  ["pointerdown","pointerup","click","focusin","input"].forEach(evt=>{
+    board.addEventListener(evt, resume, { passive:true });
+  });
+  board.addEventListener("touchend", () => setTimeout(resume, 60), { passive:true });
+}
+
+document.addEventListener("DOMContentLoaded", wireBoardNonBlockingSR);
+(new MutationObserver(wireBoardNonBlockingSR))
+  .observe(document.documentElement || document.body, { childList:true, subtree:true });
+// ==== PATCH[BOARD_NONBLOCKING_SR] END ====
 // ======= MOBILE UI INJECTIONS (icons toolbar + mode popover + chat row layout) =======
 function injectMobileUIOnce(){
   if (!MOBILE_MQ.matches) return;
@@ -4938,38 +5945,67 @@ if (window.__SUNNY_WIRED__) {
 }
 // ==== PATCH[AWAITING_STATE] START ====
 // Small global "awaiting answer" flag used to pause auto-nudges and auto-continue.
-(function () {
+ (function () {
   if (typeof window.__SUNNY_AWAITING__ !== "boolean") window.__SUNNY_AWAITING__ = false;
-  if (typeof window.isAwaitingResponse !== "function") {
-    window.isAwaitingResponse = function () {
-      try { return !!window.__SUNNY_AWAITING__; } catch (_) { return false; }
-    };
+  let __awaitingSetAt = 0;
+  const AWAITING_TTL_MS = 90_000; // 90s safety
+
+   if (typeof window.isAwaitingResponse !== "function") {
+     window.isAwaitingResponse = function () {
+       try { return !!window.__SUNNY_AWAITING__; } catch (_) { return false; }
+     };
+   }
+   if (typeof window.setAwaitingResponse !== "function") {
+     window.setAwaitingResponse = function (v) {
+      try { 
+        window.__SUNNY_AWAITING__ = !!v; 
+        if (v) {
+          __awaitingSetAt = Date.now();
+          lastUserAction  = Date.now();     // prevent idle pause while we wait
+          clearSilenceTimer?.();            // no proactive nudges while awaiting
+        } else {
+          __awaitingSetAt = 0;
+          startSilenceTimer?.();            // resume gentle nudges afterwards
+        }
+      } catch (_) {}
+     };
+   }
+
+  // Watchdog: clear stale awaiting so the system can recover if something glitched
+  if (!window.__AWAITING_WATCHDOG__) {
+    window.__AWAITING_WATCHDOG__ = setInterval(() => {
+      if (!window.isAwaitingResponse()) return;
+      if (__awaitingSetAt && (Date.now() - __awaitingSetAt) > AWAITING_TTL_MS) {
+        window.setAwaitingResponse(false);
+      }
+    }, 5000);
   }
-  if (typeof window.setAwaitingResponse !== "function") {
-    window.setAwaitingResponse = function (v) {
-      try { window.__SUNNY_AWAITING__ = !!v; } catch (_) {}
-    };
-  }
-})();
-// ==== PATCH[AWAITING_STATE] END ====
+ })();
+
 // DOM ready
+// --- Safe global helpers/defaults (prevent ReferenceError) ---
+if (typeof window.$ !== "function") { window.$ = (id) => document.getElementById(id); }
+
+// Do NOT redeclare if your app already has let/const bindings elsewhere.
+// These only set window fallbacks without creating new bindings.
+if (typeof window !== "undefined" && typeof window.AUDIO_DEBUG === "undefined") {
+  window.AUDIO_DEBUG = false;
+}
+if (typeof window !== "undefined" && typeof window.ECHO_WINDOW_MS === "undefined") {
+  window.ECHO_WINDOW_MS = 650;
+}
 /* ==== PATCH[AUTH_WIRING] START ==== */
+
 function ensureAuthButtonWiring(){
-  const map = [
-    ["loginBtn",  () => startLoginFlow?.()],
-    ["signupBtn", () => startSignupFlow?.()]
-  ];
-  for (const [id, fn] of map) {
+  ["loginBtn","signupBtn"].forEach(id => {
     const el = document.getElementById(id);
-    if (!el || el.dataset.wired === "1") continue;
-    el.dataset.wired = "1";
-    el.addEventListener("click", (ev) => {
-      ev.preventDefault();
+    if (!el || el.dataset.warmed === "1") return;
+    el.dataset.warmed = "1";
+    el.addEventListener("click", () => {
       try { warmupIOSAudio?.(); } catch {}
       try { warmupMicOnce?.(); } catch {}
-      fn?.();
-    });
-  }
+    }, { once:true });
+  });
 }
 document.addEventListener("DOMContentLoaded", ensureAuthButtonWiring);
 (new MutationObserver(() => ensureAuthButtonWiring()))
@@ -5337,7 +6373,6 @@ if (!document.getElementById("asrHUD")) {
 MOBILE_MQ.addEventListener?.("change", ()=>{
   if (MOBILE_MQ.matches) injectMobileUIOnce();
 });
-
 
 /* ==================
    B24. Final status

@@ -1,0 +1,10 @@
+# 2) Stage and commit the change
+git add static/ server/ templates/
+git commit -m "study board works better with minor issue with registering response and shape rendering out of bound"
+
+# 3) (Optional) Tag this exact state for easy rollback
+#git tag -a v-echo-guard-$(date +%Y%m%d-%H%M) -m "Echo guard drop-in saved"
+
+# 4) Push (if this repo has a remote)
+#git push && git push --tags
+# ==== PATCH[SAVE_GIT] END ====
