@@ -2284,6 +2284,113 @@ function setASRHUD(s) {
   asrHUD.textContent = s || "";
 }
 
+// ==== PATCH[FN.duckTTS] START ====
+// Softly duck/restore TTS volume to reduce self-echo (desktop only).
+function duckTTS(active) {
+  try {
+    if (IS_IOS) return; // iOS stays half-duplex
+    // WebAudio path: use a GainNode if you have one; else fallback to <audio>.volume
+    if (window.__ttsGainNode && typeof window.__ttsGainNode.gain?.setTargetAtTime === "function") {
+      const ctx = window.__audioCtx;
+      const g = window.__ttsGainNode.gain;
+      const target = active ? 0.35 : 1.0;
+      const t = ctx?.currentTime || 0;
+      g.setTargetAtTime(target, t, 0.03);
+    } else if (window.audioEl) {
+      window.audioEl.volume = active ? 0.35 : 1.0;
+    }
+  } catch {}
+}
+// ==== PATCH[FN.duckTTS] END ====
+// ==== PATCH[BUGFIX.ducking_uses_local_interim] START ====
+// Desktop: softly duck TTS while *interims* flow (never cancel on interims)
+(function DUCKING_SAFE() {
+  if (IS_IOS) return; // iOS stays half-duplex
+  const ttsActive = talking || (audioEl && !audioEl.paused);
+
+  // Guard against builds where interimTxt isn't in scope
+  let interimStr = "";
+  try {
+    interimStr = (typeof interimTxt === "string" ? interimTxt : "");
+  } catch {}
+  interimStr = (interimStr || "").trim();
+
+  if (!window.__duckTimer) window.__duckTimer = null;
+
+  if (ttsActive && interimStr) {
+    duckTTS(true);
+    clearTimeout(window.__duckTimer);
+    window.__duckTimer = setTimeout(() => duckTTS(false), 450);
+  } else if (!ttsActive) {
+    duckTTS(false);
+    clearTimeout(window.__duckTimer);
+    window.__duckTimer = null;
+  }
+})();
+// ==== PATCH[BUGFIX.ducking_uses_local_interim] END ====
+
+// 2) CANCEL TTS ONLY ON FINAL RESULTS (desktop), never on interims
+// ==== PATCH[FN.realStartSR.desktop_final_only_cancel] START ====
+// DESKTOP: cancel TTS only on clear human FINALs; auto "polite mode" if echo causes early finals.
+(function FINAL_ONLY_CANCEL() {
+  if (IS_IOS) return;                      // half-duplex on iOS
+  const now = Date.now();
+
+  // 0) Temporary polite mode: skip desktop cancel entirely while active
+  if (window.__politeDesktopUntil && now < window.__politeDesktopUntil) return;
+
+  const ttsActive = talking || (audioEl && !audioEl.paused);
+  if (!ttsActive) return;
+
+  const maybeFinal = (txt || "").trim();
+  if (!maybeFinal) return;
+
+  const sinceTTSStart = now - (ttsStartedAt || 0);
+  const sinceChunk    = now - (window.__ttsChunkBeganAt || 0);
+
+  // 1) Echo checks (overall + current chunk)
+  const echoChunk   = looksLikeEcho(maybeFinal, window.__ttsCurrentPiece || "");
+  const echoOverall = looksLikeEcho(maybeFinal, lastCoach || "");
+
+  // 1a) If this looks like echo AND it's early in TTS, count it toward polite mode
+  if ((echoChunk || echoOverall) && sinceTTSStart < 1800) {
+    if (!window.__echoEarlyFinals) window.__echoEarlyFinals = [];
+    // keep a short sliding window of timestamps (10s)
+    window.__echoEarlyFinals = window.__echoEarlyFinals.filter(t => now - t < 10000);
+    window.__echoEarlyFinals.push(now);
+
+    // If we saw 2+ early echo finals within 10s, enable polite mode for 2 minutes
+    if (window.__echoEarlyFinals.length >= 2) {
+      window.__politeDesktopUntil = now + 120000; // 2 min
+      if (AUDIO_DEBUG) console.log("[duplex] enabling polite mode (desktop) for 120s");
+      window.__echoEarlyFinals = [];
+    }
+    return; // do NOT cancel on echo
+  }
+
+  // 2) Require human-ish content: 3+ letters (any script) OR 2+ digits OR ≥3 tokens
+  const tokens = maybeFinal.split(/\s+/).filter(Boolean);
+  const hasLetters = /\p{L}{3,}/u.test(maybeFinal);
+  const hasNumbers = /\p{N}{2,}/u.test(maybeFinal);
+  const likelyHuman = hasLetters || hasNumbers || tokens.length >= 3;
+  if (!likelyHuman) return;
+
+  // 3) Safety windows: not right at TTS start; not right after a new chunk begins
+  if (sinceTTSStart < 1800) return;
+  if (sinceChunk    < 350)  return;
+
+  // 4) OK → cancel current TTS and prevent queued chunks from resuming
+  window.__ttsPreemptFlag = true;
+  try { cancelSpeech && cancelSpeech(); } catch {}
+  duckTTS(false);                    // restore volume immediately
+  window.ttsEndedAt = now;
+
+  // success path: reset echo counter so we don't enter polite mode unnecessarily
+  window.__echoEarlyFinals = [];
+})();
+// ==== PATCH[FN.realStartSR.desktop_final_only_cancel] END ====
+// ==== PATCH[FN.realStartSR.desktop_duplex_final_only] END ====
+
 // ==== PATCH[FN.looksLikeEcho] START ====
 // Strong, multilingual echo check: diacritic-strip, token overlap, Dice bigrams, substring.
 function looksLikeEcho(a, b) {
@@ -2495,8 +2602,195 @@ function realStartSR(){
     }
   };
 
-  // ==== ROBUST onresult (finals from any slot; interim HUD) ====
-  recognizer.onresult = async (ev) => {
+recognizer.onresult = async (ev) => {
+  let finalTxt = "";
+  let interimTxt = "";
+
+  // Aggregate results
+  for (let i = ev.resultIndex; i < ev.results.length; i++) {
+    const r = ev.results[i];
+    const alt = (r[0]?.transcript || "");
+    if (r.isFinal) finalTxt += (finalTxt ? " " : "") + alt;
+    else interimTxt = alt;
+  }
+
+  // ----------------------------
+  // A) DESKTOP: SOFT DUCKING on interims (no cancel here)
+  // ----------------------------
+  (function DUCKING() {
+    if (IS_IOS) return; // iOS stays half-duplex
+    const ttsActive = talking || (audioEl && !audioEl.paused);
+    const interim = (interimTxt || "").trim();
+
+    if (!window.__duckTimer) window.__duckTimer = null;
+
+    if (ttsActive && interim) {
+      duckTTS(true); // gently lower TTS volume while user noise/speech comes in
+      clearTimeout(window.__duckTimer);
+      window.__duckTimer = setTimeout(() => duckTTS(false), 450); // restore after 450ms silence
+    } else if (!ttsActive) {
+      duckTTS(false); // make sure volume is back when TTS is off
+      clearTimeout(window.__duckTimer);
+      window.__duckTimer = null;
+    }
+  })();
+
+  // ----------------------------
+  // B) INTERIM PATH (no TTS cancel here)
+  // ----------------------------
+  if (!finalTxt) {
+    const interim = (interimTxt || "").trim();
+    setASRHUD(interim);
+
+    // Counting fast-path (kept): accept short interim digits across EN/ES/VI/JA/KO/ZH
+    try {
+      const normalized = normalizeDigitsForCounting(interim, lastCoach);
+      if (
+        normalized &&
+        normalized !== interim &&
+        /^\d(?:\s+\d){0,5}$/.test(normalized) &&
+        !recognizer._fastCountOnce
+      ) {
+        recognizer._fastCountOnce = true;
+        setASRHUD("");
+        const txt = normalized;
+
+        const speakingNow = talking || (audioEl && !audioEl.paused);
+        lastUserAction = Date.now();
+        nudgesSent = 0;
+        setStatus("Heard you…");
+
+        // iOS duplex gate still holds; desktop just continues
+        if (USE_WEB_AUDIO_TTS && talking) { cycleSRSoon(60); return; }
+
+        const ref = ttsEndedAt || ttsStartedAt;
+        const withinEchoWindow = (Date.now() - ref) < ECHO_WINDOW_MS;
+        if (!IS_IOS && speakingNow && withinEchoWindow && looksLikeEcho(txt, lastCoach)) {
+          if (AUDIO_DEBUG) console.log("[SR] dropped echo during TTS window");
+          cycleSRSoon(40);
+          return;
+        }
+        if (looksLikeEcho(txt, lastCoach)) {
+          if (AUDIO_DEBUG) console.log("[SR] dropped self-echo:", txt);
+          srLastHeardAt = performance.now();
+          cycleSRSoon(40);
+          return;
+        }
+
+        boardPinned = false;
+        appendBubble("you", txt);
+        history.push({ sender: "you", text: txt });
+
+        if (interpreterMode) {
+          cycleSRSoon(40);
+          await sendInterpreterChunk(txt, /*isFinal=*/true);
+          return;
+        }
+        cycleSRSoon(40);
+        await chatTurn(txt);
+        return;
+      }
+    } catch {}
+    return; // keep waiting for a final
+  }
+
+  // ----------------------------
+  // C) FINAL PATH (only here may we cancel TTS on desktop)
+  // ----------------------------
+  setASRHUD("");
+  recognizer._gotFinalThisTurn = true;
+
+  const txt = finalTxt.trim();
+  const speakingNow = talking || (audioEl && !audioEl.paused);
+  lastUserAction = Date.now();
+  nudgesSent = 0;
+  if (!txt) { cycleSRSoon(40); return; }
+  setStatus("Heard you…");
+
+  // DESKTOP: final-only cancel (ignore Sunny’s own words)
+  (function FINAL_ONLY_CANCEL() {
+    if (IS_IOS) return;                // half-duplex on iOS
+    const ttsActive = speakingNow;
+    if (!ttsActive) return;
+
+    const maybeFinal = txt;
+    const now = Date.now();
+    const sinceTTSStart = now - (ttsStartedAt || 0);
+    const sinceChunk    = now - (window.__ttsChunkBeganAt || 0);
+
+    // Don’t cancel on echo (match against current chunk and whole reply)
+    const echoChunk   = looksLikeEcho(maybeFinal, window.__ttsCurrentPiece || "");
+    const echoOverall = looksLikeEcho(maybeFinal, lastCoach || "");
+    if (echoChunk || echoOverall) return;
+
+    // Require "likely human": 3+ letters (any script) OR 2+ digits OR >=3 tokens
+    const tokens = maybeFinal.split(/\s+/).filter(Boolean);
+    const hasLetters = /\p{L}{3,}/u.test(maybeFinal);
+    const hasNumbers = /\p{N}{2,}/u.test(maybeFinal);
+    const likelyHuman = hasLetters || hasNumbers || tokens.length >= 3;
+
+    // Safety windows: not right at TTS start, not right after new chunk begins
+    if (!likelyHuman) return;
+    if (sinceTTSStart < 1800) return;
+    if (sinceChunk    < 350)  return;
+
+    // OK: user clearly spoke → preempt TTS
+    window.__ttsPreemptFlag = true;     // keep queued chunks from resuming
+    try { cancelSpeech && cancelSpeech(); } catch {}
+    duckTTS(false);                      // restore volume immediately
+    window.ttsEndedAt = now;
+  })();
+
+  // iOS duplex gate (unchanged): if TTS is active, recycle SR and wait
+  if (USE_WEB_AUDIO_TTS && talking) { cycleSRSoon(60); return; }
+
+  const ref = ttsEndedAt || ttsStartedAt;
+  const withinEchoWindow = (Date.now() - ref) < ECHO_WINDOW_MS;
+  if (!IS_IOS && speakingNow && withinEchoWindow && looksLikeEcho(txt, lastCoach)) {
+    if (AUDIO_DEBUG) console.log("[SR] dropped echo during TTS window");
+    cycleSRSoon(40);
+    return;
+  }
+
+  // Language auto-switch (EN/ES/VI/JA/KO/ZH)
+  if (detectVietnamese(txt) && currentLang !== "vi-VN") {
+    currentLang = "vi-VN"; try { recognizer.abort(); } catch {}; return;
+  } else if (/[\uAC00-\uD7AF]/.test(txt) && currentLang !== "ko-KR") {
+    currentLang = "ko-KR"; try { recognizer.abort(); } catch {}; return;
+  } else if (/[\u3040-\u30FF]/.test(txt) && currentLang !== "ja-JP") {
+    currentLang = "ja-JP"; try { recognizer.abort(); } catch {}; return;
+  } else if (/[\u3400-\u9FFF]/.test(txt) && !/[\u3040-\u30FF]/.test(txt) && currentLang !== "zh-CN") {
+    currentLang = "zh-CN"; try { recognizer.abort(); } catch {}; return;
+  } else if ((/[áéíóúñÁÉÍÓÚÑ]/.test(txt) || /\b(hola|gracias|por favor|buen[oa]s?)\b/i.test(txt)) && currentLang !== "es-ES") {
+    currentLang = "es-ES"; try { recognizer.abort(); } catch {}; return;
+  } else if (!/[^\x00-\x7F]/.test(txt) && currentLang !== "en-US") {
+    currentLang = "en-US"; try { recognizer.abort(); } catch {}; return;
+  }
+
+  // Always-on echo guard (kept)
+  if (looksLikeEcho(txt, lastCoach)) {
+    if (AUDIO_DEBUG) console.log("[SR] dropped self-echo:", txt);
+    srLastHeardAt = performance.now();
+    cycleSRSoon(40);
+    return;
+  }
+
+  // Commit final
+  boardPinned = false;
+  appendBubble("you", txt);
+  history.push({ sender: "you", text: txt });
+
+  if (interpreterMode) {
+    cycleSRSoon(40);
+    await sendInterpreterChunk(txt, /*isFinal=*/true);
+    return;
+  }
+  cycleSRSoon(40);
+  await chatTurn(txt);
+};
+
+  recognizer.onerror = (e) => {
+   recognizer.onresult = async (ev) => {
     let finalTxt = "";
     let interimTxt = "";
 
@@ -2506,65 +2800,6 @@ function realStartSR(){
       if (r.isFinal) finalTxt += (finalTxt ? " " : "") + alt;
       else interimTxt = alt;
     }
-
-// ==== PATCH[FN.realStartSR.desktop_duplex_gate] START ====
-// Place inside recognizer.onresult, replacing your previous desktop duplex cancel block.
-if (!IS_IOS && (talking || (audioEl && !audioEl.paused))) {
-  const interim = (interimTxt || "").trim();
-  if (interim) {
-    const now = Date.now();
-    const sinceStart = now - (ttsStartedAt || 0);
-    const sinceChunk = now - (window.__ttsChunkBeganAt || 0);
-
-    // Treat as echo if it matches current chunk OR the overall lastCoach
-    const echoishOverall = looksLikeEcho(interim, lastCoach);
-    const echoishChunk   = looksLikeEcho(interim, window.__ttsCurrentPiece || "");
-
-    // initialize hysteresis
-    if (!window.__duplexGate) window.__duplexGate = { score: 0, lastInterimAt: 0, lastCancelAt: 0, firstSeqAt: 0 };
-    const g = window.__duplexGate;
-
-    // If clearly echo-ish or within the "new chunk squelch window", decay and skip
-    if (echoishOverall || echoishChunk || sinceChunk < 350) {
-      // decay score so echo doesn't accidentally trigger later
-      g.score = Math.max(0, g.score * 0.5 - 0.25);
-    } else {
-      // time decay
-      const dt = now - (g.lastInterimAt || 0);
-      if (dt > 600) g.score *= 0.5;
-      g.lastInterimAt = now;
-      if (!g.firstSeqAt) g.firstSeqAt = now;
-
-      // features for "likely user speech"
-      const tokenCount = interim.split(/\s+/).filter(Boolean).length;
-      const hasLetters = /\p{L}{3,}/u.test(interim);   // 3+ letters in any script
-      const hasNumbers = /\p{N}{2,}/u.test(interim);   // 2+ digits (short answers)
-
-      // score increments
-      let incr = 0.25;
-      if (tokenCount >= 3 || hasLetters) incr = 1.2;
-      else if (hasNumbers) incr = 0.6;
-      g.score += incr;
-
-      const sinceLastCancel = now - (g.lastCancelAt || 0);
-      const seqDur          = now - (g.firstSeqAt || now);
-
-      // Cancel only when:
-      // - past initial TTS ramp (>= 2200ms),
-      // - we’ve observed sustained speech (score >= 3.0 AND sequence >= 400ms),
-      // - not throttled (>= 3000ms since last cancel)
-      if (sinceStart > 2200 && g.score >= 3.0 && seqDur >= 400 && sinceLastCancel > 3000) {
-        window.__ttsPreemptFlag = true;      // prevent queued chunks from restarting
-        try { cancelSpeech && cancelSpeech(); } catch {}
-        window.ttsEndedAt = now;
-        g.lastCancelAt = now;
-        g.score = 0;
-        g.firstSeqAt = 0;
-      }
-    }
-  }
-}
-// ==== PATCH[FN.realStartSR.desktop_duplex_gate] END ====
 
     // Fast-path interim acceptance for counting (all langs)
     if (!finalTxt) {
@@ -2663,10 +2898,7 @@ if (!IS_IOS && (talking || (audioEl && !audioEl.paused))) {
     }
     cycleSRSoon(40);
     await chatTurn(txt);
-  };
-
-  recognizer.onerror = (e) => {
-    const err = e?.error || "";
+  };   const err = e?.error || "";
     srRunning  = false;
     srStarting = false;
 
