@@ -40,16 +40,11 @@ OUTPUT: Use the RESPONSE TEMPLATE REQUIRED.
 # =========================
 # Standard & third-party
 # =========================
-from fastapi import Request
-import urllib.request
-from uuid import uuid4
-from collections import defaultdict
-import time
-import os
 import re
 import json
 import base64
-import mimetypes
+import mimetypes, tempfile, os, traceback
+from typing import Union
 from io import BytesIO
 from pathlib import Path
 from dotenv import load_dotenv
@@ -60,7 +55,6 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 import httpx
-from typing import Dict, Any, Optional, List, Tuple
 
 try:
     from PyPDF2 import PdfReader
@@ -81,16 +75,14 @@ import asyncio
 # Bootstrap / Config
 # =========================
 load_dotenv()
-
+# ==== PATCH[MODELS_AND_ENV] START ====
 PRIMARY_MODEL    = os.getenv("PRIMARY_MODEL", "gpt-4o")
 FALLBACK_MODEL   = os.getenv("FALLBACK_MODEL", "gpt-4o-mini")
 TTS_MODEL        = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")
 TTS_VOICE        = os.getenv("TTS_VOICE", "alloy")
 TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
 CORS_ALLOWED     = os.getenv("ALLOWED_ORIGINS", "*").split(",")
-_SENTENCE_SPLIT  = re.compile(r"(?<=[.!?])\s+")
-_LAST_PROMPT_CACHE: dict[str, Tuple[float, str, int]] = {}
-_DEDUP_WINDOW_SEC = 8  # suppress repeats within this window
+
 MAX_IMAGE_MB = int(os.getenv("MAX_IMAGE_MB", "6"))
 MAX_PDF_MB   = int(os.getenv("MAX_PDF_MB", "12"))
 
@@ -98,29 +90,9 @@ BASE_DIR     = Path(__file__).resolve().parents[1]
 STATIC_DIR   = BASE_DIR / "static"
 TEMPLATE_DIR = BASE_DIR / "templates"
 INDEX_FILE   = TEMPLATE_DIR / "index.html"
-
+# ==== PATCH[MODELS_AND_ENV] END ====
 print(f"[boot] INDEX_FILE: {INDEX_FILE} exists={INDEX_FILE.exists()}")
 print(f"[boot] STATIC_DIR: {STATIC_DIR} exists={STATIC_DIR.exists()}")
-BOARD_SEQ = defaultdict(int)   # session_id -> last seq
-
-# ==== PATCH[SEQ_SESSION] START ====
-def _safe_sid(body: dict, request: Request) -> str:
-    """Pick a stable session id: prefer body['sid']; else a short hash of UA+ip."""
-    sid = (body.get("sid") or "").strip()
-    if sid:
-        return sid
-    try:
-        ip = request.client.host if request and request.client else "na"
-    except Exception:
-        ip = "na"
-    ua = (request.headers.get("user-agent") or "na")[:60]
-    base = f"{ip}|{ua}"
-    return str(abs(hash(base)))  # stable enough for short sessions
-# ==== PATCH[SEQ_SESSION] END ====
-
-def next_board_seq(session_id: str) -> int:
-    BOARD_SEQ[session_id] += 1
-    return BOARD_SEQ[session_id]
 
 # =========================
 # App (single instance)
@@ -147,357 +119,6 @@ oai = OpenAI(timeout=30.0)
 
 BOARD_TAG_OPEN  = "<STUDY_BOARD>"
 BOARD_TAG_CLOSE = "</STUDY_BOARD>"
-_NUM_WORDS_0_20 = {
-    0:"zero",1:"one",2:"two",3:"three",4:"four",5:"five",6:"six",7:"seven",8:"eight",9:"nine",
-    10:"ten",11:"eleven",12:"twelve",13:"thirteen",14:"fourteen",15:"fifteen",16:"sixteen",
-    17:"seventeen",18:"eighteen",19:"nineteen",20:"twenty"
-}
-
-def _to_words(n: int) -> str:
-    try:
-        if n in _NUM_WORDS_0_20: return _NUM_WORDS_0_20[n]
-        return str(n)
-    except:  # noqa: E722
-        return str(n)
-
-def _first_name(name: str) -> str:
-    try:
-        tok = (name or "Friend").strip().split()[0]
-        return re.sub(r"[^\w\-']", "", tok)
-    except:
-        return "Friend"
-
-def harmonize_reply_with_board(
-    spoken_text: str,
-    board: Optional[Dict[str, Any]],
-    lang: str = "en-US",
-    name: str = "Friend",
-    age: int = 18,
-) -> str:
-    """
-    Make narration instructive and age-appropriate while keeping it consistent with board visuals.
-    """
-    try:
-        if not isinstance(board, dict):
-            return spoken_text
-
-        kind   = board.get("kind")
-        title  = (board.get("title") or "").strip()
-        prompt = (board.get("prompt") or "").strip()
-        meta   = board.get("meta") or {}
-
-        # If the board already carries a prompt, prefer it verbatim (short).
-        if prompt:
-            return prompt[:240]
-
-        child_mode = (age <= 7)
-        first = _first_name(name)
-
-        # Try to detect an equation from title/question/spec/meta
-        eq_src = " ".join([
-            title,
-            str(board.get("question") or ""),
-            str(meta.get("equation") or ""),
-        ])
-        m = re.search(r"\b(\d+)\s*([+\-×x*/])\s*(\d+)", eq_src)
-        if m:
-            a, op, b = int(m.group(1)), m.group(2), int(m.group(3))
-            if op in {"+",}:
-                if lang.startswith("vi"):
-                    return f"Kiểm tra nhanh nhé, {first}. {a} cộng {b} bằng mấy?"[:240]
-                if child_mode:
-                    return f"Let's do a quick math test, {first}. What is {_to_words(a)} plus {_to_words(b)} equal to?"[:240]
-                return f"Quick check, {first}: what is {a} + {b}?"[:240]
-            # You can expand for other ops later (−, ×, ÷)
-        
-        # Icons/tenframe → counting prompt (don’t give away the answer)
-        if kind in ("icons", "tenframe"):
-            if lang.startswith("vi"):
-                base = title or "Cùng đếm nhé."
-                return f"{base} {first}, có bao nhiêu tất cả?"[:240]
-            if child_mode:
-                base = title or "Let's count together."
-                return f"{base} {first}, how many in total?"[:240]
-            base = title or "Let's count."
-            return f"{base} How many are there in total?"[:240]
-
-        # Quiz → at least echo a friendly action
-        if kind == "quiz":
-            if title:
-                return (title if not child_mode else f"{first}, {title} Tap your answer.")[:240]
-            return ("Tap the correct answer." if child_mode else "Choose the correct answer.")[:240]
-
-        # Charts/code/media → lead with title if available
-        if title:
-            return (f"{title} " + spoken_text).strip()[:240]
-
-        return spoken_text
-    except Exception:
-        return spoken_text
-
-# ==== PATCH[BOARD_EXPECTED_COMPUTE] START ====
-def _grade_selection(target_id: Optional[str], items: Optional[List[Dict[str, Any]]]) -> Optional[bool]:
-    """If any item has correct:true, grade by id; else None (no grading info)."""
-    if not items or target_id is None:
-        return None
-    correct_ids = {x.get("id") for x in items if x.get("correct") is True}
-    if not correct_ids:
-        return None
-    return target_id in correct_ids
-def _expected_from_board_state(b: dict | None) -> Optional[float]:
-    """Derive the expected numeric answer from common board kinds."""
-    try:
-        if not isinstance(b, dict):
-            return None
-        k = (b.get("kind") or "").lower()
-        # Counting/ten-frame styles
-        if k in ("icons", "count", "ten_frame", "tenframe"):
-            c1 = int(b.get("count") or 0)
-            c2 = int(b.get("second_count") or 0)
-            return c1 + c2
-        # Number line: use the last 'to' in path, or fall back to parsing question
-        if k == "number_line":
-            spec = b.get("spec") or {}
-            path = spec.get("path") or []
-            if isinstance(path, list) and path:
-                to = path[-1].get("to")
-                if isinstance(to, (int, float)):
-                    return float(to)
-        # Fallback: parse question "a op b"
-        q = b.get("question") or (b.get("spec") or {}).get("question") or (b.get("title") or "")
-        m = _NUM_INLINE.search(str(q))
-        if m:
-            a = int(m.group(1)); op = {"x":"×","*":"×","/":"÷"}.get(m.group(2), m.group(2)); b2 = int(m.group(3))
-            res = _math_result(op, a, b2)
-            if isinstance(res, (int, float)):
-                return float(res)
-    except Exception:
-        pass
-    return None
-# ==== PATCH[BOARD_EXPECTED_COMPUTE] END ====
-
-def _next_prompt_after_grade(is_correct: Optional[bool]) -> str:
-    if is_correct is True:
-        return "Nice work! Ready for the next one?"
-    if is_correct is False:
-        return "Close—try again or pick another."
-    return "Got it. Continue when you’re ready."
-# ==== PATCH[BOARD_EVENT_HANDLE_ANSWER] START ====
-def process_board_event(
-    event: Dict[str, Any],
-    last_board: Optional[Dict[str, Any]] = None,
-    user_profile: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    """
-    Server-side processor for Study Board interactions.
-    Accepts client board_event (select/submit/next/replay/draw/erase/input/answer),
-    uses last_board/items for grading when possible, and returns a concise reply.
-    """
-    evt_type     = (event or {}).get("type")
-    target_id    = (event or {}).get("target_id")
-    client_state = (event or {}).get("board_state") or {}
-    board_kind   = (client_state.get("kind") or (last_board or {}).get("kind") or "quiz")
-    items        = client_state.get("items") or (last_board or {}).get("items") or []
-
-    reply = "Noted."
-    mastery_update = None
-    memory_update = None
-    assessment_done = False
-    new_board = None
-
-    # ---- local helpers (scoped; avoid global duplicates) --------------------
-    def _expected_from_state(b: dict | None) -> Optional[float]:
-        """Derive the expected numeric answer from common board kinds."""
-        try:
-            if not isinstance(b, dict):
-                return None
-            k = (b.get("kind") or "").lower()
-            # Counting boards
-            if k in ("icons", "count", "ten_frame", "tenframe"):
-                c1 = int(b.get("count") or 0)
-                c2 = int(b.get("second_count") or 0)
-                return float(c1 + c2)
-            # Number line: last hop target
-            if k == "number_line":
-                spec = b.get("spec") or {}
-                path = spec.get("path") or []
-                if isinstance(path, list) and path:
-                    to = path[-1].get("to")
-                    if isinstance(to, (int, float)):
-                        return float(to)
-            # Fallback: parse “a op b” in question/title
-            q = b.get("question") or (b.get("spec") or {}).get("question") or (b.get("title") or "")
-            m = _NUM_INLINE.search(str(q))
-            if m:
-                a = int(m.group(1))
-                op = {"x":"×","*":"×","/":"÷"}.get(m.group(2), m.group(2))
-                b2 = int(m.group(3))
-                res = _math_result(op, a, b2)
-                if isinstance(res, (int, float)):
-                    return float(res)
-        except Exception:
-            pass
-        return None
-
-    # ------------------------------------------------------------------------
-
-    if evt_type == "select":
-        graded = _grade_selection(target_id, items)
-        reply = _next_prompt_after_grade(graded)
-
-        if graded is True:
-            mastery_update = {"practice.recent": {"score": 1.0, "last": "correct"}}
-        elif graded is False:
-            mastery_update = {"practice.recent": {"score": 0.0, "last": "incorrect"}}
-
-        if items:
-            new_items = [{**it, "selected": (it.get("id") == target_id)} for it in items]
-            new_board = {
-                "kind": board_kind,
-                "title": (last_board or {}).get("title") or "Practice",
-                "icon": (last_board or {}).get("icon") or client_state.get("icon") or "🍎",
-                "count": client_state.get("count") or (last_board or {}).get("count") or 0,
-                "items": new_items,
-                "prompt": (last_board or {}).get("prompt") or "Tap submit when ready.",
-                "actions": (last_board or {}).get("actions") or [
-                    {"id": "submit", "type": "submit"},
-                    {"id": "next", "type": "next"},
-                ],
-                "meta": (last_board or {}).get("meta") or {},
-            }
-
-    # NEW: verbal/speech answer support (numbers, choice labels, indexes)
-    elif evt_type == "answer":
-        val = event.get("value")
-        idx = event.get("index")
-        bstate = client_state if client_state else (last_board or {})
-        k = (bstate.get("kind") or "quiz").lower()
-        items = bstate.get("items") or []
-
-        graded: Optional[bool] = None
-
-        if k == "quiz" and items:
-            # Try index first (1-based coming from speech → we already normalized to 0-based client-side when present)
-            sel_id = None
-            if isinstance(idx, int) and 0 <= idx < len(items):
-                sel_id = items[idx].get("id")
-            else:
-                sval = str(val).strip()
-                for it in items:
-                    label = str(it.get("label") or it.get("text") or it.get("id") or "")
-                    if sval and (sval == label or sval == str(it.get("id"))):
-                        sel_id = it.get("id")
-                        break
-            graded = _grade_selection(sel_id, items)
-
-            # Reflect selection so the child sees what was chosen.
-            if items:
-                new_items = [{**it, "selected": (it.get("id") == sel_id)} for it in items]
-                new_board = {
-                    "kind": k,
-                    "title": bstate.get("title") or "Practice",
-                    "icon": bstate.get("icon") or "🍎",
-                    "count": bstate.get("count") or 0,
-                    "items": new_items,
-                    "prompt": bstate.get("prompt") or "Tap submit when ready.",
-                    "actions": [{"id": "submit", "type": "submit"}, {"id": "next", "type": "next"}],
-                    "meta": bstate.get("meta") or {},
-                }
-
-        else:
-            # Numeric answer (counting / number-line / parsed equation)
-            try:
-                ans = float(str(val).replace(",", "."))
-            except Exception:
-                ans = None
-            exp = _expected_from_state(bstate)
-            if ans is not None and exp is not None:
-                graded = abs(ans - float(exp)) < 1e-9
-
-            if graded is False:
-                # Build a tiny explainer and keep the learner on this item (no auto-next).
-                steps = []
-                if k in ("icons", "count", "ten_frame", "tenframe"):
-                    c1 = int(bstate.get("count") or 0)
-                    c2 = int(bstate.get("second_count") or 0)
-                    steps = [f"Count the apples: {c1} + {c2} = {c1 + c2}",
-                             "Say the total out loud or tap the correct number."]
-                elif k == "number_line" and exp is not None:
-                    steps = ["Start at the first number.",
-                             f"Jump along the hops to the end: total is {int(exp) if float(exp).is_integer() else exp}"]
-                elif exp is not None:
-                    steps = [f"Compute step by step → {exp}"]
-
-                new_board = {
-                    "kind": "lesson",
-                    "title": "Let’s solve it together",
-                    "items": [{"kind": "steps", "data": {"items": steps}}],
-                    "actions": [{"id": "next", "type": "next"}],
-                    "meta": {"explain_for": k},
-                }
-
-        if graded is True:
-            reply = "Correct! Ready for the next one?"
-            mastery_update = {"practice.recent": {"score": 1.0, "last": "correct"}}
-        elif graded is False:
-            reply = "Not quite—watch the steps, then try again."
-            mastery_update = {"practice.recent": {"score": 0.0, "last": "incorrect"}}
-        else:
-            reply = "Got it."
-
-    elif evt_type == "submit":
-        selected = [x for x in items if x.get("selected")]
-        selected_id = selected[0].get("id") if selected else target_id
-        graded = _grade_selection(selected_id, items)
-
-        if graded is True:
-            reply = "Correct! Let’s keep going."
-            mastery_update = {"practice.recent": {"score": 1.0, "last": "correct"}}
-        elif graded is False:
-            reply = "Not quite—look again and try another choice."
-            mastery_update = {"practice.recent": {"score": 0.0, "last": "incorrect"}}
-        else:
-            reply = "Submitted. Let’s continue."
-
-    elif evt_type == "next":
-        reply = "Here’s the next one."
-        # Example follow-up board (kids math)
-        new_board = {
-            "kind": "quiz",
-            "title": "Add the apples",
-            "icon": "🍎",
-            "count": 3,
-            "prompt": "Tap the correct total.",
-            "items": [
-                {"id": "3", "label": "3"},
-                {"id": "5", "label": "5", "correct": True},
-                {"id": "6", "label": "6"},
-            ],
-            "actions": [
-                {"id": "select", "type": "select", "targets": ["3", "5", "6"]},
-                {"id": "submit", "type": "submit"},
-            ],
-            "meta": {"topic": "math.addition.to5", "age_hint": "child"},
-        }
-
-    elif evt_type == "replay":
-        reply = "Replaying this step."
-
-    elif evt_type in ("draw", "erase", "input"):
-        reply = "Thanks—got your update."
-
-    else:
-        reply = "Okay."
-
-    return {
-        "reply": clamp4(reply),
-        "board": new_board,
-        "mastery_update": mastery_update,
-        "memory_update": memory_update,
-        "assessment_done": assessment_done,
-        "model_used": f"{PRIMARY_MODEL} (board-event)",
-    }
-# ==== PATCH[BOARD_EVENT_HANDLE_ANSWER] END ====
 
 def _find_json_object(s: str) -> str | None:
     """
@@ -546,320 +167,42 @@ def extract_board_from_text(raw: str) -> tuple[str, dict | None]:
     # strip the whole tag block from the text
     text_wo = (raw[:m.start()] + raw[m.end():]).strip()
     return text_wo, board
-# ==== PATCH[BOARD_GUIDANCE_STRICT_ALIGN] START ====
+
 def board_guidance(age: int) -> str:
     header = (
         "When StudyMode or TutorMode is ON, after your short reply you MUST also output a STUDY BOARD JSON "
-        "between <STUDY_BOARD> and </STUDY_BOARD> (no backticks, no commentary inside). "
-        f"Audience is around age {age}. Be concrete, visual, and friendly.\n"
-        "Use ONE of these top-level kinds, or wrap multiple sections in kind:'lesson'.\n"
+        "between <STUDY_BOARD> and </STUDY_BOARD> (no extra commentary inside). "
+        f"Audience is a child around age {age}; be concrete, visual, and friendly.\n"
+        "Schema (only include fields you need):\n"
     )
     schema = (
         "{\n"
-        '  "kind": "lesson | code | diagram | steps | quiz | number_line | ten_frame | shapes | spelling | formula | list",\n'
+        '  "kind": "spelling | math_steps | number_line | ten_frame | phonics | shapes | formula | science_diagram | poem | image_prompt | list",\n'
         '  "title": "short label",\n'
-        '  "items": [ {"kind":"steps","data":{"items":["Step 1","Step 2"]}}, {"kind":"quiz","data":{"question":"?","choices":["A","B","C"],"answerIndex":1,"rationale":"Why"}} ],\n'
-        '  "data": {\n'
-        '    "language": "python", "code": "print(\\"hello\\")", "highlights": ["Key point 1","Key point 2"],\n'
-        '    "wave": {"signal": [ {"name":"clk","wave":"p...."} ], "config": {"hscale":2}},\n'
-        '    "mermaid": "flowchart LR; A-->B; B-->C;",\n'
-        '    "items": ["First","Next","Then"],\n'
-        '    "question":"2+3=?", "choices":["4","5","6"], "answerIndex":1, "rationale":"2 plus 3 is 5.",\n'
-        '    "min":0, "max":10, "tick":1, "path":[{"from":2,"to":5,"label":"+3"}],\n'
-        '    "count":7, "second_count":3,\n'
-        '    "shapes":[{"type":"circle","cx":0.5,"cy":0.5,"r":0.35}],\n'
-        '    "word":"CAT", "letters":["C","A","T"],\n'
-        '    "latex":"a^2+b^2=c^2"\n'
+        '  "items": [string],            // optional: bullets (e.g., steps or syllables)\n'
+        '  "data": {                     // type-specific details\n'
+        '    // spelling\n'
+        '    "word": "cat", "letters": ["c","a","t"], "big": [" C  ", "A A", " T "],\n'
+        '    // math_steps\n'
+        '    "steps": ["Start at 5","Hop back 2: 4, 3","We land on 3"], "method": "counting_back",\n'
+        '    // number_line\n'
+        '    "min": 0, "max": 10, "tick": 1, "path": [{"from":5,"to":3,"label":"2 hops back"}],\n'
+        '    // ten_frame\n'
+        '    "count": 3, "second_count": 0,\n'
+        '    // shapes / scene (normalized 0..1 coords; use for ANY diagram/drawing)\n'
+        '    "shapes":[{"type":"circle","cx":0.5,"cy":0.5,"r":0.4},{"type":"text","x":0.5,"y":0.1,"text":"Title"}],\n'
+        '    // formula\n'
+        '    "latex": "5-2=3",\n'
+        '    // science_diagram\n'
+        '    "labels":[{"label":"Leaf","x":0.62,"y":0.2}], "notes":"Plants need sun, water, air."\n'
         "  }\n"
         "}\n"
-        "Rules:\n"
-        "- Keep JSON concise (200–800 chars). No Markdown fences.\n"
-        "- Prefer kid-friendly visuals for young children (number lines, ten-frames, big letters, simple diagrams).\n"
-        "- If multiple sections help, use kind:'lesson' and put each section as an item (steps, quiz, number_line, code, diagram…).\n"
-        "- **CRITICAL:** The STUDY BOARD must *exactly* reflect the final example or question in your reply.\n"
-        "  If you say 'Now try 5 + 1', the board MUST show 5 + 1 (not 3 + 3 or any other numbers).\n"
-        "- When you end with 'Your turn:' or a question, the board MUST show the *same* problem the child should solve.\n"
-        "Examples:\n"
-        "<STUDY_BOARD>{\"title\":\"Dijkstra in Python\",\"kind\":\"code\",\"data\":{\"language\":\"python\",\"code\":\"import heapq\\n# ...\",\"highlights\":[\"Use a min-heap\",\"O(E log V)\"]}}</STUDY_BOARD>\n"
-        "<STUDY_BOARD>{\"title\":\"HTTP Request Flow\",\"kind\":\"diagram\",\"data\":{\"mermaid\":\"sequenceDiagram\\nC->>S: GET /\\nS-->>C: 200 OK\"}}</STUDY_BOARD>\n"
-        "<STUDY_BOARD>{\"title\":\"Subtraction with Regrouping\",\"kind\":\"lesson\",\"items\":[{\"kind\":\"steps\",\"data\":{\"items\":[\"Line up\",\"Borrow if needed\",\"Subtract\"]}},{\"kind\":\"quiz\",\"data\":{\"question\":\"42−19?\",\"choices\":[\"13\",\"21\",\"23\",\"31\"],\"answerIndex\":2,\"rationale\":\"Borrow: 12−9=3; 3−1=2 → 23.\"}},{\"kind\":\"number_line\",\"data\":{\"min\":0,\"max\":50,\"tick\":5,\"path\":[{\"from\":19,\"to\":42,\"label\":\"+23\"}]}}]}</STUDY_BOARD>"
+        "Keep JSON concise (200–600 chars). Prefer number lines, ten-frames, blocks, or big letters for ages 5–7. "
+        "Example for 5−2: "
+        "<STUDY_BOARD>{\"kind\":\"math_steps\",\"title\":\"5 − 2\",\"data\":{\"steps\":[\"Start at 5\",\"Hop back 2: 4, 3\",\"We land on 3\"],\"method\":\"counting_back\"},"
+        "\"number_line\":{\"min\":0,\"max\":10,\"tick\":1,\"path\":[{\"from\":5,\"to\":3,\"label\":\"2 hops back\"}]}}</STUDY_BOARD>"
     )
     return header + schema
-# ==== PATCH[BOARD_GUIDANCE_STRICT_ALIGN] END ====
-# ==== PATCH[GENERIC_TASK_REGISTRY] START ====
-# Order: the first extractor that recognizes a task wins.
-_TASK_EXTRACTORS = []
-def register_extractor(fn):
-    _TASK_EXTRACTORS.append(fn)
-    return fn
-
-# ---------- Utilities shared by extractors ----------
-_NUM_INLINE = re.compile(r'(\d+)\s*([+\-×x*/÷])\s*(\d+)', re.I)
-_WORD_BOLD  = re.compile(r'\*\*([A-Za-z]{2,})\*\*')
-_WORD_SPELL = re.compile(r'\bspell(?:ing)?\s+(?:the\s+word\s+)?([A-Za-z]{2,})\b', re.I)
-_LATEX_FENCE = re.compile(r'(\${1,2})(.+?)\1|\\\((.+?)\\\)|\\\[(.+?)\\\]', re.S)
-
-def _math_result(op:str, a:int, b:int):
-    try:
-        if op == "+": return a + b
-        if op == "-": return a - b
-        if op == "×": return a * b
-        if op == "÷": return a // b if b != 0 else 0
-    except Exception:
-        return None
-    return None
-
-def _nice_axis(lo:int, hi:int):
-    lo2 = min(0, lo)
-    hi2 = max(hi, 10)
-    if hi2 - lo2 < 5:
-        hi2 = lo2 + 5
-    return lo2, hi2
-
-def make_sig(task: dict | None) -> str | None:
-    if not task: return None
-    t = task.get("type")
-    if t == "math":
-        return f"math:{task['op']}:{task['spoken_order'][0]},{task['spoken_order'][1]}"
-    if t == "spelling":
-        return f"spelling:{task['word']}"
-    if t == "algebra_linear":
-        a,b,c,v = task["a"], task["b"], task["c"], task["var"]
-        return f"alg1:{a}{v}+{b}={c}"
-    if t == "formula":
-        return f"formula:{task.get('latex','')[:40]}"
-    return None
-
-# ---------- Extractor 1: arithmetic (+ − × ÷) ----------
-@register_extractor
-def _extract_arithmetic(reply: str):
-    t = (reply or "").lower()
-
-    # Inline operators: "3 + 1", "4×2", "8 ÷ 2"
-    m = _NUM_INLINE.search(t)
-    if m:
-        a, op, b = m.groups()
-        op = {"x":"×","*":"×","/":"÷"}.get(op, op)
-        return {"type":"math","op":op,"a":int(a),"b":int(b),"spoken_order":[int(a),int(b)]}
-
-    # "add 3 and 1", "plus 3 and 1"
-    m = re.search(r'\b(add|plus|sum of)\s+(\d+)\s+(?:and|to)\s+(\d+)\b', t)
-    if m:
-        a, b = m.group(2), m.group(3)
-        return {"type":"math","op":"+","a":int(a),"b":int(b),"spoken_order":[int(a),int(b)]}
-
-    # "subtract 2 from 5" → 5 − 2 (order as spoken)
-    m = re.search(r'\b(subtract|minus|take away)\s+(\d+)\s+from\s+(\d+)\b', t)
-    if m:
-        b, a = m.group(2), m.group(3)
-        return {"type":"math","op":"-","a":int(a),"b":int(b),"spoken_order":[int(a),int(b)]}
-
-    # "multiply 3 by 4", "times 3 and 4"
-    m = re.search(r'\b(multiply|times)\s+(\d+)\s+(?:and|by)\s+(\d+)\b', t)
-    if m:
-        a, b = m.group(2), m.group(3)
-        return {"type":"math","op":"×","a":int(a),"b":int(b),"spoken_order":[int(a),int(b)]}
-
-    # "divide 8 by 2"
-    m = re.search(r'\b(divide)\s+(\d+)\s+by\s+(\d+)\b', t)
-    if m:
-        a, b = m.group(2), m.group(3)
-        return {"type":"math","op":"÷","a":int(a),"b":int(b),"spoken_order":[int(a),int(b)]}
-
-    return None
-
-# ---------- Extractor 2: spelling ----------
-@register_extractor
-def _extract_spelling(reply: str):
-    m = _WORD_BOLD.search(reply or "")
-    if m:
-        return {"type":"spelling","word": m.group(1).upper()}
-    m = _WORD_SPELL.search(reply or "")
-    if m:
-        return {"type":"spelling","word": m.group(1).upper()}
-    return None
-
-# ---------- Extractor 3: simple linear equation (HS-friendly) ----------
-@register_extractor
-def _extract_linear_equation(reply: str):
-    t = (reply or "").replace("−","-")
-    # "Solve for x: 2x + 3 = 7"
-    m = re.search(r'\bsolve\s+for\s+([a-z])\s*[:\-]?\s*([\- +0-9a-z*]+?)=\s*([\- +0-9]+)\b', t, re.I)
-    if not m:
-        return None
-    var = m.group(1)
-    left = m.group(2).replace(" ", "")
-    right = m.group(3).replace(" ", "")
-
-    # Parse very common "ax+b" (a,b integers; '*' optional)
-    mm = re.match(r'([\-]?\d+)\*?'+re.escape(var)+r'([\-+]\d+)?$', left)
-    if not mm:
-        return None
-    a = int(mm.group(1))
-    b = int(mm.group(2) or 0)
-    try:
-        c = int(right)
-    except Exception:
-        return None
-    return {"type":"algebra_linear","var":var,"a":a,"b":b,"c":c}
-
-# ---------- Extractor 4: raw LaTeX/formula detection ----------
-@register_extractor
-def _extract_formula(reply: str):
-    m = _LATEX_FENCE.search(reply or "")
-    if not m:
-        return None
-    latex = next((g for g in m.groups() if g), "").strip()
-    if not latex:
-        return None
-    return {"type":"formula","latex":latex}
-
-# ---------- Synthesizers ----------
-def synthesize_board_from_task(task: dict, age_hint:int = 10) -> dict:
-    t = task.get("type")
-    if t == "math":
-        a,b,op = task["a"], task["b"], task["op"]
-        res = _math_result(op,a,b)
-        qa = f"What is {a} {op} {b}?"
-        lo, hi = _nice_axis(min(a, res if res is not None else a), max(a, res if res is not None else a))
-        path = []
-        if res is not None and op in ["+","-"]:
-            path = [{"from": a, "to": res, "label": f"{'+' if op=='+' else '-'}{abs(b)}"}]
-        board = {"kind":"number_line",
-                 "title":"Simple Addition" if op=="+" else "Simple Subtraction" if op=="-" else "Number Line",
-                 "spec":{"min":lo,"max":hi,"tick":1,"path":path},
-                 "question": qa}
-        sig = make_sig(task)
-        if sig: board["sig"] = sig
-        return board
-
-    if t == "spelling":
-        w = task["word"]
-        return {"kind":"spelling","title":f"Let’s Spell: {w}",
-                "spec":{"word":w,"letters":list(w),"animate":True},
-                "sig": make_sig(task)}
-
-    if t == "algebra_linear":
-        a,b,c,v = task["a"],task["b"],task["c"],task["var"]
-        # Steps are generic & age-agnostic
-        steps = [
-            f"Start with: {a}{v} {'+' if b>=0 else ''}{b} = {c}",
-            f"Subtract {'+' if b>=0 else ''}{b} from both sides → {a}{v} = {c - b}",
-            f"Divide both sides by {a} → {v} = {(c - b)/a}"
-        ]
-        return {"kind":"lesson","title":f"Solve for {v}",
-                "items":[
-                    {"kind":"formula","data":{"latex":f"{a}{v}+{b}={c}"}},
-                    {"kind":"steps","data":{"items": steps}},
-                    {"kind":"quiz","data":{"question":f"Solve for {v}: {a}{v}+{b}={c}",
-                                          "choices":[], "answerIndex":0}}
-                ],
-                "sig": make_sig(task)}
-
-    if t == "formula":
-        return {"kind":"formula","title":"Formula",
-                "data":{"latex": task["latex"]},
-                "sig": make_sig(task)}
-
-    return {"kind":"lesson","title":"Activity","items":[]}
-
-def parse_task(reply: str) -> dict | None:
-    for fn in _TASK_EXTRACTORS:
-        try:
-            task = fn(reply)
-            if task: return task
-        except Exception:
-            continue
-    return None
-
-def align_board_to_reply(reply: str, board: dict | None, age_hint:int=10) -> tuple[dict | None, str | None]:
-    """Generic aligner: synthesize or minimally edit to match the spoken task exactly."""
-    task = parse_task(reply)
-    sig  = make_sig(task) if task else None
-    if not task:
-        return board, sig
-
-    # No board? Synthesize
-    if not isinstance(board, dict):
-        return synthesize_board_from_task(task, age_hint), sig
-
-    t = task.get("type")
-    if t == "math":
-        a,b,op = task["a"],task["b"],task["op"]
-        res = _math_result(op,a,b)
-        qa = f"What is {a} {op} {b}?"
-        # Put/overwrite 'question'
-        if "question" in board:
-            board["question"] = qa
-        else:
-            (board.setdefault("spec", {}))["question"] = qa
-        # If number line, update path & axis to start at first spoken operand
-        if "number_line" in (board.get("kind") or ""):
-            spec = board.setdefault("spec", {})
-            if res is not None and op in ["+","-"]:
-                spec["path"] = [{"from": a, "to": res, "label": f"{'+' if op=='+' else '-'}{abs(b)}"}]
-                lo, hi = _nice_axis(min(a,res), max(a,res))
-                spec.setdefault("tick", 1)
-                spec["min"], spec["max"] = lo, hi
-        board["sig"] = sig
-
-    elif t == "spelling":
-        w = task["word"]
-        if "spelling" in (board.get("kind") or ""):
-            spec = board.setdefault("spec", {})
-            spec["word"] = w
-            spec.setdefault("letters", list(w))
-            spec.setdefault("animate", True)
-        else:
-            # Convert minimally
-            board.clear()
-            board.update(synthesize_board_from_task(task, age_hint))
-        board["sig"] = sig
-
-    elif t == "algebra_linear":
-        # If existing board isn't a lesson/formula, replace with a minimal lesson
-        k = (board.get("kind") or "").lower()
-        if k not in ("lesson","formula"):
-            board.clear()
-            board.update(synthesize_board_from_task(task, age_hint))
-        else:
-            # Overwrite with synthesized content to ensure exactness
-            board.clear()
-            board.update(synthesize_board_from_task(task, age_hint))
-        board["sig"] = sig
-
-    elif t == "formula":
-        k = (board.get("kind") or "").lower()
-        if k != "formula":
-            board.clear()
-        board.update(synthesize_board_from_task(task, age_hint))
-        board["sig"] = sig
-
-    return board, sig
-# ==== PATCH[GENERIC_TASK_REGISTRY] END ====
-
-def detect_board_intents(text: str) -> dict:
-    """Lightweight keyword flags to bias the STUDY_BOARD kind."""
-    t = (text or "").lower()
-
-    lang_terms = [
-        "python","javascript","typescript","node","c++","cpp","c#","csharp","java","go","golang",
-        "rust","swift","kotlin","ruby","php","html","css","sql","bash","shell","powershell","r",
-        "matlab","verilog","systemverilog","vhdl","assembly","asm","scala","haskell","elixir"
-    ]
-    wants_code = any(kw in t for kw in lang_terms) or any(kw in t for kw in ["code","function","class","snippet"])
-
-    # Digital protocol / timing vibes
-    wave_terms = ["waveform","timing","clock","protocol","spi","i2c","uart","i²c","posedge","negedge","miso","mosi","sclk","sck","chip select","cs"]
-    wants_wave = any(kw in t for kw in wave_terms)
-
-    diagram_terms = ["diagram","flowchart","sequence diagram","state machine","mermaid","uml","class diagram","activity diagram","timeline","erd","architecture"]
-    wants_diagram = any(kw in t for kw in diagram_terms)
-
-    quiz_terms = ["quiz","test me","check me","your turn","practice question","quick check","multiple choice"]
-    wants_quiz = any(kw in t for kw in quiz_terms)
-
-    return {"code": wants_code, "wave": wants_wave, "diagram": wants_diagram, "quiz": wants_quiz}
 
 # --- Image MIME normalization + optional transcode ---
 ALLOWED_IMAGE_MIMES = {"image/png", "image/jpeg", "image/webp", "image/gif"}
@@ -900,43 +243,77 @@ def transcode_to_supported_if_needed(data: bytes, mime: str) -> tuple[bytes, str
             return out.getvalue(), "image/jpeg"
     except Exception:
         return data, mime
-# ==== PATCH[CHAT_ENVELOPE_EXTRAS_HELPERS] START ====
-def _board_has_question(board: dict | None) -> bool:
-    if not isinstance(board, dict):
-        return False
-    # Common places we store a question
+    
+# HEALTH HELPERS (markers only additions; no external side effects)
+async def _health_ping_openai(timeout_s: float = 3.0):
+    """
+    Lightweight OpenAI connectivity check without creating a new client.
+    Uses HTTP GET /v1/models to avoid duplicate client logic.
+    Returns (ok: bool, detail: str).
+    """
+    key = os.getenv("OPENAI_API_KEY")
+    if not key:
+        return False, "missing_api_key"
     try:
-        d = board.get("data") or {}
-        if isinstance(d, dict) and d.get("question"):
-            return True
-        items = board.get("items") or []
-        for it in items:
-            if isinstance(it, dict) and it.get("kind") == "quiz":
-                dd = it.get("data") or {}
-                if dd.get("question"):
-                    return True
-    except Exception:
-        pass
-    return False
-# ==== PATCH[CHAT_ENVELOPE_EXTRAS_HELPERS] END ====
+        import httpx  # imported locally to avoid global import churn
+        headers = {"Authorization": f"Bearer {key}"}
+        async with httpx.AsyncClient(timeout=timeout_s) as ax:
+            r = await ax.get("https://api.openai.com/v1/models", headers=headers)
+        if r.status_code < 300:
+            return True, "ok"
+        return False, f"http_{r.status_code}"
+    except Exception as e:
+        return False, f"err:{type(e).__name__}"
 
+async def _health_ping_egress(url: str = "https://example.com", timeout_s: float = 2.5):
+    """
+    Basic outbound reachability check via HEAD to a stable URL.
+    Returns (ok: bool, detail: str).
+    """
+    try:
+        import httpx
+        async with httpx.AsyncClient(timeout=timeout_s, follow_redirects=True) as ax:
+            r = await ax.head(url)
+        if r.status_code < 400:
+            return True, "ok"
+        return False, f"http_{r.status_code}"
+    except Exception as e:
+        return False, f"err:{type(e).__name__}"
+    
 # =========================
 # Health / Diagnostics
 # =========================
+# ==== PATCH[HEALTH_ROUTE] START ====
 @app.get("/health")
 async def health(net: int = 0):
     """
-    Basic health check. Add ?net=1 to test outbound internet/OpenAI.
+    Health check.
+    Add ?net=1 to test outbound internet/OpenAI.
+    Also surfaces configured AI models for frontend display.
     """
-    info = {"ok": True, "status": "healthy"}
+    import os
+    info = {
+        "ok": True,
+        "status": "healthy",
+        "models": {
+            "primary": os.getenv("PRIMARY_MODEL", "gpt-4o"),
+            "fallback": os.getenv("FALLBACK_MODEL", "gpt-4o-mini"),
+            "tts": os.getenv("TTS_MODEL", "gpt-4o-mini-tts"),
+            "tts_voice": os.getenv("TTS_VOICE", "alloy"),
+            "transcribe": os.getenv("TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe"),
+        },
+        # For simple display on the frontend at page load
+        "model_active": os.getenv("PRIMARY_MODEL", "gpt-4o"),
+    }
+
     if net:
         info["net"] = {"env_key_present": bool(os.getenv("OPENAI_API_KEY"))}
         try:
-            async with httpx.AsyncClient(timeout=5) as client:
+            async with httpx.AsyncClient(timeout=5, follow_redirects=True) as client:
                 r1 = await client.get("https://example.com")
-            info["net"]["example.com"] = r1.status_code
+            info["net"]["example_com"] = r1.status_code
         except Exception as e:
-            info["net"]["example.com"] = f"error: {type(e).__name__}: {e}"
+            info["net"]["example_com"] = f"error: {type(e).__name__}: {e}"
 
         try:
             headers = {"Authorization": f"Bearer {os.getenv('OPENAI_API_KEY','')}"}
@@ -945,11 +322,105 @@ async def health(net: int = 0):
             info["net"]["openai_models"] = {"status": r2.status_code, "ok": r2.status_code < 400}
         except Exception as e:
             info["net"]["openai_models"] = f"error: {type(e).__name__}: {e}"
+
+        # Keep overall ok in sync when net=1
+        om = info["net"].get("openai_models")
+        if isinstance(om, dict):
+            info["ok"] = bool(info["ok"] and om.get("ok", False))
+
     return JSONResponse(info)
+# ==== PATCH[HEALTH_ROUTE] END ====
 
 # =========================
 # Root (serves your SPA)
 # =========================
+
+# ==== PATCH[FN.transcribe] START ====
+@app.post("/transcribe")
+async def transcribe(file: UploadFile = File(...), lang: str = Form(default=None)):
+    """
+    Server-side speech-to-text fallback.
+    Uses TRANSCRIBE_MODEL (default gpt-4o-mini-transcribe) with fallback to whisper-1.
+    Accepts BCP-47 (e.g., vi-VN) and converts to ISO-639-1 (e.g., vi).
+    Returns { ok, text, lang, model_used }.
+    """
+    model_env = os.getenv("TRANSCRIBE_MODEL", "whisper-1")
+    tried = []
+    tmp_path = None
+
+    def _iso6391(l):
+        if not l: return None
+        s = str(l).strip().lower()
+        # Map common BCP-47 tags to ISO-639-1
+        m = {
+            "en-us":"en", "en":"en",
+            "es-es":"es", "es":"es",
+            "vi-vn":"vi", "vi":"vi",
+            "ja-jp":"ja", "ja":"ja",
+            "ko-kr":"ko", "ko":"ko",
+            "zh-cn":"zh", "zh-tw":"zh", "zh":"zh",
+        }
+        # If we don't recognize but it's already 2 letters, pass it through
+        return m.get(s, s if len(s) == 2 else None)
+
+    async def _save_temp(upload: UploadFile) -> str:
+        data = await upload.read()
+        if not data:
+            raise ValueError("empty_upload")
+        filename = upload.filename or "audio"
+        suffix = os.path.splitext(filename)[1] or mimetypes.guess_extension(upload.content_type or "") or ".webm"
+        f = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+        f.write(data); f.flush(); f.close()
+        return f.name
+
+    try:
+        tmp_path = await _save_temp(file)
+        lang_iso = _iso6391(lang)
+
+        # Try primary model first
+        model_used = model_env
+        try:
+            with open(tmp_path, "rb") as fh:
+                resp = oai.audio.transcriptions.create(
+                    model=model_used,
+                    file=fh,
+                    language=lang_iso,   # <-- ISO-639-1 or None
+                )
+            text = (getattr(resp, "text", None) or "").strip()
+            if not text:
+                raise RuntimeError("empty_transcription")
+            detected = detect_lang_from_text(text, session_lang=(lang or "en-US"))
+            return JSONResponse({"ok": True, "text": text, "lang": detected, "model_used": model_used})
+        except Exception as e_primary:
+            tried.append(f"{model_used}: {type(e_primary).__name__}: {e_primary}")
+
+            # Fallback: whisper-1
+            model_used = "whisper-1"
+            with open(tmp_path, "rb") as fh:
+                resp = oai.audio.transcriptions.create(
+                    model=model_used,
+                    file=fh,
+                    language=lang_iso,  # whisper also accepts ISO-639-1
+                )
+            text = (getattr(resp, "text", None) or "").strip()
+            if not text:
+                raise RuntimeError("empty_transcription_whisper")
+            detected = detect_lang_from_text(text, session_lang=(lang or "en-US"))
+            return JSONResponse({"ok": True, "text": text, "lang": detected, "model_used": model_used})
+
+    except Exception as e:
+        print("[/transcribe] failed:", "; ".join(tried))
+        print(traceback.format_exc())
+        return JSONResponse(
+            {"ok": False, "error": "transcribe_failed", "detail": f"{type(e).__name__}: {e}"},
+            status_code=500,
+        )
+    finally:
+        if tmp_path:
+            try: os.unlink(tmp_path)
+            except: pass
+# ==== PATCH[FN.transcribe] END ====
+
 @app.get("/", response_class=HTMLResponse)
 def root_page():
     if INDEX_FILE.exists():
@@ -959,68 +430,14 @@ def root_page():
 # =========================
 # Prompts
 # =========================
+# ==== PATCH[PROMPT_LOADER] START ====
 APP_DIR = Path(__file__).resolve().parent
 PROMPTS_DIR = (APP_DIR / ".." / "prompts").resolve()
 DEFAULT_PROMPT_FILE = (PROMPTS_DIR / "coach_system_prompt.md").resolve()
-# Minimal safe fallback (Sunny) if the file is missing/unreadable
-PROMPT_FALLBACK_TEXT = (
-    'You are "Sunny", a warm, concise, gender-neutral life & study coach. '
-    'Speak only the current session language (vi-VN or en-US). '
-    "Keep replies brief (≤4 sentences). Follow age-appropriate tone. "
-    "When teaching or assessing, give short steps and, when helpful, return an Interactive Study Board JSON."
-)
+
 _prompt_cache = {"text": None, "mtime": None, "path": None}
-# Simple diagnostic flags you can surface back to clients
-PROMPT_FALLBACK_USED = False
-PROMPT_LAST_ERROR = None
-# ==== PATCH[PROMPT_LOADER_RESTORE_RESOLVE] START ====
+
 def _resolve_prompt_path() -> Path:
-    env_path = os.getenv("PROMPT_PATH")
-    if env_path:
-        return Path(env_path).resolve()
-    ver = os.getenv("PROMPT_VERSION")
-    if ver:
-        return (PROMPTS_DIR / f"coach_system_prompt.v{ver}.md").resolve()
-    return DEFAULT_PROMPT_FILE
-# ==== PATCH[PROMPT_LOADER_RESTORE_RESOLVE] END ====
-# ==== PATCH[SESSION_PROMPT_CAP_PARITY] START ====
-def build_session_prompt(payload: dict) -> str:
-    """Master prompt + per-session context."""
-    base = load_system_prompt()
-    bits = []
-    if payload.get("name"): bits.append(f"User: {payload['name']}")
-    if payload.get("age") is not None: bits.append(f"Age: {payload['age']}")
-    if payload.get("mode"): bits.append(f"Mode: {payload['mode']}")
-    if payload.get("objective"): bits.append(f"Objective: {payload['objective']}")
-    if payload.get("lang"): bits.append(f"Preferred language: {payload['lang']}")
-    if payload.get("sex"): bits.append(f"Sex: {payload['sex']}")  # m/f/unknown
-    if payload.get("study"): bits.append("StudyMode: ON")
-    if payload.get("interpreter"): bits.append("InterpreterMode: ON")
-    if payload.get("tutor"): bits.append("TutorMode: ON")
-
-    # Capability Parity flag (general-purpose ChatGPT behavior)
-    cap_parity = bool(payload.get("capability_parity", False))
-    bits.append(f"CapParity: {cap_parity}")
-
-    # Lightweight memory injection (client-provided)
-    mem_summary = (payload.get("memory") or "").strip()
-    goals = payload.get("goals") or []
-    prefs = payload.get("prefs") or {}
-    if mem_summary:
-        bits.append("UserMemory: " + mem_summary[:1000])
-    if goals:
-        bits.append("UserGoals: " + "; ".join(map(str, goals))[:400])
-    if prefs:
-        kv = ", ".join(f"{k}:{str(v)}" for k, v in list(prefs.items())[:12])
-        bits.append("UserPrefs: " + kv[:400])
-
-    # Enforce first-name addressing explicitly
-    first = _first_name(payload.get("name") or "Friend")
-    bits.append(f"GreetingName: {first}")
-    bits.append("Always greet and address the user by first name only, not the full name.")
-
-    return f"{base}\n\n---\nSESSION CONTEXT\n" + "\n".join(bits) if bits else base
-# ==== PATCH[SESSION_PROMPT_CAP_PARITY] END ====def _resolve_prompt_path() -> Path:
     env_path = os.getenv("PROMPT_PATH")
     if env_path:
         return Path(env_path).resolve()
@@ -1034,7 +451,8 @@ def load_system_prompt() -> str:
     try:
         st = path.stat()
     except FileNotFoundError:
-        return PROMPT_FALLBACK_TEXT
+        return ("You are Sunny, a warm, encouraging life coach and tutor. "
+                "Be concise (1–3 sentences) and use Camera/Upload when helpful.")
     if (_prompt_cache["text"] is None
         or _prompt_cache["mtime"] != st.st_mtime
         or _prompt_cache["path"] != str(path)):
@@ -1060,6 +478,7 @@ def _first_name(name: str) -> str:
         else:
             s = parts[0]
     return s.split()[0]
+# ==== PATCH[PROMPT_LOADER] END ====
 
 # --- VI helpers ---
 _VI_DIAC = "ăâđêôơưạảấầẩẫậắằẳẵặẹẻẽềểễệọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ"
@@ -1143,17 +562,22 @@ def build_session_prompt(payload: dict) -> str:
 # =========================
 # Utilities
 # =========================
-
-
-# ---- Small alias for consistency across routes (chat / analyze) ----
-def clamp4(text: str) -> str:
+def clamp_two_sentences(text: str, max_chars: int = 240) -> str:
     """
-    Return at most 4 sentences. Simple split on enders to keep replies concise.
+    Keep at most two sentences and hard-cap characters to avoid long TTS/cost.
     """
-    if not text:
-        return text
-    parts = re.split(r'(?<=[.!?])\s+', text.strip())
-    return ' '.join(parts[:4]).strip()
+    s = (text or "").strip()
+    if not s:
+        return s
+    parts = re.split(r'(?<=[.!?])\s+', s)
+    out = " ".join(parts[:2]).strip()
+    if len(out) > max_chars:
+        # cut on a word boundary if possible
+        cut = out[:max_chars].rstrip()
+        if " " in cut:
+            cut = cut.rsplit(" ", 1)[0]
+        out = cut + "…"
+    return out
 
 # compose_message function
 def compose_messages(payload: dict) -> list:
@@ -1172,26 +596,6 @@ def compose_messages(payload: dict) -> list:
     messages: list[dict] = [{"role": "system", "content": sys}]
 
     # Conversation style rules
-    # ==== PATCH: kid mastery → add targeted system guidance safely ====
-    sys_additions = []
-    # ==== PATCH[COMPOSE_MESSAGES_GAPS] START ====
-    gaps = payload.get("gaps") or []
-    if isinstance(gaps, list) and gaps:
-        messages.append({
-            "role": "system",
-            "content": "Focus the next micro-step on one of these unmastered skills: " + ", ".join(map(str, gaps[:10]))
-        })
-    # ==== PATCH[COMPOSE_MESSAGES_GAPS] END ====
-    kid_mastery = payload.get("kid_mastery") or {}
-    if isinstance(kid_mastery, dict) and kid_mastery:
-        mastered = [k for k, v in kid_mastery.items() if isinstance(v, dict) and v.get("mastered")]
-        if mastered:
-            sys_additions.append("KidMastery: Mastered topics → " + ", ".join(mastered[:20]))
-        sys_additions.append("For kids: avoid repeating mastered topics. Prefer the next unmastered skill; only brief spaced review.")
-    if sys_additions:
-        messages.append({"role": "system", "content": "\n".join(sys_additions)})
-    # ==== /PATCH ====
-
     if proactive:
         messages.append({
             "role": "system",
@@ -1324,30 +728,12 @@ def compose_messages(payload: dict) -> list:
             })
 
     # If we're teaching, require a STUDY_BOARD JSON after the short reply
-        # --- NEW: detect board intents from user text + recent history -------------
-    ctx_parts = [user_text]
-    for turn in (payload.get("history") or [])[-4:]:
-        ctx_parts.append(turn.get("text") or "")
-    intents = detect_board_intents(" ".join(filter(None, ctx_parts)))
-
-        # If we're teaching, require a STUDY_BOARD JSON after the short reply
     if (payload.get("study") or payload.get("tutor")) and not interpreter:
         age_hint = int(payload.get("age") or 8)
-        messages.append({"role": "system", "content": board_guidance(age_hint)})
-
-        # NEW: compact, intent-specific nudges for the board kind
-        hints = []
-        if intents.get("code"):
-            hints.append("For programming topics, use kind:'code' with {language:'<lang>', code:'<snippet>', highlights:[...]}.")
-            if intents.get("wave"):
-                hints.append("If timing/protocol is involved, include 'wave' (WaveDrom JSON) under data to show signals.")
-        if intents.get("diagram"):
-            hints.append("If a diagram helps, use kind:'diagram' with data.mermaid (Mermaid syntax).")
-        if intents.get("quiz"):
-            hints.append("End with a quick 'quiz' (one multiple-choice question).")
-
-        if hints:
-            messages.append({"role": "system", "content": "Board hints:\n- " + "\n- ".join(hints)})
+        messages.append({
+            "role": "system",
+            "content": board_guidance(age_hint)
+        })
 
     return messages
 # =========================
@@ -1407,35 +793,14 @@ async def tts(request: Request):
         f"TTS failed: {type(last_exc).__name__}: {last_exc}",
         status_code=502
     )
+
+# ==== PATCH[FN.chat] START ====
 # =========================
 # /chat – main conversation
 # =========================
 @app.post("/chat")
 async def chat(request: Request):
     body = await request.json()
-    # 1) Early path: interactive board event
-    if isinstance(body, dict) and "board_event" in body:
-        evt = body.get("board_event") or {}
-        # If you cache per-session board state, load it here; otherwise keep None (stateless mock).
-        last_board = None
-        user_profile = None
-        data = process_board_event(evt, last_board=last_board, user_profile=user_profile)
-        return JSONResponse(data)
-    
-    # Stable id + per-session sequence (used to stamp boards)
-    sid = str(
-        body.get("uid")
-        or body.get("sid")
-        or request.headers.get("X-Session-Id")
-        or (request.client.host if request.client else "anon")
-    )
-    seq = next_board_seq(sid)
-
-    # IDs for tracing
-    session_id = (body.get("session_id") or body.get("uid") or "anon").strip() or "anon"
-    turn_id    = body.get("turn_id") or str(uuid4())
-
-    # Session attrs
     name  = (body.get("name") or "Friend").strip()
     age   = int(body.get("age") or 18)
     mode  = body.get("mode") or ("child" if age < 13 else "teen" if age < 18 else "adult")
@@ -1444,124 +809,90 @@ async def chat(request: Request):
     study = bool(body.get("study") or False)
     interpreter = bool(body.get("interpreter") or False)
     tutor = bool(body.get("tutor") or False)
-    capability_parity = bool(body.get("capability_parity") or False)
-    # Client memory (passed through)
+
+    # Carry client-provided memory (cheap: no server reads)
     memory_summary = (body.get("memory") or "").strip()
     goals = body.get("goals") or []
     prefs = body.get("prefs") or {}
 
-    # Proactive defaults (≤7yrs in study/tutor)
+    # NEW: proactive flags (default ON for ≤7yo in study/tutor mode)
     proactive_teach = bool(body.get("proactive_teach") or ((age <= 7) and (study or tutor)))
     no_wait_confirm = bool(body.get("no_wait_confirm") or proactive_teach)
 
-    # Objective
+    # NEW: objective fallback if the client didn’t send one
     objective = (
         body.get("objective")
-        or (
-            "Proactive, step-by-step teaching for a 4–6 year old. Do NOT wait for verbal confirmation; "
-            "keep going with tiny steps, visuals, and board-friendly content."
+        or ("Proactive, step-by-step teaching for a 4–6 year old. Do NOT wait for verbal confirmation; keep going with tiny steps, visuals, and board-friendly content."
             if proactive_teach else
-            "gentle warm-up assessment"
-        )
+            "gentle warm-up assessment")
     )
 
-    # --- DEV DEMOS (early-return for manual testing) -------------------------
-    utxt = (body.get("user_text") or "").strip().lower()
-
-    def _ok(kind: str) -> bool:
-        return kind in utxt or utxt.startswith(kind) or utxt == kind
-
-    if _ok("demo add") or utxt in {"2+3", "add 2 and 3", "add 2 3"}:
-        demo_board = {
-            "kind": "number_line",
-            "title": "Adding on a Number Line",
-            "spec": {"min": 0, "max": 5, "tick": 1,
-                     "path": [{"from": 2, "to": 5, "label": "+3"}]},
-            "question": "What is 2 + 3?",
-            "id": str(uuid4()),
-            "seq": seq,
-        }
-        demo_reply = "Let's add 2 and 3. Watch the number line, then tell me the total."
-        return JSONResponse({
-            "text": demo_reply,
-            "reply": demo_reply,
-            "phase": "teach",
-            "intent": "teach",
-            "expect": {"type": "number", "topic": "addition-to-5"},
-            "board": demo_board,
-            "lang": session_lang,
-            "profile": {"name": name, "age": age, "mode": mode},
-            "model_used": "demo",
-            "model": "demo",
-            "memory_update": {},   # keep field present
-            "ask": True,
-            "turn_id": turn_id,
-        })
-
-    if _ok("demo spell") or utxt in {"spell cat", "spelling cat"}:
-        demo_board = {
-            "kind": "spelling",
-            "title": "Let’s Spell: CAT",
-            "spec": {"word": "CAT", "letters": ["C", "A", "T"], "animate": True},
-            "id": str(uuid4()),
-            "seq": seq,
-        }
-        demo_reply = "Let's spell cat together. Say the sounds with me: /k/ /a/ /t/. Now tap the answer."
-        return JSONResponse({
-            "text": demo_reply,
-            "reply": demo_reply,
-            "phase": "teach",
-            "intent": "teach",
-            "expect": {"type": "spelling", "topic": "cvc-words"},
-            "board": demo_board,
-            "lang": session_lang,
-            "profile": {"name": name, "age": age, "mode": mode},
-            "model_used": "demo",
-            "model": "demo",
-            "memory_update": {},   # keep field present
-            "ask": True,
-            "turn_id": turn_id,
-        })
-    # ------------------------------------------------------------------------
-
-    # Payload → messages
     session_payload = {
         "name": name,
         "age": age,
         "mode": mode,
-        "objective": objective,
+        "objective": objective,              # <- uses proactive default
         "lang": session_lang,
         "sex": sex,
         "study": study,
         "interpreter": interpreter,
         "tutor": tutor,
-        "capability_parity": capability_parity,
         "history": body.get("history") or [],
         "user_text": body.get("user_text") or "",
         "include_seed": bool(body.get("include_seed") or False),
         "no_reply": bool(body.get("no_reply") or False),
+
+        # NEW: pass the proactive flags into the composer
         "proactive_teach": proactive_teach,
         "no_wait_confirm": no_wait_confirm,
-        "kid_mastery": body.get("kid_mastery") or {},
-        "gaps": body.get("gaps") or [],
+
+        # memory blob (sent by client)
         "memory": memory_summary,
         "goals": goals,
         "prefs": prefs,
     }
+
     messages = compose_messages(session_payload)
 
-    # Call model (with fallback)
     text = ""
     model_used = PRIMARY_MODEL
-    resp = None
+
+    # ── Timeout-aware OpenAI calls (primary → fallback)
+    import asyncio
     try:
+        # Primary
         resp = oai.chat.completions.create(
             model=PRIMARY_MODEL,
             messages=messages,
             temperature=0.2 if interpreter else 1.0,
-            max_tokens=420,
+            max_tokens=220,
         )
         text = (resp.choices[0].message.content or "").strip()
+    except (asyncio.TimeoutError) as e:
+        print("[chat] primary timeout:", repr(e))
+        model_used = FALLBACK_MODEL
+        try:
+            resp = oai.chat.completions.create(
+                model=FALLBACK_MODEL,
+                messages=messages,
+                max_tokens=220,
+                temperature=0.2 if interpreter else 0.6
+            )
+            text = (resp.choices[0].message.content or "").strip()
+        except (asyncio.TimeoutError) as e2:
+            print("[chat] fallback timeout:", repr(e2))
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "openai_timeout",
+                    "detail": "Both primary and fallback requests timed out.",
+                    "model_used": model_used,
+                },
+                status_code=504,
+            )
+        except Exception as e2:
+            print("[chat] fallback failed (non-timeout):", repr(e2))
+            text = ""
     except Exception as e:
         print("[chat] primary failed; falling back:", repr(e))
         model_used = FALLBACK_MODEL
@@ -1569,10 +900,21 @@ async def chat(request: Request):
             resp = oai.chat.completions.create(
                 model=FALLBACK_MODEL,
                 messages=messages,
-                temperature=0.2 if interpreter else 0.6,
-                max_tokens=420,
+                max_tokens=220,
+                temperature=0.2 if interpreter else 0.6
             )
             text = (resp.choices[0].message.content or "").strip()
+        except (asyncio.TimeoutError) as e2:
+            print("[chat] fallback timeout:", repr(e2))
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error": "openai_timeout",
+                    "detail": "Fallback request timed out.",
+                    "model_used": model_used,
+                },
+                status_code=504,
+            )
         except Exception as e2:
             print("[chat] fallback failed:", repr(e2))
             text = ""
@@ -1580,103 +922,79 @@ async def chat(request: Request):
     if not text:
         text = default_seed_line(name=name, age=age, mode=mode, lang=session_lang, sex=sex)
 
-    # Split out STUDY_BOARD, then clamp spoken text
+    # NEW: split out the STUDY_BOARD JSON before clamping
     spoken_text, board = extract_board_from_text(text)
-    if not interpreter and not capability_parity:
-        spoken_text = clamp4(spoken_text)
+
+    if not interpreter:
+        spoken_text = clamp_two_sentences(spoken_text)
     lang = detect_lang_from_text(spoken_text, session_lang=session_lang)
 
-    # Ask flag for UI
-    asked = bool(re.search(r"\?\s*$", spoken_text)) or bool(
-        re.search(r"\b(your turn|try this|what is|how many|can you)\b", spoken_text, re.I)
-    )
-    # NEW: make the board reflect exactly what the coach just said (generic, all ages)
-    try:
-        board = align_board_to_reply_min(spoken_text, board, age_hint=age or 10)
-    except Exception:
-        pass
-   
-    # ==== PATCH[REPLY_BOARD_HARMONIZE_CALL] START ====
-    try:
-        spoken_text = harmonize_reply_with_board(
-            spoken_text,
-            board,
-            lang=session_lang,
-            name=name,
-            age=age,
-        )
-        # Recompute language and "asked" flag based on the harmonized text.
-        lang = detect_lang_from_text(spoken_text, session_lang=session_lang)
-        asked = bool(re.search(r"\?\s*$", spoken_text)) or bool(
-            re.search(r"\b(your turn|try this|what is|how many|can you|tap|click|choose|select)\b", spoken_text, re.I)
-     )
-    except Exception:
-        pass
-    try:
-        if isinstance(board, dict):
-            norm = (spoken_text or "").strip().lower()
-            now = time.time()
-            last_t, last_norm, last_seq = _LAST_PROMPT_CACHE.get(sid, (0.0, "", -1))
-            if norm and (now - last_t) < _DEDUP_WINDOW_SEC and norm == last_norm and seq != last_seq:
-                # Suppress duplicate narration; keep board visible and do not "ask" again.
-                spoken_text = ""
-                asked = False
-            # Update cache with current line
-            _LAST_PROMPT_CACHE[sid] = (now, norm, seq)
-    except Exception:
-        pass
-    # ==== PATCH[REPLY_BOARD_HARMONIZE_CALL] END ====
-    # Helper that matches your earlier inline memory heuristics
-    def _compute_memory_update(u: str, r: str, seed: str) -> dict:
-        memo: dict = {}
-        s = f"{u} {r}".strip()
+    # ---- Heuristic memory extraction (cheap + simple) ----
+    def extract_memory(user_text: str, reply_text: str):
+        memo = {}
+        s = " ".join([(user_text or ""), (reply_text or "")]).strip()
 
+        # Name preference
         m = re.search(r'\b(call me|my name is)\s+([A-Za-z][A-Za-z\-]*)\b', s, re.I)
-        if m:
-            memo.setdefault("prefs", {})["name_pref"] = m.group(2)
+        if m: memo.setdefault("prefs", {})["name_pref"] = m.group(2)
 
+        # Goals
         g = re.findall(r'\b(my goal(?:s)? (?:is|are)\s+[^.?!]+|I want to\s+[^.?!]+)', s, re.I)
-        if g:
-            memo["goals_add"] = [x.strip() for x in g][:3]
+        if g: memo["goals_add"] = [x.strip() for x in g][:3]
 
-        if re.search(r'\b(vietnamese|vi\-vn)\b', s, re.I):
-            memo.setdefault("prefs", {})["lang"] = "vi-VN"
-        if re.search(r'\benglish|en\-us\b', s, re.I):
-            memo.setdefault("prefs", {})["lang"] = "en-US"
-        if re.search(r'\b(no voice|text only|mute)\b', s, re.I):
-            memo.setdefault("prefs", {})["voice"] = "off"
-        if re.search(r'\bvoice on|read it|speak it\b', s, re.I):
-            memo.setdefault("prefs", {})["voice"] = "on"
+        # Language / Voice prefs
+        if re.search(r'\b(vietnamese|vi\-vn)\b', s, re.I): memo.setdefault("prefs", {})["lang"] = "vi-VN"
+        if re.search(r'\benglish|en\-us\b', s, re.I):      memo.setdefault("prefs", {})["lang"] = "en-US"
+        if re.search(r'\b(no voice|text only|mute)\b', s, re.I): memo.setdefault("prefs", {})["voice"] = "off"
+        if re.search(r'\bvoice on|read it|speak it\b', s, re.I): memo.setdefault("prefs", {})["voice"] = "on"
 
+        # Subjects/interests
         subj = re.findall(r'\b(math|algebra|reading|writing|esl|english|history|physics|chemistry|coding|python)\b', s, re.I)
-        if subj:
-            memo.setdefault("prefs", {})["subjects"] = sorted(set(map(str.lower, subj)))[:6]
+        if subj: memo.setdefault("prefs", {})["subjects"] = sorted(set(map(str.lower, subj)))[:6]
 
-        if seed or memo.get("goals_add") or memo.get("prefs", {}).get("subjects"):
-            combined = " ".join(filter(None, [seed, "; ".join(memo.get("goals_add", []))])).strip()
+        # Very small rolling summary (concatenate & trim)
+        summary_seed = (memory_summary or "").strip()
+        if summary_seed or g or m or subj:
+            combined = " ".join(filter(None, [
+                summary_seed,
+                "; ".join(memo.get("goals_add", []))
+            ])).strip()
             if combined:
-                memo["memory_summary"] = combined[:1000]
+                memo["memory_summary"] = (combined[:1000])
 
         return memo
 
     user_text_raw = (body.get("user_text") or "").strip()
-    mem_inline = {} if not user_text_raw else _compute_memory_update(
-        user_text_raw, spoken_text, (body.get("memory") or "").strip()
+    memory_update = {}
+    if user_text_raw:
+        memory_update = extract_memory(user_text_raw, spoken_text)  # use spoken_text
+
+    # NEW: Vietnamese-aware expect flag for counting prompts
+    import unicodedata
+    def _strip_accents(s: str) -> str:
+        return "".join(c for c in unicodedata.normalize("NFD", s or "") if unicodedata.category(c) != "Mn")
+
+    lc = _strip_accents((spoken_text or "").lower())
+    expect = bool(
+        re.search(r'\bcount\b', lc)
+        or re.search(r'\bcount back\b', lc)
+        or re.search(r'\bfrom\s+\d+\s+to\s+\d+\b', lc)
+        or re.search(r'\bdem\b', lc)            # đếm
+        or re.search(r'\bdem nguoc\b', lc)      # đếm ngược
+        or re.search(r'\bdem tu\b', lc)         # đếm từ
+        or re.search(r'\btu\s+\d+\s+den\s+\d+\b', lc)  # từ X đến Y
     )
 
-    # Always return the same envelope (no omissions)
     return JSONResponse({
-        "text": (spoken_text if (capability_parity or interpreter) else clamp4(spoken_text)),
-        "lang": lang,
-        "profile": {"name": name, "age": age, "mode": mode},
-        "model_used": model_used,
-        "model": getattr(resp, "model", model_used),
-        "memory_update": mem_inline or None,   # <-- restored per your requirement
-        "board": board or None,
-        "ask": asked,
-        "capability_parity": capability_parity,
-        "turn_id": turn_id
+       "text": spoken_text,
+       "lang": lang,
+       "profile": { "name": name, "age": age, "mode": mode },
+       "model_used": model_used,
+       "memory_update": memory_update or None,
+       "board": board or None,
+       "expect": expect  # <-- signals UI to stay in awaiting mode on counting prompts
     })
+# ==== PATCH[FN.chat] END ====
 
 # =========================
 # /analyze – images/PDFs for tutoring
@@ -1690,7 +1008,6 @@ async def analyze_file(
     mode: str = Form("adult"),
     prompt: str = Form("Please help me with this."),
     lang: str = Form("en-US"),
-    capability_parity: bool = Form(False),  # NEW: parity flag (optional)
 ):
     # Derive MIME robustly even if filename/content_type are missing
     filename = (file.filename or "").strip()
@@ -1770,9 +1087,11 @@ async def analyze_file(
     def sys_prompt(objective: str):
         return build_session_prompt({
             "name": name, "age": age, "mode": mode,
-            "objective": objective, "lang": lang,
-            "capability_parity": capability_parity,  # NEW
+            "objective": objective, "lang": lang
         })
+
+    def clamp2(s: str) -> str:
+        return clamp_two_sentences(s or "")
 
     try:
         if mime.startswith("image/"):
@@ -1795,8 +1114,7 @@ async def analyze_file(
             )
             text = (resp.choices[0].message.content or "").strip()
             spoken_text, board = extract_board_from_text(text)   # <-- requires helper from earlier step
-            text_out = spoken_text if capability_parity else clamp4(spoken_text)
-            return JSONResponse({"text": text_out, "board": board or None, "capability_parity": capability_parity})
+            return JSONResponse({"text": clamp2(spoken_text), "board": board or None})
 
         if mime == "application/pdf":
             if not HAVE_PDF:
@@ -1833,8 +1151,8 @@ async def analyze_file(
             text = (resp.choices[0].message.content or "").strip()
             # NEW: split out STUDY_BOARD JSON and return it
             spoken_text, board = extract_board_from_text(text)   # <-- requires helper from earlier step
-            text_out = spoken_text if capability_parity else clamp4(spoken_text)
-            return JSONResponse({"text": text_out, "board": board or None, "capability_parity": capability_parity})
+            return JSONResponse({"text": clamp2(spoken_text), "board": board or None})
+
         return JSONResponse({"text": "I got the file. For best results, send an image (jpg/png) or a PDF."})
 
     except Exception as e:

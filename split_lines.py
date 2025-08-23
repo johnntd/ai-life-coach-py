@@ -1,6 +1,7 @@
 import argparse, math, re
 from pathlib import Path
 from typing import Callable, Optional, Tuple
+# python3 test.py static/app.js -n 500 -o chunks/.
 
 # ---------- comment builders ----------
 def comment_builder_for(ext: str) -> Optional[Callable[[str], str]]:
