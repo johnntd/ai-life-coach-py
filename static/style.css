@@ -1,215 +1,137 @@
+/* ===== Colors & base ===== */
 :root{
-  --bg:#0077b6;
-  --panel:#023e8a;
-  --text:#e0f7fa;
-  --accent:#00b4d8;
-  --border:#90e0ef;
+  --bg:#0e1a26; --panel:#0f2235; --panel-2:#0b1b2a; --card:#0c2235;
+  --stroke:#24455f; --soft:#152b40; --text:#cfe7ff; --muted:#88a6c4; --accent:#4db0ff;
 }
-
-/* Base reset / mobile niceties */
 *{box-sizing:border-box}
-html{ -webkit-text-size-adjust:100%; height:100%; }
-body{
-  margin:0; color:var(--text); background:var(--bg);
-  font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;
-  min-height:100vh; min-height:100dvh; min-height:-webkit-fill-available;
+html,body{height:100%;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
+body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial}
+.hidden{display:none !important}
+.sr-only{position:absolute !important; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0}
+
+/* ===== App grid: Status → Board → Options → Chat → Input → Auth ===== */
+#app{
+  display:grid;
+  grid-template-rows:
+    auto   /* status */
+    auto   /* board */
+    auto   /* options */
+    minmax(240px, 1fr) /* chat messages */
+    auto   /* input bar */
+    auto;  /* auth bar */
+  gap:12px;
+  min-height:100svh; height:100svh;
+  padding:12px;
 }
 
-.wrap{
-  display:grid; grid-template-rows: 1fr auto; grid-template-columns: 1fr;
-  min-height:100vh; min-height:100dvh; min-height:-webkit-fill-available;
+/* Row 1: Status Bar */
+#statusBar{
+  display:flex; justify-content:space-between; align-items:center;
+  gap:10px; padding:8px 12px; border-radius:12px;
+  background:#103051; border:1px solid var(--stroke);
 }
-@supports (height: 100svh) {
-  body { min-height: 100svh; }
-  .wrap { min-height: 100svh; }
-}
+#authStatus{color:var(--muted)}
+#model{color:var(--accent);font-weight:700}
 
-/* Avatar area */
-#avatarWrap{
-  position:relative;
-  background: radial-gradient(1200px 800px at 40% 30%, #1a2250, #0a0f2a);
-  overflow:hidden; z-index:1;
-  min-height:55vh;
-}
-#avatarCanvas{ position:absolute; inset:0; width:100%; height:100%; display:block; }
-#avatar{ position:absolute; inset:0; pointer-events:none; }
-#avatar.talking::after{
-  content:"Speaking…"; position:absolute; right:10px; bottom:10px;
-  background:#0009; color:#fff; padding:6px 8px; border-radius:8px; font-size:12px;
-}
-
-/* Controls panel */
-#controlPanel{
-  background:var(--panel); border-top:1px solid var(--border);
-  display:flex; flex-direction:column; padding:14px; z-index:2;
-  padding-bottom: calc(14px + env(safe-area-inset-bottom));
-}
-#statusRow{display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; gap:8px;}
-#status{font-weight:600; opacity:.9}
-#model{opacity:.7}
-
-/* Chat log */
-#log{
-  flex:1; min-height:140px; max-height:28vh; overflow:auto;
-  background:#0b1231; border:1px solid #283056; border-radius:12px; padding:10px;
-  -webkit-overflow-scrolling:touch; overscroll-behavior:contain;
-}
-@supports (height: 100svh){ #log{ max-height:32svh; } }
-
-/* Bubbles */
-.bubble{padding:8px 10px; margin:6px 0; border-radius:10px; max-width:100%;}
-.bubble.you{background:#17204a;}
-.bubble.coach{background:#1c2556;}
-
-/* Rows & inputs */
-.row{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
-@media (max-width: 520px){
-  .row input, .row select, .row button, #cameraUploadRow button{
-    font-size:16px; line-height:1.2;
-  }
-}
-
-/* Inputs */
-.row input[type="text"], .row input[type="number"], .row select,
-.row input[type="email"], .row input[type="password"]{
-  background:#ffffff; color:#0b1f3a; border:1px solid rgba(0,0,0,0.2);
-  border-radius:10px; padding:10px 12px; min-width:220px;
-}
-.row input::placeholder{ color:#6b7280; }
-
-/* Buttons */
-.row button, .btn{
-  background:var(--accent); color:#fff; border:0; border-radius:10px;
-  padding:9px 12px; cursor:pointer;
-}
-.btn[disabled]{ opacity:.5; cursor:not-allowed; }
-
-/* Action pills */
-.action-pill{
-  display:inline-flex !important; align-items:center; justify-content:center;
-  gap:8px; height:48px !important; min-width:156px !important;
-  padding:10px 18px !important; border-radius:999px !important;
-  background: linear-gradient(180deg, var(--accent), #00a2c7) !important;
-  border:1px solid rgba(255,255,255,.25) !important;
-  box-shadow: 0 6px 18px rgba(0,180,216,.28), inset 0 1px 0 rgba(255,255,255,.25) !important;
-  color:#fff !important; font-weight:600; letter-spacing:.2px; white-space:nowrap;
-  transform: translateZ(0);
-  transition: transform .15s ease, box-shadow .2s ease, background .2s ease, filter .2s ease;
-  -webkit-tap-highlight-color: transparent;
-}
-#cameraBtn::before      { content:"📷"; font-size:16px; }
-#uploadBtn::before      { content:"📎"; font-size:16px; }
-#studyBtn::before       { content:"🎓"; font-size:16px; }
-#interpreterBtn::before { content:"🌐"; font-size:16px; }
-#tutorBtn::before       { content:"📘"; font-size:16px; }
-#voiceBtn::before       { content:"🔊"; font-size:16px; }
-.action-pill:hover{ transform: translateY(-1px); box-shadow: 0 10px 22px rgba(0,180,216,.35), inset 0 1px 0 rgba(255,255,255,.35); }
-.action-pill:active{ transform: translateY(0);    box-shadow: 0 4px 12px rgba(0,180,216,.25), inset 0 2px 6px rgba(0,0,0,.25); }
-.action-pill:focus-visible{ outline: 2px solid #90e0ef; outline-offset: 2px; }
-
-/* Pull-down container */
-.menu-details{ margin:8px 0 10px; }
-/* ==== PATCH[MOBILE_AUTH_ROW_TIGHT] START ==== */
-/* CHANGE: Mobile-only — keep Login + Sign Up side-by-side, tighten bottom spacing,
-   and make Logout span full width when shown. */
-/* WHY: Requested compact layout on iPhone without touching desktop. */
-@media (max-width: 520px){
-  #authRow{
-    display: grid !important;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    margin-bottom: 6px !important;   /* tighter than the inline 10px */
-  }
-  #authRow > *{ width: 100% !important; }
-  #authRow #logoutBtn{ grid-column: 1 / -1; }  /* full-width when logged in */
-}
-
-/* ==== PATCH[HIDE_PULLDOWN_MOBILE] START ==== */
-/* CHANGE: On mobile, hide the pull-down container entirely and kill its spacing. */
-/* WHY: It's redundant; your compact toolbar handles actions on mobile. */
-@media (max-width:520px){
-  #moreMenu,
-  .menu-details,
-  .menu-summary{
-    display: none !important;
-  }
-  /* remove any leftover spacing if styles load late */
-  .menu-details{ margin: 0 !important; }
-}
-/* ==== PATCH[HIDE_PULLDOWN_MOBILE] END ==== */
-
-/* ==== PATCH[MOBILE_AUTH_ROW_TIGHT] END ==== */
-
-/* Desktop: show buttons always; hide the summary */
-@media (min-width: 521px){
-  .menu-summary{ display:none; }
-  #moreMenu{ display:block; }
-  #cameraUploadRow{ display:flex; justify-content:center; align-items:center; gap:12px; }
-}
-
-/* Mobile: only Send row is visible; other actions live inside the pull-down */
-@media (max-width:520px){
-  /* When menu closed, hide the action row */
-  #moreMenu:not([open]) #cameraUploadRow{ display:none; }
-  #moreMenu[open] #cameraUploadRow{
-    display:flex; flex-direction:column; gap:8px; width:100%;
-  }
-  #cameraUploadRow .action-pill{ width:100%; }
-}
-
-/* Study Board full-area + aligned */
-#avatarWrap{ position:relative; display:block; }
+/* Row 2: Study Board */
 #studyBoard{
-  position:absolute !important; inset:14px !important;
-  width:auto !important; max-width:none !important;
-  height:auto !important; max-height:none !important;
-  display:flex; flex-direction:column;
-  background:rgba(11,31,58,.92); border:1px solid #283056; border-radius:12px;
-  padding:14px; box-shadow:0 10px 24px rgba(0,0,0,.35);
-  backdrop-filter:saturate(1.1) blur(2px);
+  background:var(--panel); border:1px solid var(--stroke); border-radius:14px;
+  padding:12px 14px; min-height:220px;
+  box-shadow:0 6px 24px rgba(0,0,0,.25) inset, 0 6px 16px rgba(0,0,0,.15);
 }
-#studyBoard h3{ margin:0 0 8px 0; }
-#boardContent{ flex:1 1 auto; overflow:auto; font-size:14px; line-height:1.4; }
-#boardPreviewWrap{ display:none; margin-bottom:10px; }
-#boardPreview{ max-width:100%; border-radius:8px; border:1px solid #283056; }
-@media (max-width:520px){ #studyBoard{ inset:10px !important; } }
-
-/* Camera modal safe area */
-#cameraModal{ padding: env(safe-area-inset-top) env(safe-area-inset-right) calc(env(safe-area-inset-bottom)) env(safe-area-inset-left); }
-#cameraModal > div{ padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
-
-/* Touch */
-button, .btn{ touch-action:manipulation; }
-
-/* Avatar area min height on phones */
-@media (max-width: 520px){ #avatarWrap { min-height: 46svh; } }
-
-/* Narrow: make input row full-width */
-@media (max-width: 520px){
-  .row { flex-direction: column; align-items: stretch; }
-  .row > * { width: 100% !important; }
+/* neutralize any legacy overlay */
+#studyBoard.pane,.pane.board-pane,.pane.board-pane.open{
+  position:static !important; inset:auto !important; transform:none !important;
+  opacity:1 !important; pointer-events:auto !important; height:auto !important;
 }
-/* ==== Spelling board styles ==== */
-.spell-board{ display:grid; gap:10px; }
-.spell-title{ font-weight:700; font-size:16px; color:var(--text); opacity:.95; }
+#studyBoard .board-title{font-weight:600;color:var(--muted);margin-bottom:10px;font-size:14px}
+#boardContent{min-height:160px}
+.board-block + .board-block{margin-top:10px}
+.board-block img{width:100%;height:auto;border-radius:10px;border:1px solid var(--soft)}
+.quiz-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+@media (max-width:640px){.quiz-options{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
-.spell-trace{
-  width:100%; height:auto;
-  background:#0b1231; border:1px solid #283056; border-radius:12px;
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.06);
+/* Row 3: Options */
+.options{background:transparent; border:none; padding:0; margin:0}
+.options[open] > summary{display:none}
+.action-row{
+  display:flex; flex-wrap:wrap; gap:10px; justify-content:center;
+  padding:8px 0 4px;
 }
+.action-pill{
+  background:var(--panel); color:var(--text);
+  border:1px solid var(--stroke); border-radius:999px;
+  padding:10px 14px; font-size:13px; cursor:pointer
+}
+.action-pill.active{outline:2px solid var(--accent)}
 
-.spell-tiles{
-  display:flex; gap:8px; justify-content:center; flex-wrap:wrap;
+/* Row 4: Chat Box (messages only) */
+#chatPane{
+  display:block;
+  background:var(--panel-2); border:1px solid var(--stroke);
+  border-radius:14px; overflow:hidden;
 }
+#log{
+  height:100%; max-height:52vh; /* grows but won’t crush footer */
+  overflow:auto; padding:10px;
+}
+.bubble{
+  display:inline-block; max-width:92%;
+  padding:10px 12px; margin:6px 8px; border-radius:12px;
+  line-height:1.35; background:var(--card); border:1px solid var(--soft);
+}
+.bubble.user{background:#0b314d;border-color:#0f4468}
+.bubble.coach{background:#0f263a;border-color:#183a55}
 
-.spell-tiles .tile{
-  min-width:72px; height:72px;
-  display:flex; align-items:center; justify-content:center;
-  border-radius:12px;
-  background: linear-gradient(180deg, var(--accent), #00a2c7);
-  border:1px solid rgba(255,255,255,.25);
-  box-shadow: 0 8px 20px rgba(0,180,216,.25), inset 0 1px 0 rgba(255,255,255,.35);
-  color:#fff; font-weight:800;
+/* Row 5: Input bar */
+.input-row{
+  display:flex; gap:8px; align-items:center;
+  padding:10px; background:var(--panel);
+  border:1px solid var(--stroke); border-radius:12px;
 }
-.spell-tiles .tile-letter{ font-size:42px; line-height:1; transform: translateY(2px); }
+#text{
+  flex:1 1 auto; background:var(--panel-2); color:var(--text);
+  border:1px solid var(--stroke); border-radius:10px; padding:10px 12px;
+}
+.btn{background:var(--panel); color:var(--text); border:1px solid var(--stroke); border-radius:10px; padding:8px 12px; cursor:pointer}
+.btn.primary{background:var(--accent); color:#0b1721; border:none; font-weight:700}
+.btn.secondary{background:#0b314d}
+.btn.danger{background:#51202b}
+.btn:disabled{opacity:.6; cursor:not-allowed}
+
+/* Row 6: Auth Bar */
+#authBar{
+  position:sticky; bottom:0; z-index:4;
+  background:linear-gradient(180deg, rgba(14,26,38,0) 0%, var(--bg) 38%);
+  padding-top:6px;
+}
+.auth-row{
+  display:flex; align-items:center; justify-content:space-between;
+  border:1px solid var(--stroke); border-radius:12px; padding:8px 12px;
+  background:#0b1b2a;
+}
+.brand{font-weight:700; letter-spacing:.3px}
+.auth-actions{display:flex; gap:8px}
+
+/* Dialogs */
+.modal{border:none; padding:0; background:transparent}
+.modal::backdrop{background:rgba(0,0,0,.55)}
+.modal-inner{
+  background:#0f2235; border:1px solid var(--stroke); border-radius:14px;
+  padding:16px; width:min(640px, 92vw); color:var(--text)
+}
+.modal h3{margin:0 0 12px 0}
+.modal-row{display:flex; gap:10px; margin-top:10px; justify-content:flex-end}
+.form-grid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px}
+.form-grid label{display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted)}
+.form-grid input,.form-grid select{
+  background:#0b1b2a; color:var(--text); border:1px solid var(--stroke); border-radius:8px; padding:8px 10px
+}
+.form-grid .row{grid-column:1 / -1; display:flex; gap:10px; justify-content:flex-end}
+
+/* Camera dialog media */
+#cameraVideo{width:100%; max-height:60vh; background:#000; border-radius:10px; margin-bottom:10px}
+
+/* Links */
+a{color:var(--accent); text-decoration:none}
+a:hover{text-decoration:underline}
