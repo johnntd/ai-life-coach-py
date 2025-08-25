@@ -1,3 +1,4 @@
 pkill -f 'uvicorn.*server\.main:app'   # careful: kills all matching uvicorns
 source .venv/bin/activate
+export TTS_MODEL=gpt-4o-mini-tts
 uvicorn server.main:app --reload  --port 8000 &

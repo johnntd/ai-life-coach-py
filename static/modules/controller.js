@@ -67,6 +67,10 @@ export async function handleUserTurn(text = '', boardEvent = null){
   const token = ++turnToken;
 
   const interpreterOn = (st.mode === 'interpreter');
+  let userTextForModel = text;
+  if (!interpreterOn) {
+    userTextForModel = `${text}\n\n[Note: Please reply only in ${st.profileLang || 'en-US'}.]`;
+  }
   const targetLang = interpreterOn
     ? (st.currentLang || st.profileLang || 'en-US')
     : (st.profileLang || st.currentLang || 'en-US');

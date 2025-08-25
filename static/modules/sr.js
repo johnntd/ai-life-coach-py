@@ -3,17 +3,23 @@ import { getState, set } from 'state';
 import { toast } from 'ui';
 
 // ---- Config knobs (yours, tuned) ----
+// ---- Config knobs ----
 const CFG = {
-  VAD_MIN_RMS    : 0.018,   // absolute floor (slightly higher than 0.015)
-  VAD_MARGIN     : 2.4,     // multiple over baseline to open gate (was 1.8)
-  VAD_RECENT_MS  : 1200,    // silence hold before closing
+  VAD_MIN_RMS    : 0.012,  // ↓ from 0.020
+  VAD_MARGIN     : 2.2,    // ↓ from 2.8
+  VAD_RECENT_MS  : 900,    // ↓ a bit
   IOS_RECORD_MS  : 2800,
-  ECHO_WINDOW_MS : 6000,    // ignore speech similar to last coach within this window
-
-  LOOP_HZ        : 30,      // analyser loop fps
-  COOLDOWN_TTS   : 650,     // resume after TTS on iOS
+  ECHO_WINDOW_MS : 8000,
+  LOOP_HZ        : 30,
+  COOLDOWN_TTS   : 700,
+  OPEN_HOT_FRAMES: 1,      // ↓ from 4 (open gate sooner)
+  MIN_SPEECH_FRAMES: 3     // ↓ from 10 (require fewer “hot” frames)
 };
 
+let hardMuteUntil = 0;      // NEW: timestamp to ignore recordings until
+let lastTakeSpeechy = true; // NEW: set by closeGate, read by onRecordingStop
+const DEBUG = !!window.DEBUG_SR; // optional: set window.DEBUG_SR = true in DevTools
+let meterEl = null;
 // ---- State ----
 let stream = null;
 let ctx = null;
@@ -66,7 +72,21 @@ async function getMicStream() {
 
 // Echo guard context
 let lastCoachAt = 0;
-
+function ensureMeter(){
+  if (!DEBUG || meterEl) return;
+  meterEl = document.createElement('div');
+  meterEl.style.cssText = 'position:fixed;left:12px;bottom:72px;z-index:9999;min-width:160px;background:#0b1b2a;border:1px solid #24455f;color:#cfe7ff;border-radius:8px;padding:6px 8px;font:12px/1.2 system-ui';
+  meterEl.innerHTML = 'VAD <span id="m1"></span><br/><div style="height:6px;background:#11263a;border-radius:4px;overflow:hidden"><div id="bar" style="height:6px;width:0;background:#4db0ff"></div></div>';
+  document.body.appendChild(meterEl);
+}
+function updateMeter(rms, thr){
+  if (!DEBUG) return;
+  ensureMeter();
+  const m1 = meterEl.querySelector('#m1');
+  const bar = meterEl.querySelector('#bar');
+  m1.textContent = `rms=${rms.toFixed(4)} thr=${thr.toFixed(4)}`;
+  bar.style.width = Math.min(100, Math.max(0, (rms/thr)*100)) + '%';
+}
 // If your controller dispatches the coach utterance, we’ll capture text for better echo matching
 let lastCoachText = '';
 window.addEventListener('coach:utterance', (e) => {
@@ -74,16 +94,17 @@ window.addEventListener('coach:utterance', (e) => {
   lastCoachAt = Date.now();
 });
 
-// Fallback: at least timestamp the TTS start to ignore close echoes
 window.addEventListener('tts:started', () => {
-  lastCoachAt = Date.now();
   pausedByTTS = true;
-  stop(); // hard stop to avoid picking up TTS output
+  stop();                 // stop MediaRecorder immediately
+  // while TTS is playing, we keep the mic "paused"
 });
+
 window.addEventListener('tts:ended', () => {
   pausedByTTS = false;
   if (getState().voiceEnabled) {
-    setTimeout(() => start(), isIOS ? CFG.COOLDOWN_TTS : 0);
+    // Always give the mic a short breather after Sunny finishes talking
+    setTimeout(() => start(), CFG.COOLDOWN_TTS);   // was 0 on desktop before
   }
 });
 
@@ -169,63 +190,81 @@ export function stop() {
 // ---- Core VAD loop (desktop/full-duplex) ----
 function loop() {
   const buf = new Float32Array(analyser.fftSize);
-  const stepMs = 1000 / CFG.LOOP_HZ;
+  let hotFrames = 0;
+  let speechFrames = 0; // counts hot frames while recording
 
   const tick = () => {
     raf = requestAnimationFrame(tick);
     analyser.getFloatTimeDomainData(buf);
+
     // RMS
     let sum = 0;
-    for (let i = 0; i < buf.length; i++) {
-      const v = buf[i];
-      sum += v * v;
-    }
+    for (let i=0;i<buf.length;i++) sum += buf[i]*buf[i];
     const rms = Math.sqrt(sum / buf.length);
 
-    // Update baseline only when not speaking
-    const now = Date.now();
-    if (!recording) {
-      baseline = (baseline * 0.97) + (rms * 0.03);
-    }
+    // Update baseline when not recording
+    if (!recording) baseline = (baseline * 0.97) + (rms * 0.03);
 
     const threshold = Math.max(CFG.VAD_MIN_RMS, baseline * CFG.VAD_MARGIN);
+    const above = rms > threshold;
 
-    if (!recording && rms > threshold) {
-      openGate();
-    } else if (recording) {
-      // close if below threshold for long enough
-      if (rms < threshold) {
-        if (!lastVoiceTs) lastVoiceTs = now;
-        if (now - lastVoiceTs > CFG.VAD_RECENT_MS) {
-          closeGate();
-        }
-      } else {
+    updateMeter(rms, threshold);
+
+    if (!recording) {
+      hotFrames = above ? (hotFrames + 1) : 0;
+      if (hotFrames >= CFG.OPEN_HOT_FRAMES) {
+        speechFrames = 0;
+        openGate(rms, threshold);
+        hotFrames = 0;
+      }
+    } else {
+      if (above) {
+        speechFrames++;
         lastVoiceTs = 0;
+      } else {
+        if (!lastVoiceTs) lastVoiceTs = Date.now();
+        if (Date.now() - lastVoiceTs > CFG.VAD_RECENT_MS) {
+          const lookedLikeSpeech = (speechFrames >= CFG.MIN_SPEECH_FRAMES);
+          closeGate(lookedLikeSpeech, rms, threshold);
+        }
       }
     }
   };
-
   tick();
 }
 
 // ---- iOS half-duplex bursts ----
 function scheduleIOSBurst() {
   if (pausedByTTS) return;
-  // Record a short fixed window; silence checked server-side or via STT
+  if (Date.now() < hardMuteUntil) {
+    // try again after the mute window
+    const wait = Math.max(50, hardMuteUntil - Date.now() + 50);
+    setTimeout(scheduleIOSBurst, wait);
+    return;
+  }
   startMediaRecorder();
   setTimeout(() => {
     try { mediaRec?.stop(); } catch {}
     recording = false;
     if (getState().voiceEnabled && !pausedByTTS) {
-      setTimeout(scheduleIOSBurst, CFG.COOLDOWN_TTS); // gentle cadence
+      setTimeout(scheduleIOSBurst, CFG.COOLDOWN_TTS);
     }
   }, CFG.IOS_RECORD_MS);
 }
 
 // ---- Gate control ----
-function openGate() {
+function openGate(rms, thr) {
+  // console.debug('[sr] OPEN', rms?.toFixed?.(4), thr?.toFixed?.(4));
   if (recording) return;
   startMediaRecorder();
+}
+
+function closeGate(lookedLikeSpeech = true, rms, thr) {
+  // console.debug('[sr] CLOSE', lookedLikeSpeech, rms?.toFixed?.(4), thr?.toFixed?.(4));
+  if (!recording) return;
+  lastTakeSpeechy = !!lookedLikeSpeech;  // <- robust flag for the *next* onstop
+  try { mediaRec?.stop(); } catch {}
+  recording = false;
 }
 
 function startMediaRecorder() {
@@ -243,11 +282,7 @@ function startMediaRecorder() {
   }
 }
 
-function closeGate() {
-  if (!recording) return;
-  try { mediaRec?.stop(); } catch {}
-  recording = false;
-}
+
 
 function pickMime() {
   // Prefer webm/opus where available; Safari may only allow audio/mp4
@@ -262,40 +297,72 @@ function pickMime() {
   }
   return '';
 }
+function passesLangGuard(text, langCode = 'en-US') {
+  const lang = (langCode || 'en-US').split('-')[0].toLowerCase();
 
+  // All Latin languages (en, es, fr, de, it, pt, etc.) should have Latin letters.
+  const latinish = /^(en|es|fr|de|it|pt|nl|sv|da|no|fi|ro|hu|pl|cs|sk|sl|hr)$/;
+  if (latinish.test(lang)) {
+    const letters = (text.match(/[A-Za-z]/g) || []).length;
+    const nonLatin = (text.match(/[^\x00-\x7F]/g) || []).length;
+    // Require at least 2 Latin letters and keep non-ASCII low relative to letters
+    return letters >= 2 && nonLatin <= Math.max(2, Math.floor(letters * 0.5));
+  }
+
+  // For non-Latin target languages, skip guard (or add specific scripts if needed)
+  return true;
+}
 // ---- On recording finish → send to /transcribe ----
+function looksLikeNoiseText(t) {
+  const s = String(t || '').trim();
+  if (!s) return true;
+  if (s.length <= 2) return true;
+  if (/^[\p{P}\p{S}\p{N}\s]+$/u.test(s)) return true;
+  return false;
+}
 async function onRecordingStop() {
-  recording = false;
   if (!chunks.length) return;
-  if (transcribing) return; // avoid overlapping turns
+   // If VAD decided it wasn't speechy enough, drop before STT
+  if (!lastTakeSpeechy) { chunks = []; lastTakeSpeechy = true; return; }
 
-  // Build blob
+  if (!mediaRec) { chunks = []; return; }
+  if (transcribing) { chunks = []; return; }
+
   const blob = new Blob(chunks, { type: chunks[0]?.type || 'audio/webm' });
   chunks = [];
 
-  // Echo guard: if we just spoke, and transcript will likely echo, we’ll drop it after STT.
-  // (We still send to server; but we’ll discard locally if similarity is high & within window.)
   transcribing = true;
   try {
     const fd = new FormData();
     fd.append('file', blob, 'speech.webm');
-    const res = await fetch('/transcribe', { method: 'POST', body: fd });
-    const data = await res.json().catch(()=> ({}));
+
+    const st = getState();
+    const langPref = (st.currentLang || st.profileLang || 'en-US');
+    const res = await fetch(`/transcribe?lang=${encodeURIComponent(langPref)}`, {
+      method: 'POST',
+      body: fd
+    });
+    const data = await res.json().catch(() => ({}));
 
     const text = (data?.text || '').trim();
+    if (!text || looksLikeNoiseText(text)) { transcribing = false; return; }
     if (!text) { transcribing = false; return; }
 
-    // Echo guard: time + content similarity (very light)
+    // Drop transcripts that clearly don't match selected language (lightweight)
+    if (!passesLangGuard(text, langPref)) {
+      transcribing = false;
+      return;
+    }
+
+    // Echo guard (unchanged)
     if (Date.now() - lastCoachAt < CFG.ECHO_WINDOW_MS) {
       const coach = (lastCoachText || getState()?.lastCoach || '').toString().trim();
       if (coach && looksLikeEcho(text, coach)) {
-        // drop echo
         transcribing = false;
         return;
       }
     }
 
-    // Dispatch events
     window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
   } catch (err) {
     console.warn('[sr] transcribe error', err);
@@ -320,8 +387,11 @@ function looksLikeEcho(s, t) {
   return j >= 0.7;
 }
 
+
 function norm(s) {
-  return s.toLowerCase()
+  return s.normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')          // strip diacritics
+    .toLowerCase()
     .replace(/[\.\,\!\?\-:;'"“”’]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();

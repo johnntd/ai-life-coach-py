@@ -435,18 +435,34 @@ async def chat(body: ChatIn):
     # Language guard
     interpreter_on = bool(body.interpreter)
     lang_name = _lang_name(body.lang)
+
+    # >>> Stronger language lock when interpreter is OFF
     lang_policy = (
         "INTERPRETER_MODE=ON. Detect and translate as requested."
         if interpreter_on
-        else f"INTERPRETER_MODE=OFF. Reply strictly in {lang_name}. Do not switch languages."
+        else (
+            "INTERPRETER_MODE=OFF. LANGUAGE_LOCK=ON. "
+            f"You MUST reply ONLY in {lang_name}. Do NOT mirror the user's language, "
+            "code-switch, or produce bilingual output. If the user speaks in another "
+            f"language, briefly acknowledge and continue in {lang_name} without translating "
+            "their message back into that language."
+        )
     )
-    study_guard = "STUDY_MODE=ON. Keep one step at a time; prefer visuals on the board." if body.study else "STUDY_MODE=OFF."
+    # <<< end change
+
+    study_guard = (
+        "STUDY_MODE=ON. Keep one step at a time; prefer visuals on the board."
+        if body.study else
+        "STUDY_MODE=OFF."
+    )
 
     # History (log sizes only)
     hlen = len(body.history or [])
-    log.info("/chat request: uid=%s mode=%s age=%s lang=%s interp=%s study=%s history=%d board_event=%s",
-             body.uid, body.mode, body.age, body.lang, interpreter_on, body.study, hlen,
-             (body.board_event or {}).get("id"))
+    log.info(
+        "/chat request: uid=%s mode=%s age=%s lang=%s interp=%s study=%s history=%d board_event=%s",
+        body.uid, body.mode, body.age, body.lang, interpreter_on, body.study, hlen,
+        (body.board_event or {}).get("id")
+    )
 
     history_msgs = [
         {"role": "assistant" if h.get("role") == "assistant" else "user", "content": h.get("content", "")}
@@ -531,7 +547,16 @@ async def chat(body: ChatIn):
         user_payload += f"\n[board_event id={ev.get('id')} kind={ev.get('kind')} payload={ev}]"
 
     messages = [
-        {"role": "system", "content": f"{system_prompt}\nAGE={body.age} MODE={body.mode} TUTOR={'ON' if body.tutor else 'OFF'}.\n{lang_policy}\n{study_guard}\nKeep non-interpreter replies concise (≤4 sentences)."},
+        {
+            "role": "system",
+            "content": (
+                f"{system_prompt}\n"
+                f"AGE={body.age} MODE={body.mode} TUTOR={'ON' if body.tutor else 'OFF'}.\n"
+                f"{lang_policy}\n"
+                f"{study_guard}\n"
+                "Keep non-interpreter replies concise (≤4 sentences)."
+            ),
+        },
         *history_msgs,
         {"role": "user", "content": user_payload.strip()},
     ]
@@ -547,8 +572,6 @@ async def chat(body: ChatIn):
     log.info("/chat: model_used=%s reply_len=%d", used, len(reply))
 
     return {"reply": reply, "board": None, "model_used": used}
-
-
 # --- audible fallback: short sine beep WAV ---
 def _make_tone_wav(freq: float = 440.0, duration_ms: int = 700, sample_rate: int = 24000, volume: float = 0.25) -> bytes:
     import wave, struct, math
@@ -721,25 +744,36 @@ async def tts(payload: Dict[str, Any]):
             "Cache-Control": "no-store",
         },
     )
+
 # ---------- /transcribe ----------
+from typing import Optional
+from fastapi import UploadFile, File
+
 @app.post("/transcribe")
-async def transcribe(file: UploadFile = File(...)):
-    data = await file.read()
-    log.info("/transcribe bytes=%d type=%s", len(data or b""), file.content_type)
+async def transcribe(file: UploadFile = File(...), lang: Optional[str] = None):
+    """
+    Transcribe mic audio. We honor ?lang=en-US (or similar) from the client
+    and pass it to the model so it *does not* auto-detect.
+    """
+    prefer = (lang or "en-US").split("-")[0].lower()
+    log.info("/transcribe lang=%s", prefer)
+
     if not client:
-        return {"ok": True, "text": "", "lang": "en-US", "model_used": "dev"}
+        return {"ok": True, "text": "", "lang": prefer, "model_used": "dev"}
+
     try:
+        data = await file.read()
         buf = io.BytesIO(data)
         result = client.audio.transcriptions.create(
             model=TRANSCRIBE_MODEL,
             file=("audio.webm", buf, "audio/webm"),
+            language=prefer,  # <- critical: force language
         )
-        txt = result.text or ""
-        log.info("/transcribe ok text_len=%d", len(txt))
-        return {"ok": True, "text": txt, "lang": "en-US", "model_used": TRANSCRIBE_MODEL}
+        txt = (result.text or "").strip()
+        return {"ok": True, "text": txt, "lang": prefer, "model_used": TRANSCRIBE_MODEL}
     except Exception as e:
         log.exception("/transcribe failed: %s", e)
-        return {"ok": False, "text": "", "lang": "en-US", "model_used": TRANSCRIBE_MODEL}
+        return {"ok": False, "text": "", "lang": prefer, "model_used": TRANSCRIBE_MODEL}
 
 # ---------- /health ----------
 @app.get("/health")
