@@ -1,4 +1,4 @@
-// /static/modules/controller.js  (v25)
+// /static/modules/controller.js  (v26)
 import { getState, set, pushHistory, getFirstName } from 'state';
 import * as API from 'api';
 import * as TTS from 'tts';
@@ -87,38 +87,73 @@ export async function handleUserTurn(text = '', boardEvent = null){
     interpreter: interpreterOn,
     tutor: tutorOn,
     study: !!st.studyEnabled,
-    history: st.history.slice(-12),
+    history: (st.history || []).slice(-12),
     prefs: st.prefs,
     memory: { plan_json: st.plan_json, last_assessed_at: st.last_assessed_at },
     board_event: boardEvent
   };
 
   let out;
-  try { out = await API.chat(payload); }
-  catch (err) { console.error('[controller] chat error', err); setStatus('Network error'); busy=false; return; }
-  if (token !== turnToken) { busy=false; return; }
+  try {
+    out = await API.chat(payload);
+  } catch (err) {
+    console.error('[controller] chat error', err);
+    setStatus('Network error');
+    busy = false;
+    return;
+  }
+  if (token !== turnToken) { busy = false; return; }
 
-  const reply   = (out?.reply || '').trim();
-  const snippet = boardSnippet(out?.board);
-  const rSig = sig(reply), sSig = sig(snippet);
+  // Clean reply (strip "(dev) " prefix)
+  const replyRaw   = String(out?.reply || '').trim();
+  const reply      = replyRaw.replace(/^\(dev\)\s*/i, '');
+  const snippet    = boardSnippet(out?.board);
 
+  // Choose coach text to speak/show
   let coachText = reply || snippet || '';
-  if (reply && snippet && (rSig === sSig || rSig.includes(sSig) || sSig.includes(rSig))) {
-    coachText = reply;
+
+  // Avoid echoing the user's own text
+  if (text && sig(coachText) === sig(text)) coachText = '';
+
+  // If both reply & snippet exist and are near-duplicates, prefer reply
+  if (reply && snippet) {
+    const rSig = sig(reply), sSig = sig(snippet);
+    if (rSig === sSig || rSig.includes(sSig) || sSig.includes(rSig)) {
+      coachText = reply;
+    }
   }
 
-  if (coachText) {
+  // If nothing to say and no new board, bail quietly
+  if (!coachText && !out?.board) { setStatus('Ready'); busy = false; return; }
+
+  const modelUsed = String(out?.model_used || '');
+  const isDev     = modelUsed.toLowerCase() === 'dev';
+
+  // Show bubble only if not dev (you asked to hide dev text in the chat)
+  if (coachText && !isDev) {
     appendCoachOnce(coachText);
-    set({ lastCoach: coachText, _lastCoachAt: Date.now() });
   }
-  setModelTag(out?.model_used || 'model');
 
-  try { if (coachText) await TTS.speak(coachText); } catch {}
+  // Save last coach for echo-guard and SR
+  if (coachText) {
+    set({ lastCoach: coachText, _lastCoachAt: Date.now() });
+    try { window.dispatchEvent(new CustomEvent('coach:utterance', { detail: coachText })); } catch {}
+  }
 
+  setModelTag(modelUsed || 'model');
+
+  // Speak (even in dev so you hear the beep/TTS), only if Voice is ON
+  try {
+    if (coachText && getState().voiceEnabled) {
+      await TTS.speak(coachText);
+    }
+  } catch {}
+
+  // Board sync
   const allowBoard = getState().studyEnabled || !!boardEvent;
-  if (out?.board && allowBoard){
+  if (out?.board && allowBoard) {
     Board.render(out.board);
-  } else if (!allowBoard){
+  } else if (!allowBoard) {
     Board.clear();
   }
 

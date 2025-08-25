@@ -2,7 +2,7 @@
 // Button-first auth UX + profile loading/saving + greeting/resume flow + toasts
 
 import { getState, set, loadSession, loadProfile, setProfile, getFirstName } from 'state';
-import { setStatus, els, setActionActive } from 'ui';
+import { setStatus } from 'ui';
 import * as Ctrl from 'controller';
 
 function firebaseReady() {
@@ -16,14 +16,52 @@ function firebaseReady() {
   } catch (e) { return { ok: false, reason: 'unknown', error: e }; }
 }
 
-const $id = (id) => document.getElementById(id);
+const $id  = (id) => document.getElementById(id);
 const show = (el, on = true) => { if (!el) return; el.classList.toggle('hidden', !on); };
+const openDialog = (dlg) => { try { dlg?.showModal?.(); } catch {} if (!dlg?.open) dlg?.setAttribute?.('open',''); };
+const closeDialog = (dlg) => { try { dlg?.close?.(); } catch {} dlg?.removeAttribute?.('open'); };
 
 // Flags for “complete profile” flow (no Firebase call)
 let PROFILE_ONLY = false;
 let LAST_IS_RETURNING = false;
+let INIT_WIRED = false;
 
-export function init() {
+/** Apply age-based defaults and notify the rest of the app */
+function applyAgeDefaults() {
+  const st = getState();
+  const age = Number(st?.age ?? 18);
+
+  const isKid   = age < 13;
+  const isTeen  = age >= 13 && age <= 17;
+  const isAdult = age >= 18;
+
+  const profileLang = st.profileLang || st.lang || st.currentLang || 'en-US';
+
+  set({
+    // Role mode by age (NOT interpreter)
+    mode: isKid ? 'child' : (isTeen ? 'teen' : 'adult'),
+
+    // Feature flags
+    tutorActive : (isKid || isTeen),          // Tutor ON for kids/teens
+    voiceEnabled: (isKid || isAdult),         // Voice ON for kids/adults, OFF for teens
+
+    // Language lock to profile
+    profileLang,
+    currentLang: profileLang,
+  });
+
+  // Let app.js update pills and start/stop SR
+  window.dispatchEvent(new Event('profile:loaded'));
+  window.dispatchEvent(new Event('login:ready'));
+}
+
+function wireOnceOrDefer() {
+  if (INIT_WIRED) return true;
+  // We need the buttons/forms to exist
+  if (!$id('openLoginBtn') || !$id('openSignupBtn') || !$id('authDialog')) return false;
+
+  INIT_WIRED = true;
+
   // Buttons in the main UI
   const openLoginBtn  = $id('openLoginBtn');
   const openSignupBtn = $id('openSignupBtn');
@@ -33,23 +71,36 @@ export function init() {
   const dlg   = $id('authDialog');
   const title = $id('authModeTitle');
 
-  const loginForm = $id('loginForm');
-  const loginEmail = $id('loginEmail');
+  const loginForm     = $id('loginForm');
+  const loginEmail    = $id('loginEmail');
   const loginPassword = $id('loginPassword');
-  const loginBtn = $id('loginBtn');
+  const loginBtn      = $id('loginBtn');
   const switchToSignupBtn = $id('switchToSignupBtn');
   const authCloseBtn1 = $id('authCloseBtn1');
 
-  const signupForm = $id('signupForm');
-  const signupName = $id('signupName');
-  const signupSex = $id('signupSex');
-  const signupAge = $id('signupAge');
-  const signupLang = $id('signupLang');
-  const signupEmail = $id('signupEmail');
+  const signupForm     = $id('signupForm');
+  const signupName     = $id('signupName');
+  const signupSex      = $id('signupSex');
+  const signupAge      = $id('signupAge');
+  const signupLang     = $id('signupLang');
+  const signupEmail    = $id('signupEmail');
   const signupPassword = $id('signupPassword');
-  const signupBtn = $id('signupBtn');
+  const signupBtn      = $id('signupBtn');
   const switchToLoginBtn = $id('switchToLoginBtn');
-  const authCloseBtn2 = $id('authCloseBtn2');
+  const authCloseBtn2  = $id('authCloseBtn2');
+
+  function openLogin(){
+    if (title) title.textContent = 'Log in';
+    show(loginForm, true); show(signupForm, false);
+    openDialog(dlg);
+    setTimeout(()=> loginEmail?.focus(), 0);
+  }
+  function openSignup(){
+    if (title) title.textContent = 'Create your profile';
+    show(loginForm, false); show(signupForm, true);
+    openDialog(dlg);
+    setTimeout(()=> signupName?.focus(), 0);
+  }
 
   // Openers
   openLoginBtn?.addEventListener('click', openLogin);
@@ -63,73 +114,8 @@ export function init() {
   signupForm?.addEventListener('submit', (e)=>{ e.preventDefault(); signup(); });
   switchToSignupBtn?.addEventListener('click', openSignup);
   switchToLoginBtn?.addEventListener('click', openLogin);
-  authCloseBtn1?.addEventListener('click', ()=> dlg?.close());
-  authCloseBtn2?.addEventListener('click', ()=> dlg?.close());
-
-  function openLogin(){
-    title.textContent = 'Log in';
-    show(loginForm, true); show(signupForm, false);
-    dlg?.showModal?.(); setTimeout(()=> loginEmail?.focus(), 0);
-  }
-  function openSignup(){
-    title.textContent = 'Create your profile';
-    show(loginForm, false); show(signupForm, true);
-    dlg?.showModal?.(); setTimeout(()=> signupName?.focus(), 0);
-  }
-
-  // Firebase state
-  const fb = firebaseReady();
-  if (fb.ok) {
-    try {
-      fb.app.auth().setPersistence(window.firebase.auth.Auth.Persistence.LOCAL).catch(()=>{});
-      fb.app.auth().onAuthStateChanged(async user => {
-        const signedIn = !!user;
-        show(openLoginBtn, !signedIn);
-        show(openSignupBtn, !signedIn);
-        show(logoutBtn, signedIn);
-
-        if (!signedIn) {
-          set({ uid: null, user: null });
-          setStatus('Signed out', { toast: true });
-          return;
-        }
-
-        const safe = { uid: user.uid, displayName: user.displayName || '', email: user.email || '' };
-        set({ uid: user.uid, user: safe });
-
-        // Visible confirmation
-        setStatus(`Signed in as ${safe.email || getFirstName()}`, { toast: true, kind: 'success' });
-
-        // Load session (history/memory) + profile
-        const { isReturning } = loadSession(user.uid);
-        LAST_IS_RETURNING = isReturning;
-
-        const prof = loadProfile(user.uid);
-        if (!prof.hasProfile) {
-          // Complete profile locally (no extra Firebase call)
-          PROFILE_ONLY = true;
-          title.textContent = 'Complete your profile';
-          signupBtn.textContent = 'Save profile';
-          signupEmail.value = safe.email || '';
-          show(loginForm, false); show(signupForm, true);
-          dlg?.showModal?.();
-          setStatus('Signed in — please complete your profile', { toast: true });
-          return;
-        }
-
-        // Apply audio default to the Voice pill
-        setActionActive(els.voiceBtn, getState().voiceEnabled);
-
-        // Kick off greeting/assessment/resume
-        dlg?.close();
-        await Ctrl.afterLoginBootstrap({ isReturning });
-      });
-    } catch {
-      devSignedOut();
-    }
-  } else {
-    devSignedOut();
-  }
+  authCloseBtn1?.addEventListener('click', ()=> closeDialog(dlg));
+  authCloseBtn2?.addEventListener('click', ()=> closeDialog(dlg));
 
   // ---- Actions ----
 
@@ -153,7 +139,9 @@ export function init() {
       if(!prof.hasProfile){
         setProfile({ name: email.split('@')[0], sex:'', age:30, lang:'en-US' });
       }
-      setActionActive(els.voiceBtn, getState().voiceEnabled);
+
+      applyAgeDefaults();
+      closeDialog(dlg);
       await Ctrl.afterLoginBootstrap({ isReturning });
       return;
     }
@@ -179,14 +167,13 @@ export function init() {
     if (PROFILE_ONLY) {
       try {
         setProfile({ name: name || getFirstName(), sex, age, lang });
-        setActionActive(els.voiceBtn, getState().voiceEnabled);
+        applyAgeDefaults();
         setStatus('Profile saved', { toast: true, kind: 'success' });
-        dlg?.close();
+        closeDialog(dlg);
         await Ctrl.afterLoginBootstrap({ isReturning: LAST_IS_RETURNING });
       } finally {
         PROFILE_ONLY = false;
-        signupBtn.textContent = 'Create account';
-        signupBtn.disabled = false;
+        if (signupBtn){ signupBtn.textContent = 'Create account'; signupBtn.disabled = false; }
       }
       return;
     }
@@ -202,25 +189,23 @@ export function init() {
       const safe = { uid:'dev-uid', displayName: name||email, email: email||'dev@local' };
       set({ uid:safe.uid, user:safe });
       setProfile({ name, sex, age, lang });
-      setActionActive(els.voiceBtn, getState().voiceEnabled);
+      applyAgeDefaults();
       setStatus(`Signed up (dev) as ${safe.email}`, { toast: true, kind: 'success' });
-      dlg?.close();
+      closeDialog(dlg);
       const { isReturning } = loadSession(safe.uid);
       await Ctrl.afterLoginBootstrap({ isReturning });
       return;
     }
 
     // Real Firebase signup
-    signupBtn.disabled = true;
-    const prevLabel = signupBtn.textContent;
-    signupBtn.textContent = 'Creating…';
+    if (signupBtn){ signupBtn.disabled = true; signupBtn.textContent = 'Creating…'; }
     setStatus('Creating account…', { toast: true });
 
     try{
       await fb.app.auth().createUserWithEmailAndPassword(email, pass);
       if(name){ try { await fb.app.auth().currentUser.updateProfile({ displayName: name }); } catch {} }
       setProfile({ name, sex, age, lang });
-      setActionActive(els.voiceBtn, getState().voiceEnabled);
+      applyAgeDefaults();
       setStatus('Account created — signing you in…', { toast: true, kind: 'success' });
       // onAuthStateChanged will fire next and handle greeting/assessment
     } catch(e){
@@ -229,7 +214,7 @@ export function init() {
         try{
           await fb.app.auth().signInWithEmailAndPassword(email, pass);
           setProfile({ name: name || (window.firebase.auth().currentUser?.displayName||''), sex, age, lang });
-          setActionActive(els.voiceBtn, getState().voiceEnabled);
+          applyAgeDefaults();
         }catch(err){
           setStatus(err?.message || 'Auto-login failed', { toast: true, kind: 'error' });
         }
@@ -237,8 +222,7 @@ export function init() {
         setStatus(e?.message || 'Sign up failed', { toast: true, kind: 'error' });
       }
     } finally {
-      signupBtn.textContent = prevLabel;
-      signupBtn.disabled = false;
+      if (signupBtn){ signupBtn.textContent = 'Create account'; signupBtn.disabled = false; }
     }
   }
 
@@ -249,11 +233,85 @@ export function init() {
     catch(e){ setStatus(e?.message || 'Logout failed', { toast: true, kind: 'error' }); }
   }
 
+  // Firebase state
+  const fb = firebaseReady();
+  if (fb.ok) {
+    try {
+      fb.app.auth().setPersistence(window.firebase.auth.Auth.Persistence.LOCAL).catch(()=>{});
+      fb.app.auth().onAuthStateChanged(async user => {
+        const signedIn = !!user;
+
+        show($id('openLoginBtn'),  !signedIn);
+        show($id('openSignupBtn'), !signedIn);
+        show($id('logoutBtn'),      signedIn);
+
+        if (!signedIn) {
+          set({ uid: null, user: null });
+          setStatus('Signed out', { toast: true });
+          return;
+        }
+
+        const safe = { uid: user.uid, displayName: user.displayName || '', email: user.email || '' };
+        set({ uid: user.uid, user: safe });
+
+        setStatus(`Signed in as ${safe.email || getFirstName()}`, { toast: true, kind: 'success' });
+
+        // Load session (history/memory) + profile
+        const { isReturning } = loadSession(user.uid);
+        LAST_IS_RETURNING = isReturning;
+
+        const prof = loadProfile(user.uid);   // hydrates state with name/age/lang if stored
+        if (!prof.hasProfile) {
+          // Complete profile locally (no extra Firebase call)
+          PROFILE_ONLY = true;
+          const title = $id('authModeTitle');
+          const signupBtn = $id('signupBtn');
+          const signupEmail = $id('signupEmail');
+
+          if (title) title.textContent = 'Complete your profile';
+          if (signupBtn) signupBtn.textContent = 'Save profile';
+          if (signupEmail) signupEmail.value = safe.email || '';
+
+          show($id('loginForm'), false);
+          show($id('signupForm'), true);
+          openDialog($id('authDialog'));
+          setStatus('Signed in — please complete your profile', { toast: true });
+          return;
+        }
+
+        // With a profile present, apply age defaults and continue
+        applyAgeDefaults();
+
+        closeDialog($id('authDialog'));
+        await Ctrl.afterLoginBootstrap({ isReturning });
+      });
+    } catch {
+      // Firebase available but something went wrong; fall back
+      devSignedOut();
+    }
+  } else {
+    devSignedOut();
+  }
+
   function devSignedOut(){
     show($id('openLoginBtn'), true);
     show($id('openSignupBtn'), true);
     show($id('logoutBtn'), false);
     set({ uid:null, user:null });
     setStatus('Signed out (dev)', { toast: true });
+  }
+
+  return true;
+}
+
+export function init() {
+  // If DOM not ready, wire after content is loaded
+  if (!wireOnceOrDefer()) {
+    if (document.readyState === 'loading') {
+      window.addEventListener('DOMContentLoaded', () => wireOnceOrDefer(), { once: true });
+    } else {
+      // DOM is ready but elements not yet in DOM (rare), try shortly
+      setTimeout(() => wireOnceOrDefer(), 0);
+    }
   }
 }

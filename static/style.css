@@ -134,4 +134,36 @@ body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,
 
 /* Links */
 a{color:var(--accent); text-decoration:none}
+/* Keep rows stacked and ensure the footer is on top & clickable */
+#app {
+  display: grid;
+  grid-template-rows: auto auto auto 1fr auto auto; /* status, board, options, chat, input, auth */
+  height: 100vh;
+}
+
+/* Normal stacking for content rows */
+#statusBar, #studyBoard, .options, #chatPane, #inputBar {
+  position: relative;
+  z-index: 1;
+}
+
+/* Footer auth bar sits above everything so it receives clicks */
+#authBar {
+  position: sticky;          /* stays visible */
+  bottom: 0;
+  z-index: 50;               /* higher than the options/chat panes */
+  background: rgba(6, 26, 48, 0.95);
+  backdrop-filter: blur(4px);
+  pointer-events: auto;      /* explicitly allow clicks */
+}
+
+/* Make sure the modal sits on the very top when opened */
+dialog.modal {
+  z-index: 1000;
+}
+/* Ensure decorative overlays never eat clicks */
+#boardPreviewWrap,
+.board-overlay {
+  pointer-events: none;
+}
 a:hover{text-decoration:underline}

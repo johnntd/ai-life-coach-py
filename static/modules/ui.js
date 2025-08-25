@@ -1,101 +1,131 @@
-// static/modules/ui.js
-// DOM helpers and chat/board UX that preserve your existing layout
-const $  = (s)=> document.querySelector(s);
-const $$ = (s)=> Array.from(document.querySelectorAll(s));
+// /static/modules/ui.js  (v35) — lazy DOM getters so listeners bind reliably
 
-export const els = {
-  log: $('#log'),
-  model: $('#model'),
-  text: $('#text'),
-  send: $('#send'),
-  // status element in the header
-  authStatus: $('#authStatus') || $('#status'),
-  status:     $('#authStatus') || $('#status'),
-
-  // audio element
-  ttsAudio: $('#ttsAudio'),
+// Map logical names → DOM ids
+const ID = {
+  // status/model
+  authStatus: 'authStatus',
+  model: 'model',
 
   // board
-  studyBoard: $('#studyBoard'),
-  boardContent: $('#boardContent'),
-  boardPreviewWrap: $('#boardPreviewWrap'),
-  boardPreview: $('#boardPreview'),
+  studyBoard: 'studyBoard',
+  boardContent: 'boardContent',
+  boardPreviewWrap: 'boardPreviewWrap',
+  boardPreview: 'boardPreview',
 
-  // controls
-  moreMenu: $('#moreMenu'),
-  fileInput: $('#fileInput'),
-  cameraBtn: $('#cameraBtn'),
-  uploadBtn: $('#uploadBtn'),
-  studyBtn: $('#studyBtn'),
-  interpreterBtn: $('#interpreterBtn'),
-  tutorBtn: $('#tutorBtn'),
-  voiceBtn: $('#voiceBtn'),
+  // options
+  studyBtn: 'studyBtn',
+  interpreterBtn: 'interpreterBtn',
+  tutorBtn: 'tutorBtn',
+  voiceBtn: 'voiceBtn',
+  cameraBtn: 'cameraBtn',
+  uploadBtn: 'uploadBtn',
 
-  // camera modal
-  cameraModal: $('#cameraModal'),
-  cameraVideo: $('#cameraVideo'),
-  cameraCanvas: $('#cameraCanvas'),
-  sendSnapshotBtn: $('#sendSnapshotBtn'),
+  // chat
+  log: 'log',
+  text: 'text',
+  send: 'send',
 
-  // auth buttons (inside the page header/footer)
-  loginBtn:  $('#loginBtn'),
-  signupBtn: $('#signupBtn'),
-  logoutBtn: $('#logoutBtn'),
+  // auth bar + dialog
+  openLoginBtn: 'openLoginBtn',
+  openSignupBtn: 'openSignupBtn',
+  logoutBtn: 'logoutBtn',
+  authDialog: 'authDialog',
+  authModeTitle: 'authModeTitle',
+  loginForm: 'loginForm',
+  loginEmail: 'loginEmail',
+  loginPassword: 'loginPassword',
+  loginBtn: 'loginBtn',
+  switchToSignupBtn: 'switchToSignupBtn',
+  authCloseBtn1: 'authCloseBtn1',
+  signupForm: 'signupForm',
+  signupName: 'signupName',
+  signupSex: 'signupSex',
+  signupAge: 'signupAge',
+  signupLang: 'signupLang',
+  signupEmail: 'signupEmail',
+  signupPassword: 'signupPassword',
+  signupBtn: 'signupBtn',
+  switchToLoginBtn: 'switchToLoginBtn',
+  authCloseBtn2: 'authCloseBtn2',
+
+  // uploads / camera
+  fileInput: 'fileInput',
+  cameraModal: 'cameraModal',
+  cameraVideo: 'cameraVideo',
+  cameraCanvas: 'cameraCanvas',
+  sendSnapshotBtn: 'sendSnapshotBtn',
+
+  // audio
+  ttsAudio: 'ttsAudio',
 };
 
-export function appendBubble(role, text){
-  const div = document.createElement('div');
-  div.className = role === 'user' ? 'bubble user' : 'bubble coach';
-  div.textContent = text;
-  els.log?.appendChild(div);
-  els.log?.scrollTo({ top: els.log.scrollHeight, behavior: 'smooth' });
-}
-
-export function setModelTag(s){ if(els.model) els.model.textContent = s; }
-
-let lastStatus = '';
-export function setStatus(s, opts = {}) {
-  if (s == null) return;
-  if (els.authStatus) {
-    els.authStatus.textContent = String(s);
-    pulse(els.authStatus);
+// Lazy proxy: every property access does a fresh query
+export const els = new Proxy({}, {
+  get(_, key) {
+    const id = ID[key] || String(key);
+    return document.getElementById(id);
   }
-  if (opts.toast) toast(String(s), opts.kind);
-  lastStatus = String(s);
+});
+
+// ----- UI helpers used around the app -----
+
+export function setStatus(msg, { toast = false, kind = 'info' } = {}) {
+  const a = els.authStatus;
+  if (a) a.textContent = msg || '';
+  if (toast && msg) showToast(msg, kind);
 }
 
-// Minimal toast (no CSS file needed)
-export function toast(msg, kind = 'info') {
-  let wrap = document.getElementById('sunny-toast-wrap');
-  if (!wrap) {
-    wrap = document.createElement('div');
-    wrap.id = 'sunny-toast-wrap';
-    Object.assign(wrap.style, {
-      position:'fixed', right:'12px', bottom:'12px', zIndex: 2147483647,
-      display:'flex', flexDirection:'column', gap:'8px', pointerEvents:'none'
+export function setModelTag(text) {
+  const m = els.model;
+  if (m) m.textContent = `Model: ${text || '—'}`;
+}
+
+export function setActionActive(el, on = true) {
+  if (!el) return;
+  el.classList.toggle('active', !!on);
+  // Keep pill labels consistent if they have <b>ON/OFF</b>
+  try {
+    if (el.id === 'studyBtn') el.innerHTML = `🎓 Study: <b>${on ? 'ON' : 'OFF'}</b>`;
+    if (el.id === 'voiceBtn') el.innerHTML = `🔊 Voice: <b>${on ? 'ON' : 'OFF'}</b>`;
+    if (el.id === 'interpreterBtn') el.innerHTML = `🌐 Interpreter: <b>${on ? 'ON' : 'OFF'}</b>`;
+    if (el.id === 'tutorBtn') el.innerHTML = `🧭 Tutor: <b>${on ? 'ON' : 'OFF'}</b>`;
+  } catch {}
+}
+
+export function appendBubble(role, text) {
+  const log = els.log; if (!log) return;
+  const b = document.createElement('div');
+  b.className = `bubble ${role}`;
+  b.textContent = String(text || '');
+  log.appendChild(b);
+  // autoscroll
+  try { log.scrollTop = log.scrollHeight; } catch {}
+}
+
+export function ensureBoardOpen() {
+  // Your board is always visible now, but keep this to match older calls
+  return !!els.studyBoard;
+}
+
+export function toast(msg) { showToast(msg, 'info'); }
+
+// --- tiny toast ---
+let toastTimer = 0;
+function showToast(message, kind = 'info') {
+  try { clearTimeout(toastTimer); } catch {}
+  let t = document.getElementById('___toast');
+  if (!t) {
+    t = document.createElement('div');
+    t.id = '___toast';
+    Object.assign(t.style, {
+      position: 'fixed', left: '50%', bottom: '18px', transform: 'translateX(-50%)',
+      padding: '10px 14px', borderRadius: '10px', zIndex: 10000,
+      background: kind === 'error' ? '#5f1f2a' : (kind === 'success' ? '#1f5f2a' : '#103051'),
+      color: '#cfe7ff', border: '1px solid #24455f', boxShadow: '0 6px 16px rgba(0,0,0,.3)'
     });
-    document.body.appendChild(wrap);
+    document.body.appendChild(t);
   }
-  const node = document.createElement('div');
-  node.textContent = msg;
-  node.role = 'status';
-  Object.assign(node.style, {
-    pointerEvents:'auto',
-    padding:'10px 12px', borderRadius:'10px',
-    background: kind === 'error' ? 'rgba(244,67,54,.95)'
-             : kind === 'success' ? 'rgba(76,175,80,.95)'
-             : 'rgba(33,33,33,.95)',
-    color:'#fff', boxShadow:'0 6px 20px rgba(0,0,0,.25)', maxWidth:'320px',
-    transition:'opacity .3s', opacity:'1'
-  });
-  wrap.appendChild(node);
-  setTimeout(()=>{ node.style.opacity='0'; setTimeout(()=> node.remove(), 320); }, 2400);
+  t.textContent = message;
+  t.style.opacity = '1';
+  toastTimer = setTimeout(() => { t.style.opacity = '0'; }, 1800);
 }
-
-function pulse(el){
-  try { el.animate([{opacity:.75},{opacity:1}], {duration:250, iterations:1}); } catch {}
-}
-
-export function setActionActive(el, on){ if(!el) return; el.classList.toggle('active', !!on); }
-export function ensureBoardOpen(){ els.studyBoard?.classList.add('open'); }
-export function ensureBoardClosed(){ els.studyBoard?.classList.remove('open'); }

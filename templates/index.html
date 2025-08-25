@@ -17,22 +17,64 @@
 <script type="importmap">
 {
   "imports": {
-    "api": "/static/modules/api.js?v=22",
-    "state": "/static/modules/state.js?v=19",
-    "ui": "/static/modules/ui.js?v=19",
-    "auth": "/static/modules/auth.js?v=19",
-    "sr": "/static/modules/sr.js?v=24",
-    "tts": "/static/modules/tts.js?v=22",
-    "board": "/static/modules/board.js?v=20",
-    "controller": "/static/modules/controller.js?v=23",
-    "media": "/static/modules/media.js?v=19",
-    "/static/firebase-init.js": "/static/firebase-init.js?v=19",
-    "/static/app.js": "/static/app.js?v=20"
+    "api": "/static/modules/api.js?v=31",
+    "state": "/static/modules/state.js?v=31",
+    "ui": "/static/modules/ui.js?v=30",
+    "auth": "/static/modules/auth.js?v=32",
+    "sr": "/static/modules/sr.js?v=31",
+    "tts": "/static/modules/tts.js?v=33",
+    "board": "/static/modules/board.js?v=33",
+    "controller": "/static/modules/controller.js?v=33",
+    "media": "/static/modules/media.js?v=31",
+    "/static/firebase-init.js": "/static/firebase-init.js?v=30",
+    "/static/app.js": "/static/app.js?v=33"
   }
 }
 </script>
 
   <!-- App entry (import order: init Firebase → app) -->
+<!-- App entry (robust loader with diagnostics) -->
+<script type="module">
+  const statusEl = document.getElementById('authStatus');
+
+  async function start(version) {
+    // Load Firebase first
+    await import(`/static/firebase-init.js?v=${version}`);
+    // Load the app; if any submodule import inside fails, this throw will be caught
+    await import(`/static/app.js?v=${version}`);
+    console.log('[Sunny] App started OK');
+  }
+
+  (async () => {
+    const v = (new URL(location.href)).searchParams.get('v') || 'boot';
+    try {
+      await start(v);
+    } catch (e) {
+      console.error('[Sunny] Startup failed (first try)', e);
+      // Show a visible hint in the status bar
+      if (statusEl) statusEl.textContent = 'Startup error — open DevTools ➜ Console';
+      // Try one cache-busted retry
+      try {
+        const bust = Date.now().toString();
+        console.warn('[Sunny] Retrying with cache-buster', bust);
+        await start(bust);
+        if (statusEl) statusEl.textContent = 'Ready';
+      } catch (e2) {
+        console.error('[Sunny] Startup failed (retry)', e2);
+        if (statusEl) statusEl.textContent = 'Startup failed — see Console';
+      }
+    }
+  })();
+</script>
+
+<!-- Optional quick self-check: verify modules are resolvable via import map -->
+<script type="module">
+  const mods = ['api','state','ui','auth','sr','tts','board','controller','media'];
+  for (const m of mods) {
+    try { await import(m); console.log('[Sunny][check] ok:', m); }
+    catch (err) { console.error('[Sunny][check] FAIL:', m, err); }
+  }
+</script>
   <script type="module">
     import "/static/firebase-init.js";
     import "/static/app.js";
@@ -150,5 +192,11 @@
       </form>
     </div>
   </dialog>
+  <script>
+    (function hardenAuthFooter(){
+      const bar = document.getElementById('authBar');
+      if (bar) bar.style.pointerEvents = 'auto';
+    })();
+  </script>
 </body>
 </html>

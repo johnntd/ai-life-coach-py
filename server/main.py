@@ -1,299 +1,778 @@
-# main.py — Sunny v6 FastAPI backend (serves frontend too)
-# Contracts: /, /static/*, /chat, /analyze, /tts, /transcribe, /tasks, /health, /calendar/summary
-# Env:
-#   OPENAI_API_KEY=...
-#   PRIMARY_MODEL=gpt-4o
-#   FALLBACK_MODEL=gpt-4o-mini
-#   TTS_MODEL=gpt-4o-mini-tts
-#   TRANSCRIBE_MODEL=gpt-4o-mini-transcribe
-#   ALLOWED_ORIGINS=*
-
-import io
-import os
-import time
+# server/main.py — Sunny app with detailed logging & diagnostics
+import os, io, re, json, random, base64, time, logging
+from typing import Any, Dict, List, Optional, Tuple, DefaultDict
+from collections import defaultdict
 from pathlib import Path
-from typing import List, Optional, Dict, Any
 
-from fastapi import FastAPI, UploadFile, File
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, HTMLResponse
+from fastapi import FastAPI, UploadFile, File, Request
+from fastapi.responses import FileResponse, Response, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from dotenv import load_dotenv
 
-# OpenAI SDK v1
+# ---------- Logging setup ----------
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+logging.basicConfig(
+    level=LOG_LEVEL,
+    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+)
+log = logging.getLogger("sunny")
+
+# ---------- Environment / Model names ----------
+PRIMARY_MODEL    = os.getenv("PRIMARY_MODEL", "gpt-4o")
+FALLBACK_MODEL   = os.getenv("FALLBACK_MODEL", "gpt-4o-mini")
+TTS_MODEL        = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")    # set to "tts-1" if you prefer
+TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
+ALLOWED_ORIGINS  = os.getenv("ALLOWED_ORIGINS", "*")
+
+def _mask(s: Optional[str]) -> str:
+    if not s: return ""
+    s = str(s)
+    return ("*" * max(0, len(s) - 4)) + s[-4:]
+
+# Optional OpenAI client (safe fallback when unavailable)
 try:
     from openai import OpenAI
-except Exception:
-    OpenAI = None  # type: ignore
-
-load_dotenv()
-
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
-PRIMARY_MODEL = os.getenv("PRIMARY_MODEL", "gpt-4o")
-FALLBACK_MODEL = os.getenv("FALLBACK_MODEL", "gpt-4o-mini")
-TTS_MODEL = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")
-TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
-ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*")
-
-client = OpenAI(api_key=OPENAI_API_KEY) if (OPENAI_API_KEY and OpenAI) else None
-
-# ---- Paths for serving frontend ----
-BASE_DIR = Path(__file__).resolve().parents[1]  # project root (.. from server/main.py)
-TEMPLATES_DIR = BASE_DIR / "templates"
-STATIC_DIR = BASE_DIR / "static"
+    client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+    log.info("OpenAI client: OK (key=%s)", _mask(os.getenv("OPENAI_API_KEY")))
+except Exception as e:
+    client = None
+    log.warning("OpenAI client: NOT available (%s)", e)
 
 app = FastAPI()
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"] if ALLOWED_ORIGINS == "*" else [ALLOWED_ORIGINS],
-    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    allow_credentials=True,
 )
 
-# Serve /static/* and index.html at /
+
+# ---- Path setup & static mounts (matches your layout) ----
+# project/
+# ├── server/main.py  (this file)
+# ├── templates/index.html
+# └── static/
+#     ├── app.js
+#     ├── style.css
+#     └── modules/ (state.js, ui.js, auth.js, sr.js, tts.js, board.js, controller.js, media.js)
+BASE_DIR      = Path(__file__).resolve().parent.parent
+TEMPLATES_DIR = BASE_DIR / "templates"
+STATIC_DIR    = BASE_DIR / "static"
+INDEX_FILE    = TEMPLATES_DIR / "index.html"
+
+# Serve /static/... from ./static
+if not STATIC_DIR.exists():
+    log.error("STATIC_DIR missing: %s", STATIC_DIR)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-@app.get("/", response_class=HTMLResponse)
+# ---------- Startup diagnostics ----------
+@app.on_event("startup")
+async def on_startup():
+    log.info("========== Sunny server starting ==========")
+    log.info("Base dir      : %s", BASE_DIR)
+    log.info("Templates dir : %s (exists=%s)", TEMPLATES_DIR, TEMPLATES_DIR.exists())
+    log.info("Static dir    : %s (exists=%s)", STATIC_DIR, STATIC_DIR.exists())
+    log.info("Index file    : %s (exists=%s)", INDEX_FILE, INDEX_FILE.exists())
+    log.info("Models: PRIMARY=%s | FALLBACK=%s | TTS=%s | TRANSCRIBE=%s",
+             PRIMARY_MODEL, FALLBACK_MODEL, TTS_MODEL, TRANSCRIBE_MODEL)
+    log.info("CORS allowed origins: %s", ALLOWED_ORIGINS)
+    if STATIC_DIR.exists():
+        # quick visibility into expected client files
+        main_js = STATIC_DIR / "app.js"
+        style   = STATIC_DIR / "style.css"
+        modules = STATIC_DIR / "modules"
+        log.info("Check files: app.js=%s  style.css=%s  modules=%s",
+                 main_js.exists(), style.exists(), modules.exists())
+        if modules.exists():
+            try:
+                names = sorted([p.name for p in modules.iterdir() if p.is_file()])
+                log.info("modules/ contains: %s", ", ".join(names))
+            except Exception as e:
+                log.warning("Unable to list modules/: %s", e)
+    log.info("===========================================")
+
+
+# ---------- Request logging middleware ----------
+@app.middleware("http")
+async def log_requests(request: Request, call_next):
+    t0 = time.perf_counter()
+    path = request.url.path
+    method = request.method
+    ua = request.headers.get("user-agent", "")[:160]
+    ref = request.headers.get("referer", "")[:160]
+    cl = request.headers.get("content-length", "0")
+    log.info("→ %s %s  UA=%s  Ref=%s  CL=%s", method, path, ua, ref, cl)
+
+    try:
+        response = await call_next(request)
+    except Exception as e:
+        dt = (time.perf_counter() - t0) * 1000
+        log.exception("✖ %s %s raised %s after %.1fms", method, path, e.__class__.__name__, dt)
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+    dt = (time.perf_counter() - t0) * 1000
+    log.info("← %s %s  %s  %.1fms", method, path, getattr(response, "status_code", "?"), dt)
+    return response
+
+
+# Serve index.html from ./templates
+@app.get("/")
 async def root():
-    index_path = TEMPLATES_DIR / "index.html"
-    return index_path.read_text(encoding="utf-8")
+    if INDEX_FILE.exists():
+        log.info("Serving index.html")
+        return FileResponse(str(INDEX_FILE))
+    msg = "templates/index.html not found. Expected at: " + str(INDEX_FILE)
+    log.error(msg)
+    return Response(content=msg, status_code=500, media_type="text/plain")
 
-# Optional convenience route if you visit /templates/index.html directly
-@app.get("/templates/index.html", response_class=HTMLResponse)
-async def index_alias():
-    return (TEMPLATES_DIR / "index.html").read_text(encoding="utf-8")
 
-# ---------- Models ----------
+# ---------- Schemas ----------
 class ChatIn(BaseModel):
     user_text: Optional[str] = ""
-    include_seed: bool = False
-    uid: Optional[str] = None
-    name: Optional[str] = None
-    age: Optional[int] = None
-    mode: str = "adult"
-    lang: str = "en-US"           # the runtime language for this turn
-    profile_lang: Optional[str] = None
-    no_lang_guess: bool = False   # <- NEW: lock to profile/lang unless interpreter
-    interpreter: bool = False
-    tutor: bool = False
-    study: bool = True
-    history: list = []
-    prefs: dict = {}
-    memory: dict = {}
-    goals: list = []
-    board_event: Optional[dict] = None
+    include_seed: Optional[bool] = False
+    uid: Optional[str] = ""
+    name: Optional[str] = ""
+    age: Optional[int] = 18
+    mode: Optional[str] = "adult"
+    lang: Optional[str] = "en-US"
+    profile_lang: Optional[str] = "en-US"
+    no_lang_guess: Optional[bool] = True
+    interpreter: Optional[bool] = False
+    tutor: Optional[bool] = False
+    study: Optional[bool] = False
+    history: Optional[List[Dict[str, Any]]] = []
+    prefs: Optional[Dict[str, Any]] = {}
+    memory: Optional[Dict[str, Any]] = {}
+    board_event: Optional[Dict[str, Any]] = None
 
 class ChatOut(BaseModel):
     reply: str
     board: Optional[Dict[str, Any]] = None
     model_used: str
 
-# ---------- Utilities ----------
-
-SYSTEM_FALLBACK = (
-    "You are Sunny, a concise, kind life/study coach for three modes: Child (<13), "
-    "Teen (13–17), Adult (18+). Detect and use the session language. Unless acting "
-    "as an interpreter, keep replies to 4 sentences or fewer. When teaching or quizzing, "
-    "you may include an authoritative Study Board JSON (text|steps|quiz|input|table|chart|image|youtube|code)."
-)
-
+# ---------- Prompt & model helpers ----------
 def read_system_prompt() -> str:
+    """Load system prompt if present; otherwise use a sane default."""
     path = BASE_DIR / "prompts" / "coach_system_prompt.md"
+    if path.exists():
+        try:
+            txt = path.read_text(encoding="utf-8")
+            log.info("Loaded system prompt: %s (chars=%d)", path, len(txt))
+            return txt
+        except Exception as e:
+            log.warning("Failed reading prompt %s: %s", path, e)
+    return (
+        "You are Sunny, a concise multi-age study/life coach.\n"
+        "- Reply only in the user's selected language unless Interpreter mode is ON.\n"
+        "- Prefer short, clear replies. For kids, use simple language.\n"
+        "- When Study Mode is ON, keep lessons stepwise and use visuals via Study Board."
+    )
+
+async def call_openai_chat(messages: List[Dict[str, str]], model: str) -> Dict[str, str]:
+    """Call OpenAI if available; otherwise echo last user message for dev."""
+    if not client:
+        text = (messages[-1]["content"] if messages else "")[:320]
+        return {"text": text, "model": "dev"}  # no "(dev)" prefix to avoid leaking into UI
     try:
-        return path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return SYSTEM_FALLBACK + "\n[MISSING prompts/coach_system_prompt.md — using fallback]"
+        resp = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.4,
+        )
+        text = resp.choices[0].message.content or ""
+        return {"text": text, "model": model}
+    except Exception as e:
+        log.exception("OpenAI chat failed: %s", e)
+        # Make sure we never return None
+        return {"text": "", "model": model + ":error"}
 
 def clamp_non_interpreter(text: str, mode: str) -> str:
-    if not text or mode.lower() == "interpreter":
-        return text
-    parts = [p.strip() for p in text.replace("\n", " ").split(".") if p.strip()]
-    if len(parts) <= 4:
-        return text.strip()
-    return (". ".join(parts[:4]) + ".").strip()
+    """Cap to ≤4 sentences for non-interpreter mode per contract."""
+    parts = re.split(r"(?<=[.!?])\s+", (text or "").strip())
+    return " ".join(parts[:4]).strip()
 
-async def call_openai_chat(messages, model: str) -> Dict[str, str]:
-    if not client:
-        return {"text": "(dev) Sunny is running without an OpenAI key.", "model": "dev"}
-    resp = client.chat.completions.create(model=model, messages=messages, temperature=0.6)
-    return {"text": resp.choices[0].message.content or "", "model": model}
+# ---------- Study Board utilities ----------
+DEFAULT_STROKE = "#7FD3FF"
+DEFAULT_SW = 3
 
-def child_assessment_board() -> Dict[str, Any]:
+def _to_data_url(svg: str) -> str:
+    return "data:image/svg+xml;base64," + base64.b64encode(svg.encode("utf-8")).decode("ascii")
+
+def _svg_from_steps(steps: List[Dict[str, Any]], upto: int, W: int = 720, H: int = 260) -> str:
+    """Render cumulative shapes for drawing lessons up to 'upto' step."""
+    upto = max(0, min(len(steps) - 1, int(upto)))
+    parts: List[str] = []
+
+    def px(x): return f"{x*W/100:.2f}"
+    def py(y): return f"{y*H/100:.2f}"
+
+    for i in range(upto + 1):
+        for shp in steps[i].get("shapes", []):
+            t = (shp.get("type") or "").lower()
+            stroke = shp.get("stroke", DEFAULT_STROKE)
+            fill = shp.get("fill", "none")
+            sw = int(shp.get("sw", DEFAULT_SW))
+            if t == "circle":
+                parts.append(
+                    f'<circle cx="{px(shp.get("cx",50))}" cy="{py(shp.get("cy",50))}" '
+                    f'r="{min(W,H)*shp.get("r",10)/100:.2f}" stroke="{stroke}" stroke-width="{sw}" fill="{fill}"/>'
+                )
+            elif t == "ellipse":
+                parts.append(
+                    f'<ellipse cx="{px(shp.get("cx",50))}" cy="{py(shp.get("cy",50))}" '
+                    f'rx="{px(shp.get("rx",10))}" ry="{py(shp.get("ry",6))}" stroke="{stroke}" stroke-width="{sw}" fill="{fill}"/>'
+                )
+            elif t == "rect":
+                parts.append(
+                    f'<rect x="{px(shp.get("x",10))}" y="{py(shp.get("y",10))}" '
+                    f'width="{px(shp.get("w",20))}" height="{py(shp.get("h",12))}" rx="{shp.get("rx",6)}" '
+                    f'stroke="{stroke}" stroke-width="{sw}" fill="{fill}"/>'
+                )
+            elif t == "line":
+                parts.append(
+                    f'<line x1="{px(shp.get("x1",10))}" y1="{py(shp.get("y1",10))}" '
+                    f'x2="{px(shp.get("x2",20))}" y2="{py(shp.get("y2",20))}" stroke="{stroke}" stroke-width="{sw}"/>'
+                )
+            elif t == "polygon":
+                pts = shp.get("points", [])
+                pts2 = " ".join([f"{px(x)},{py(y)}" for x, y in pts[:12]])
+                parts.append(f'<polygon points="{pts2}" stroke="{stroke}" stroke-width="{sw}" fill="{fill}"/>')
+            elif t == "path":
+                parts.append(f'<path d="{shp.get("d","")}" stroke="{stroke}" stroke-width="{sw}" fill="{fill}"/>')
+
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" '
+        f'style="background:#0e2740;border-radius:12px"><g>{"".join(parts)}</g></svg>'
+    )
+
+def _nav_quiz(id_prefix: str, step: int, total: int, question: str) -> Dict[str, Any]:
+    return {
+        "type": "quiz",
+        "id": f"{id_prefix}:{step}:{total}",
+        "kind": "choice",
+        "question": question,
+        "options": ["◀ Prev", "Next ▶", "Restart"],
+        "answer": 1,
+    }
+
+def _lang_name(code: str) -> str:
+    return {
+        "en-US": "English",
+        "es-ES": "Spanish",
+        "vi-VN": "Vietnamese",
+        "ja-JP": "Japanese",
+        "ko-KR": "Korean",
+        "zh-CN": "Chinese",
+    }.get(code or "en-US", "English")
+
+# ---------- Lesson generators ----------
+LESSON_CACHE: DefaultDict[str, Dict[str, Dict[str, Any]]] = defaultdict(dict)
+
+async def llm_drawing_plan(topic: str, lang_name: str) -> Dict[str, Any]:
+    """Ask the LLM for a step-by-step drawing plan (returns JSON)."""
+    sys = (
+        "You create simple step-by-step drawing lessons for young children. "
+        "Return ONLY JSON with schema: {\"lesson\":\"drawing\",\"title\":str,\"topic\":str,"
+        "\"steps\":[{\"instruction\":str,\"shapes\":[shape...]},...]}. "
+        "Shapes use normalized 0..100 coords; types: circle, ellipse, rect, line, polygon, path. "
+        "No extra text. 5–7 steps max."
+    )
+    usr = f'Create a drawing plan for "{topic}" in {lang_name}.'
+    out = await call_openai_chat(
+        [{"role": "system", "content": sys}, {"role": "user", "content": usr}],
+        PRIMARY_MODEL,
+    )
+    txt = out.get("text", "")
+    m = re.search(r"\{[\s\S]*\}", txt)
+    try:
+        data = json.loads(m.group(0) if m else txt)
+    except Exception:
+        log.warning("Falling back to default drawing plan for topic=%s", topic)
+        data = {
+            "lesson": "drawing",
+            "title": f"Let’s draw {topic}",
+            "topic": topic,
+            "steps": [
+                {"instruction": "Draw a big circle.", "shapes": [{"type": "circle", "cx": 25, "cy": 50, "r": 20}]},
+                {"instruction": "Add an oval for the body.", "shapes": [{"type": "ellipse", "cx": 60, "cy": 60, "rx": 18, "ry": 12}]},
+                {"instruction": "Add details.", "shapes": [{"type": "line", "x1": 15, "y1": 30, "x2": 35, "y2": 30}]},
+            ],
+        }
+    steps = (data.get("steps") or [])[:7]
+    if not steps:
+        steps = [{"instruction": "Draw a big shape.", "shapes": [{"type": "rect", "x": 10, "y": 20, "w": 60, "h": 40, "rx": 8}]}]
+    data["steps"] = steps
+    data["title"] = data.get("title") or f"Let’s draw {topic}"
+    data["topic"] = data.get("topic") or topic
+    return data
+
+def drawing_board_for(uid: str, topic: str, step: int, lang_name: str) -> Tuple[str, Dict[str, Any]]:
+    """Render a specific step for a cached drawing lesson."""
+    key = f"drawing:{topic.lower().strip()}"
+    plan = LESSON_CACHE[uid].get(key)
+    if not plan:
+        plan = {"title": f"Let’s draw {topic}", "steps": [{"instruction": "Draw a big circle.", "shapes": [{"type": "circle", "cx": 30, "cy": 60, "r": 18}]}]}
+    steps = plan["steps"]
+    step = max(0, min(step, len(steps) - 1))
+    svg = _svg_from_steps(steps, step)
+    board = {
+        "version": "2",
+        "title": f'{plan.get("title","Drawing")} — Step {step + 1} / {len(steps)}',
+        "blocks": [
+            {"type": "image", "src": _to_data_url(svg)},
+            {"type": "steps", "items": [steps[step].get("instruction", "")]},
+            _nav_quiz(f"draw:{topic}", step, len(steps), "Ready for the next step?"),
+        ],
+    }
+    coach = steps[step].get("instruction", "")
+    return coach, board
+
+def math_number_line_board(a: int, b: int, op: str = "+") -> Dict[str, Any]:
+    """Simple number-line visual with a quiz."""
+    total = a + b if op == "+" else a - b
+    total = max(-20, min(20, total))
+    W, H = 720, 140
+    y = 70
+    mn, mx = (0, 10)
+    if total > 10: mx = 20
+    if total < 0:  mn = -10
+    ticks = list(range(mn, mx + 1))
+    tick_svg = []
+    for xval in ticks:
+        x = int(40 + (W - 80) * (xval - mn) / (mx - mn))
+        tick_svg.append(f'<line x1="{x}" y1="{y-8}" x2="{x}" y2="{y+8}" stroke="{DEFAULT_STROKE}" stroke-width="3"/>')
+        tick_svg.append(f'<text x="{x}" y="{y+28}" font-size="16" fill="{DEFAULT_STROKE}" text-anchor="middle">{xval}</text>')
+    line = f'<line x1="40" y1="{y}" x2="{W-40}" y2="{y}" stroke="{DEFAULT_STROKE}" stroke-width="3"/>'
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" style="background:#0e2740;border-radius:12px">{line}{"".join(tick_svg)}</svg>'
+    options = [str(total - 1), str(total), str(total + 1)]
+    random.shuffle(options)
     return {
         "version": "2",
         "title": "Section: Math — Add within 10",
         "blocks": [
             {"type": "steps", "items": ["Count both groups", "Say the total"]},
-            {
-                "type": "quiz",
-                "id": "q_add_2_3",
-                "kind": "choice",
-                "question": "What is 2 + 3?",
-                "options": ["4", "5", "6"],
-                "answer": 1,
-            },
+            {"type": "text", "md": f"**What is {a} {op} {b}?**"},
+            {"type": "image", "src": _to_data_url(svg)},
+            {"type": "quiz", "id": "math:add", "kind": "choice", "question": "Choose the answer", "options": options, "answer": options.index(str(total))},
             {"type": "text", "md": "_Tip:_ Use your fingers to count!"},
         ],
     }
 
-# ---------- Routes ----------
+def phonics_board(letter: str) -> Dict[str, Any]:
+    letter = (letter or "A")[0].upper()
+    words = {
+        "A": ["apple", "ant", "arrow", "sun"],
+        "B": ["ball", "bat", "bag", "ice"],
+        "C": ["cat", "car", "cap", "egg"],
+    }.get(letter, [f"{letter.lower()}a", f"{letter.lower()}e", f"{letter.lower()}i", "tree"])
+    return {
+        "version": "2",
+        "title": f"Phonics — Letter {letter}",
+        "blocks": [
+            {"type": "text", "md": f"Say the sound of **{letter}**."},
+            {"type": "quiz", "id": f"phonics:{letter}", "kind": "choice", "question": f"Which word starts with **{letter}**?", "options": words, "answer": 0},
+        ],
+    }
 
-@app.get("/health")
-async def health(net: int = 0):
-    ok = bool(client)
-    return {"ok": ok, "openai": ok, "egress": True}
+async def science_flow_board(topic: str, lang_name: str) -> Dict[str, Any]:
+    sys = 'Return ONLY JSON: {"nodes":["label", ...]} with 3-6 items in order for the topic.'
+    usr = f"Topic: {topic}. Language: {lang_name}."
+    out = await call_openai_chat(
+        [{"role": "system", "content": sys}, {"role": "user", "content": usr}],
+        PRIMARY_MODEL,
+    )
+    labels = ["Start", "Middle", "End"]
+    try:
+        data_txt = out.get("text", "")
+        m = re.search(r"\{[\s\S]*\}", data_txt)
+        data = json.loads(m.group(0) if m else data_txt)
+        n = data.get("nodes") or labels
+        labels = [str(x)[:22] for x in n][:6]
+    except Exception:
+        pass
 
-@app.post("/chat", response_model=ChatOut)
+    W, H = 720, 220
+    gap = (W - 80) // max(1, len(labels))
+    parts = []
+    for i, lbl in enumerate(labels):
+        x = 40 + i * gap
+        parts.append(f'<rect x="{x}" y="60" width="120" height="60" rx="10" stroke="{DEFAULT_STROKE}" stroke-width="3" fill="none"/>')
+        parts.append(f'<text x="{x+60}" y="95" font-size="16" fill="{DEFAULT_STROKE}" text-anchor="middle">{lbl}</text>')
+        if i < len(labels) - 1:
+            parts.append(f'<line x1="{x+120}" y1="90" x2="{x+gap}" y2="90" stroke="{DEFAULT_STROKE}" stroke-width="3"/>')
+            parts.append(f'<polygon points="{x+gap-8},84 {x+gap-8},96 {x+gap},90" fill="{DEFAULT_STROKE}"/>')
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" style="background:#0e2740;border-radius:12px">{"".join(parts)}</svg>'
+    return {"version": "2", "title": f"{topic} — Flow", "blocks": [{"type": "image", "src": _to_data_url(svg)}, _nav_quiz("science:flow", 0, 1, "Explore each stage. What comes next?")]}
+
+def detect_intent(txt: str) -> Tuple[str, Dict[str, str]]:
+    s = (txt or "").lower()
+    if any(k in s for k in ["draw ", "how to draw", "sketch", "doodle"]):
+        m = re.search(r"draw\s+(a|an|the)?\s*([a-z0-9 \-]+)", s)
+        topic = (m.group(2) if m else "something").strip()[:30]
+        return "drawing", {"topic": topic}
+    if re.search(r"(\d+)\s*[\+\-]\s*(\d+)", s) or "add" in s:
+        m = re.search(r"(\d+)\s*([\+\-])\s*(\d+)", s)
+        if m:
+            return "math", {"a": int(m.group(1)), "op": m.group(2), "b": int(m.group(3))}
+        return "math", {"a": random.randint(1, 9), "op": "+", "b": random.randint(1, 9)}
+    if "phonics" in s or "letter" in s:
+        m = re.search(r"letter\s+([a-z])", s)
+        return "phonics", {"letter": (m.group(1).upper() if m else "A")}
+    if any(k in s for k in ["life cycle", "water cycle", "states of matter", "photosynthesis", "flow"]):
+        return "science", {"topic": ("water cycle" if "water" in s else "life cycle")}
+    if any(k in s for k in ["python", "code", "program"]):
+        return "code", {}
+    return "generic", {}
+
+# ---------- /chat ----------
+@app.post("/chat")
 async def chat(body: ChatIn):
     system_prompt = read_system_prompt()
 
-    # Short history
-    history_msgs = []
-    for h in body.history[-12:]:
-        role = "assistant" if h.get("role") == "assistant" else "user"
-        history_msgs.append({"role": role, "content": h.get("content", "")})
-
-    # Fold board_event into the user payload for determinism
-    user_payload = body.user_text or ""
-    if body.board_event:
-        ev = body.board_event
-        user_payload += (
-            f"\n[board_event id={ev.get('id')} kind={ev.get('kind')} payload={dict(ev)}]"
-        )
-
-    # Language policy
-    target_lang = body.lang or body.profile_lang or "en-US"
-    if body.no_lang_guess:
-        lang_policy = (
-            f"You must respond ONLY in {target_lang}. "
-            f"Do not switch languages, even if the user uses a different one. "
-            f"If the user speaks another language, briefly acknowledge and continue in {target_lang}."
-        )
-    else:
-        lang_policy = (
-            "Interpreter mode is ON. Prefer to answer in the language of the latest user input "
-            f"when clear; otherwise default to {target_lang}."
-        )
-
-    user_frame = (
-        f"LANG_TARGET={target_lang} MODE={body.mode} AGE={body.age}. "
-        f"Keep replies concise (≤4 sentences) unless interpreting text.\n"
-        f"{lang_policy}\n"
-        f"USER: {user_payload}"
+    # Language guard
+    interpreter_on = bool(body.interpreter)
+    lang_name = _lang_name(body.lang)
+    lang_policy = (
+        "INTERPRETER_MODE=ON. Detect and translate as requested."
+        if interpreter_on
+        else f"INTERPRETER_MODE=OFF. Reply strictly in {lang_name}. Do not switch languages."
     )
+    study_guard = "STUDY_MODE=ON. Keep one step at a time; prefer visuals on the board." if body.study else "STUDY_MODE=OFF."
 
-    messages = [
-        {"role": "system", "content": system_prompt},
-        *history_msgs,
-        {"role": "user", "content": user_frame},
+    # History (log sizes only)
+    hlen = len(body.history or [])
+    log.info("/chat request: uid=%s mode=%s age=%s lang=%s interp=%s study=%s history=%d board_event=%s",
+             body.uid, body.mode, body.age, body.lang, interpreter_on, body.study, hlen,
+             (body.board_event or {}).get("id"))
+
+    history_msgs = [
+        {"role": "assistant" if h.get("role") == "assistant" else "user", "content": h.get("content", "")}
+        for h in (body.history or [])[-12:]
     ]
 
-    try:
-        out = await call_openai_chat(messages, PRIMARY_MODEL)
-        reply = out["text"]
-        used = out["model"]
-    except Exception:
-        out = await call_openai_chat(messages, FALLBACK_MODEL)
-        reply = out["text"]
-        used = out["model"]
+    # Study-mode routing (board-first)
+    if body.study:
+        ev = body.board_event or {}
+        ev_id = str(ev.get("id") or "")
 
-    reply = clamp_non_interpreter(reply.strip(), body.mode)
+        # Navigation events from board (drawing)
+        if ev_id.startswith("draw:"):
+            parts = ev_id.split(":")
+            if len(parts) >= 4:
+                _, topic, cur, total = parts[0], parts[1], parts[2], parts[3]
+            else:
+                topic, cur, total = "something", 0, 5
+            try:
+                cur, total = int(cur), int(total)
+            except Exception:
+                topic, cur, total = topic or "something", 0, 5
 
-    # Optional: child default board
-    board = None
-    if body.mode.lower() == "child" and not body.board_event and body.study:
-        board = child_assessment_board()
+            choice = (ev.get("choice") or "").strip()
+            if choice.startswith("◀"):
+                cur = max(0, cur - 1)
+            elif choice.startswith("Next"):
+                cur = min(total - 1, cur + 1)
+            elif choice.startswith("Restart"):
+                cur = 0
 
-    return {"reply": reply, "board": board, "model_used": used}
+            key = f"drawing:{topic.lower()}"
+            if key not in LESSON_CACHE[body.uid]:
+                plan = await llm_drawing_plan(topic, lang_name)
+                LESSON_CACHE[body.uid][key] = plan
+            coach, board = drawing_board_for(body.uid, topic, cur, lang_name)
+            log.info("/chat board(drawing) topic=%s step=%d/%d", topic, cur + 1, total)
+            return {"reply": coach, "board": board, "model_used": "lesson:drawing"}
 
-@app.post("/analyze")
-async def analyze(file: UploadFile = File(...)):
-    name = file.filename or "file"
-    ext = (name.split(".")[-1] or "").lower()
-    if ext == "pdf":
-        text = f"I read the first few pages of {name} and can summarize key points."
-    else:
-        text = f"I looked at {name} and extracted a few useful details."
-    return {"text": text, "board": None, "model_used": PRIMARY_MODEL}
+        # Fresh user request → detect intent
+        intent, args = detect_intent(body.user_text or "")
+        log.info("/chat intent=%s", intent)
+        if intent == "drawing":
+            topic = args["topic"]
+            LESSON_CACHE[body.uid][f"drawing:{topic.lower()}"] = await llm_drawing_plan(topic, lang_name)
+            coach, board = drawing_board_for(body.uid, topic, 0, lang_name)
+            return {"reply": coach, "board": board, "model_used": "lesson:drawing"}
+        if intent == "math":
+            a, b, op = args.get("a", 2), args.get("b", 3), args.get("op", "+")
+            board = math_number_line_board(a, b, op)
+            return {"reply": f"Let’s solve {a} {op} {b}. Pick the answer.", "board": board, "model_used": "lesson:math"}
+        if intent == "phonics":
+            L = args.get("letter", "A")
+            board = phonics_board(L)
+            return {"reply": f"Let’s practice the letter {L}.", "board": board, "model_used": "lesson:phonics"}
+        if intent == "science":
+            topic = args.get("topic", "Water cycle")
+            board = await science_flow_board(topic, lang_name)
+            return {"reply": f"Here’s a diagram of the {topic}.", "board": board, "model_used": "lesson:science"}
+        if intent == "code":
+            board = {
+                "version": "2",
+                "title": "Python — print()",
+                "blocks": [
+                    {"type": "code", "lang": "python", "text": "for i in range(1,4):\n    print('Meow', i)"},
+                    {
+                        "type": "quiz",
+                        "id": "code:print",
+                        "kind": "choice",
+                        "question": "What will it print?",
+                        "options": ["Meow 1\\nMeow 2\\nMeow 3", "Meow 0\\nMeow 1\\nMeow 2", "Error"],
+                        "answer": 0,
+                    },
+                ],
+            }
+            return {"reply": "Try to predict the output.", "board": board, "model_used": "lesson:code"}
 
+    # Normal model path (no special board)
+    user_payload = body.user_text or ""
+    if body.board_event:
+        ev = dict(body.board_event)
+        user_payload += f"\n[board_event id={ev.get('id')} kind={ev.get('kind')} payload={ev}]"
+
+    messages = [
+        {"role": "system", "content": f"{system_prompt}\nAGE={body.age} MODE={body.mode} TUTOR={'ON' if body.tutor else 'OFF'}.\n{lang_policy}\n{study_guard}\nKeep non-interpreter replies concise (≤4 sentences)."},
+        *history_msgs,
+        {"role": "user", "content": user_payload.strip()},
+    ]
+
+    out = await call_openai_chat(messages, PRIMARY_MODEL)
+    if not isinstance(out, dict):
+        log.error("/chat: model returned non-dict: %r", out)
+        out = {"text": "", "model": "error"}
+
+    reply_text = (out.get("text") or "").strip()
+    reply = clamp_non_interpreter(reply_text, body.mode)
+    used = out.get("model") or "unknown"
+    log.info("/chat: model_used=%s reply_len=%d", used, len(reply))
+
+    return {"reply": reply, "board": None, "model_used": used}
+
+
+# --- audible fallback: short sine beep WAV ---
+def _make_tone_wav(freq: float = 440.0, duration_ms: int = 700, sample_rate: int = 24000, volume: float = 0.25) -> bytes:
+    import wave, struct, math
+    n_frames = int(sample_rate * (duration_ms / 1000.0))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)         # 16-bit
+        w.setframerate(sample_rate)
+        for i in range(n_frames):
+            s = volume * math.sin(2 * math.pi * freq * (i / sample_rate))
+            w.writeframes(struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32767)))
+    return buf.getvalue()
+
+# ---------- /tts ----------
 @app.post("/tts")
 async def tts(payload: Dict[str, Any]):
-    text = (payload or {}).get("text", "")
-    voice = (payload or {}).get("voice", "alloy")
-    text = (text or "").strip()
-
-    if not text:
-        return JSONResponse({"error": "empty text"}, status_code=400)
-
-    if not client:
-        # No OpenAI client configured -> explicit error (frontend will show toast)
-        return JSONResponse({"error": "tts backend not configured"}, status_code=503)
-
     try:
-        audio = client.audio.speech.create(model=TTS_MODEL, voice=voice, input=text)
+        # --- 1) Explicit silent-unlock path (used by tts.js unlock()) ---
+        if (payload or {}).get("unlock"):
+            # 120ms of silence as WAV; _make_tone_wav(freq=0) = silence
+            data = _make_tone_wav(freq=0.0, duration_ms=120)
+            log.info("/tts unlock -> silent wav bytes=%d", len(data))
+            return Response(
+                content=data,
+                media_type="audio/wav",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-Model-Used": "unlock",
+                    "X-Voice-Used": "none",
+                },
+            )
 
-        # Different SDKs expose bytes differently; try common patterns:
-        mp3_bytes = None
-        if hasattr(audio, "content") and isinstance(audio.content, (bytes, bytearray)):
-            mp3_bytes = audio.content
-        elif hasattr(audio, "read"):
-            mp3_bytes = audio.read()
-        elif isinstance(audio, (bytes, bytearray)):
-            mp3_bytes = audio  # some clients return raw bytes
+        # --- 2) Normal TTS path ---
+        text  = (payload or {}).get("text", "") or " "
+        voice = (payload or {}).get("voice", "alloy")
+        log.info("/tts text_len=%d voice=%s", len(text), voice)
 
-        if not mp3_bytes:
-            raise RuntimeError("TTS returned empty audio")
+        audio_bytes = b""
+        model_used  = "dev"
 
+        if client:
+            try:
+                audio = client.audio.speech.create(
+                    model=TTS_MODEL, voice=voice, input=text
+                )
+                audio_bytes = audio.read() or b""
+                model_used  = TTS_MODEL
+                log.info("/tts openai bytes=%d", len(audio_bytes))
+            except Exception as e:
+                log.exception("/tts openai failed: %s", e)
+                audio_bytes = b""
+
+        # --- 3) Fallback beep if TTS empty ---
+        if not audio_bytes:
+            audio_bytes = _make_tone_wav(freq=660.0, duration_ms=350)
+            return Response(
+                content=audio_bytes,
+                media_type="audio/wav",
+                headers={
+                    "X-Model-Used": model_used,
+                    "X-Voice-Used": voice,
+                    "Cache-Control": "no-store",
+                },
+            )
+
+        # --- 4) Normal MP3 success ---
         return Response(
-            content=mp3_bytes,
+            content=audio_bytes,
             media_type="audio/mpeg",
             headers={
-                "X-Model-Used": TTS_MODEL,
-                "X-Voice-Used": voice
+                "X-Model-Used": model_used,
+                "X-Voice-Used": voice,
+                "Cache-Control": "no-store",
             },
         )
 
     except Exception as e:
-        # Log server-side as needed
-        return JSONResponse({"error": f"TTS failed: {type(e).__name__}: {e}"}, status_code=502)
+        # Final safety: return a silent unlock-sized WAV so the client can proceed
+        log.exception("/tts unexpected error: %s", e)
+        data = _make_tone_wav(freq=0.0, duration_ms=120)
+        return Response(
+            content=data,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Model-Used": "error",
+                "X-Voice-Used": "none",
+            },
+        )
+    # --- 1) Explicit silent-unlock path (used by tts.js unlock()) ---
+    if (payload or {}).get("unlock"):
+        # 120ms of silence as WAV
+        return Response(
+            content=_make_tone_wav(freq=0.0, duration_ms=120),  # our helper handles freq=0 as silence
+            media_type="audio/wav",
+            headers={"Cache-Control": "no-store", "X-Model-Used": "unlock", "X-Voice-Used": "none"},
+        )
+        import io, wave, struct
+        sr = 24000
+        dur_ms = 120
+        n = int(sr * dur_ms / 1000)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)      # 16-bit PCM
+            w.setframerate(sr)
+            w.writeframes(b"".join(struct.pack("<h", 0) for _ in range(n)))
+        data = buf.getvalue()
+        log.info("/tts unlock -> silent wav bytes=%d", len(data))
+        return Response(
+            content=data,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Mode": "unlock"
+            },
+        )
 
+    # --- 2) Normal TTS path ---
+    text  = (payload or {}).get("text", "") or " "
+    voice = (payload or {}).get("voice", "alloy")
+    log.info("/tts text_len=%d voice=%s", len(text), voice)
+
+    audio_bytes = b""
+    model_used  = "dev"
+
+    if client:
+        try:
+            audio = client.audio.speech.create(model=TTS_MODEL, voice=voice, input=text)
+            # SDKs vary: prefer .read(), fall back to .content if present
+            try:
+                audio_bytes = audio.read() or b""
+            except Exception:
+                audio_bytes = getattr(audio, "content", b"") or b""
+            model_used = TTS_MODEL
+            log.info("/tts openai bytes=%d", len(audio_bytes))
+        except Exception as e:
+            log.exception("/tts openai failed: %s", e)
+            audio_bytes = b""
+
+    # --- 3) Fallback: short beep so pipeline is verifiably alive ---
+    if not audio_bytes:
+        audio_bytes = _make_tone_wav(660.0, 350)
+        return Response(
+            content=audio_bytes,
+            media_type="audio/wav",
+            headers={
+                "X-Model-Used": model_used,
+                "X-Voice-Used": voice,
+                "X-Fallback": "beep",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    # Heuristic content-type (mp3 vs wav)
+    media_type = "audio/mpeg"
+    try:
+        if audio_bytes.startswith(b"RIFF"):
+            media_type = "audio/wav"
+    except Exception:
+        pass
+
+    return Response(
+        content=audio_bytes,
+        media_type=media_type,
+        headers={
+            "X-Model-Used": model_used,
+            "X-Voice-Used": voice,
+            "Cache-Control": "no-store",
+        },
+    )
+# ---------- /transcribe ----------
 @app.post("/transcribe")
 async def transcribe(file: UploadFile = File(...)):
+    data = await file.read()
+    log.info("/transcribe bytes=%d type=%s", len(data or b""), file.content_type)
     if not client:
-        return {"ok": True, "text": "(dev) transcribed text", "lang": "en", "model_used": "dev"}
-    audio_bytes = await file.read()
+        return {"ok": True, "text": "", "lang": "en-US", "model_used": "dev"}
     try:
-        res = client.audio.transcriptions.create(
+        buf = io.BytesIO(data)
+        result = client.audio.transcriptions.create(
             model=TRANSCRIBE_MODEL,
-            file=(file.filename or "audio.webm", io.BytesIO(audio_bytes)),
+            file=("audio.webm", buf, "audio/webm"),
         )
-        text = getattr(res, "text", "") or ""
-        lang = getattr(res, "language", "en")
-        return {"ok": True, "text": text, "lang": lang, "model_used": TRANSCRIBE_MODEL}
+        txt = result.text or ""
+        log.info("/transcribe ok text_len=%d", len(txt))
+        return {"ok": True, "text": txt, "lang": "en-US", "model_used": TRANSCRIBE_MODEL}
     except Exception as e:
-        return {"ok": False, "text": "", "lang": "en", "model_used": TRANSCRIBE_MODEL, "error": str(e)}
+        log.exception("/transcribe failed: %s", e)
+        return {"ok": False, "text": "", "lang": "en-US", "model_used": TRANSCRIBE_MODEL}
 
-# ---------- Minimal tasks + calendar stubs ----------
+# ---------- /health ----------
+@app.get("/health")
+async def health(net: Optional[int] = 0):
+    info = {"ok": True, "openai": bool(client), "egress": True,
+            "models": {"primary": PRIMARY_MODEL, "fallback": FALLBACK_MODEL, "tts": TTS_MODEL, "stt": TRANSCRIBE_MODEL}}
+    log.info("/health %s", info)
+    return info
 
-TASKS: Dict[str, Dict[str, Any]] = {}
+# ---------- /debug endpoints ----------
+@app.get("/debug/info")
+async def debug_info():
+    return {
+        "paths": {
+            "base": str(BASE_DIR),
+            "templates": str(TEMPLATES_DIR),
+            "static": str(STATIC_DIR),
+            "index": str(INDEX_FILE),
+        },
+        "exists": {
+            "templates": TEMPLATES_DIR.exists(),
+            "static": STATIC_DIR.exists(),
+            "index": INDEX_FILE.exists(),
+        },
+        "openai": bool(client),
+        "models": {
+            "primary": PRIMARY_MODEL,
+            "fallback": FALLBACK_MODEL,
+            "tts": TTS_MODEL,
+            "stt": TRANSCRIBE_MODEL,
+        },
+    }
 
-@app.post("/tasks")
-async def tasks_create(body: Dict[str, Any]):
-    tid = str(int(time.time() * 1000))
-    TASKS[tid] = {"id": tid, **(body or {})}
-    return {"ok": True, "task_id": tid}
-
-@app.get("/tasks")
-async def tasks_list():
-    return list(TASKS.values())
-
-@app.delete("/tasks/{tid}")
-async def tasks_delete(tid: str):
-    TASKS.pop(tid, None)
-    return {"ok": True}
-
-@app.get("/calendar/summary")
-async def calendar_summary(range: str = "today"):
-    return {"busy": []}
+@app.get("/debug/ping")
+async def debug_ping():
+    return PlainTextResponse("pong")
