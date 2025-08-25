@@ -1,167 +1,182 @@
-// static/modules/sr.js
-// Robust SR: Web Speech when available; quick /transcribe fallback; echo-guard; iOS half-duplex safe.
-import { getState } from 'state';
+// /static/modules/sr.js  (v24)
+import { getState, set } from 'state';
 import { transcribe } from 'api';
+import { appendBubble, toast } from 'ui';
 
-let rec;
-let mediaRecorder;
+const CFG = {
+  SILENCE_HOLD_MS : 600,      // not used directly by Web Speech, but you can apply for debouncing if you want
+  VAD_MIN_RMS     : 0.015,    // absolute floor (fallback)
+  VAD_MARGIN      : 1.8,      // dynamic threshold = noiseFloor * margin
+  VAD_RECENT_MS   : 1200,     // must have voice within this window to accept text
+  IOS_RECORD_MS   : 2800      // iOS capture window before we /transcribe
+};
+
+let rec;                    // Web Speech recognizer
+let audioCtx, analyser;     // WebAudio monitor
+let monitorStream;          // getUserMedia stream for VAD
+let mediaRecorder;          // iOS recorder
 let chunks = [];
-let interimBuf = '';
-let lastInterimAt = 0;
-let finalTimer;
 
-const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
-const NO_FINAL_TIMEOUT = 1600;   // if only interim for this long, force a fallback
-const FALLBACK_SLICE_MS = 180;   // MediaRecorder slice
-const FALLBACK_BURST_MS = 1500;  // how long to capture for fallback
-const ECHO_WINDOW = 2500;
+let noiseFloor = 0.01;      // calibrated at runtime
+let vadOn = false;
+let lastVoiceMs = 0;
 
+/* ---------------- Public API ---------------- */
 export function start() {
   const st = getState();
-  if (isIOS && (st.talking || st.cooldown)) return; // half-duplex guard
-
-  if (initWebSpeech()) {
-    try { rec.start(); } catch {}
-  } else {
-    // no WebSpeech: go straight to burst capture
-    quickBurstAndTranscribe();
+  try {
+    ensureMonitor();
+    if (!isIOS()) {
+      if (!rec) {
+        const Ctor = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!Ctor) { console.warn('[sr] Web Speech not available'); return; }
+        rec = new Ctor();
+        rec.interimResults = true;
+        rec.continuous = true;
+        rec.onresult = onResult;
+        rec.onerror  = e => console.debug('[sr] error', e.error);
+        rec.onend    = () => {}; // keep simple; app restarts when TTS ends
+      }
+      rec.lang = st.currentLang || st.profileLang || 'en-US';
+      rec.start();
+    } else {
+      beginRecord(); // iOS half-duplex path
+    }
+  } catch (e) {
+    console.warn('[sr] start failed', e);
   }
 }
 
 export function stop() {
-  try { rec?.stop(); } catch {}
-  try { mediaRecorder?.stop(); } catch {}
-  clearTimeout(finalTimer);
+  try { rec && rec.stop(); } catch {}
+  stopRecord();
 }
 
-export function setLang(lang) {
-  // (re)apply language immediately if recognition is active
+/* ---------------- VAD monitor ---------------- */
+async function ensureMonitor() {
+  if (monitorStream) return;
   try {
-    if (rec) {
-      const wasRunning = !!rec._running;
-      try { rec.stop(); } catch {}
-      rec.lang = lang || 'en-US';
-      if (wasRunning) rec.start();
+    monitorStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioCtx.createMediaStreamSource(monitorStream);
+    analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 2048;
+    src.connect(analyser);
+    calibrateNoiseFloor();     // fire-and-forget
+    requestAnimationFrame(monitorLoop);
+  } catch (e) {
+    console.warn('[sr] VAD monitor failed; SR will work but be noisier', e);
+  }
+}
+
+function monitorLoop() {
+  if (!analyser) return;
+  const data = new Uint8Array(analyser.fftSize);
+  analyser.getByteTimeDomainData(data);
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) {
+    const v = (data[i] - 128) / 128;
+    sum += v * v;
+  }
+  const rms = Math.sqrt(sum / data.length);
+  const threshold = Math.max(CFG.VAD_MIN_RMS, noiseFloor * CFG.VAD_MARGIN);
+  vadOn = rms > threshold;
+  if (vadOn) lastVoiceMs = Date.now();
+  requestAnimationFrame(monitorLoop);
+}
+
+async function calibrateNoiseFloor(ms = 500) {
+  if (!analyser) return;
+  try {
+    const samples = [];
+    const t0 = performance.now();
+    while (performance.now() - t0 < ms) {
+      const data = new Uint8Array(analyser.fftSize);
+      analyser.getByteTimeDomainData(data);
+      let s = 0;
+      for (let i = 0; i < data.length; i++) { const v = (data[i] - 128) / 128; s += v * v; }
+      samples.push(Math.sqrt(s / data.length));
+      await sleep(50);
     }
+    samples.sort((a,b)=>a-b);
+    noiseFloor = samples[Math.floor(samples.length * 0.5)] || noiseFloor; // median
+    console.log('[sr] noiseFloor=', noiseFloor.toFixed(4), 'threshold≈', (Math.max(CFG.VAD_MIN_RMS, noiseFloor*CFG.VAD_MARGIN)).toFixed(4));
   } catch {}
 }
 
-// ---------- Web Speech ----------
-function initWebSpeech() {
-  if (!('webkitSpeechRecognition' in window || 'SpeechRecognition' in window)) return false;
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  rec = new SR();
-  rec.lang = getState().currentLang || 'en-US';
-  rec.continuous = true;
-  rec.interimResults = true;
-
-  rec.onstart = ()=> { interimBuf=''; lastInterimAt=Date.now(); rec._running = true; };
-  rec.onerror = (e)=> {
-    // network/no-speech → fallback
-    if (e?.error === 'no-speech' || e?.error === 'network' || e?.error === 'aborted') {
-      quickBurstAndTranscribe();
-    }
-  };
-  rec.onend = ()=> {
-    rec._running = false;
-    // auto-restart if we’re in voiceEnabled and not talking
-    if (getState().voiceEnabled && !getState().talking) {
-      try { rec.start(); } catch {}
-    }
-  };
-  rec.onresult = onResult;
-  return true;
-}
-
+/* ---------------- Desktop: Web Speech → gated final ---------------- */
 function onResult(e) {
-  let finalText = '';
-  let interimText = '';
-
-  for (let i = e.resultIndex; i < e.results.length; i++) {
-    const r = e.results[i];
-    const t = (r[0] && r[0].transcript) || '';
-    if (r.isFinal) finalText += t;
-    else interimText += t;
+  let finalTxt = '';
+  for (const r of e.results) {
+    if (r.isFinal) finalTxt += (r[0]?.transcript || '') + ' ';
   }
+  finalTxt = finalTxt.trim();
+  if (!finalTxt) return;
 
-  if (interimText) {
-    interimBuf += interimText;
-    lastInterimAt = Date.now();
-    window.dispatchEvent(new CustomEvent('speech:interim', { detail: sanitize(interimText) }));
-
-    // If we're stuck with only interim for a while, do a quick fallback capture
-    clearTimeout(finalTimer);
-    finalTimer = setTimeout(() => {
-      if (!finalText && interimBuf.trim().length > 1) {
-        try { rec.stop(); } catch {}
-        quickBurstAndTranscribe();
-        interimBuf = '';
-      }
-    }, NO_FINAL_TIMEOUT);
+  const voicedRecently = (Date.now() - lastVoiceMs) < CFG.VAD_RECENT_MS;
+  if (!voicedRecently || !looksLikeSpeech(finalTxt)) {
+    console.debug('[sr] drop (likely noise):', JSON.stringify(finalTxt));
+    return;
   }
-
-  if (finalText) {
-    clearTimeout(finalTimer);
-    interimBuf = '';
-    const txt = sanitize(finalText);
-    if (!echoGuard(txt)) {
-      window.dispatchEvent(new CustomEvent('speech:final', { detail: txt }));
-    }
-  }
+  window.dispatchEvent(new CustomEvent('speech:final', { detail: finalTxt }));
 }
 
-// ---------- Quick fallback recording ----------
-function quickBurstAndTranscribe() {
-  navigator.mediaDevices.getUserMedia({
-    audio: {
-      channelCount: 1,
-      sampleRate: 48000,
-      noiseSuppression: true,
-      echoCancellation: true,
-      autoGainControl: true
-    }
-  }).then(stream => {
+/* ---------------- iOS: short record → /transcribe (skip if no VAD) ---------------- */
+async function beginRecord() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     chunks = [];
     mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
-    mediaRecorder.ondataavailable = e => { if (e.data?.size) chunks.push(e.data); };
+    mediaRecorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
     mediaRecorder.onstop = async () => {
-      stream.getTracks().forEach(t => t.stop());
-      if (!chunks.length) return;
-
-      const blob = new Blob(chunks, { type: 'audio/webm' });
-      chunks = [];
-      try {
-        const out = await transcribe(blob);
-        const txt = sanitize(out?.text || '');
-        // ONLY update SR language if interpreter mode
-        const st = getState();
-        if (st.mode === 'interpreter' && out?.lang && out.lang !== st.currentLang) {
-          try { set({ currentLang: out.lang }); setLang(out.lang); } catch {}
-    }
-        if (txt && !echoGuard(txt)) {
-          window.dispatchEvent(new CustomEvent('speech:final', { detail: txt }));
-        }
-      } catch (err) {
-        console.error('[sr] transcribe error', err);
+      // If no voice during the window, skip transcribe entirely
+      if ((Date.now() - lastVoiceMs) > CFG.VAD_RECENT_MS) {
+        console.debug('[sr] iOS skip: no recent VAD');
+        stream.getTracks().forEach(t=>t.stop());
+        return;
       }
+      const blob = new Blob(chunks, { type: 'audio/webm' });
+      let out;
+      try { out = await transcribe(blob); } catch { out = { ok:false }; }
+
+      const st = getState();
+      if (st.mode === 'interpreter' && out && out.lang && out.lang !== st.currentLang) {
+        set({ currentLang: out.lang });
+      }
+      const txt = (out?.text || '').trim();
+      if (looksLikeSpeech(txt)) {
+        window.dispatchEvent(new CustomEvent('speech:final', { detail: txt }));
+      } else {
+        console.debug('[sr] iOS drop (likely noise):', JSON.stringify(txt));
+      }
+      stream.getTracks().forEach(t=>t.stop());
     };
-    mediaRecorder.start(FALLBACK_SLICE_MS);
-    setTimeout(()=> { try { mediaRecorder.stop(); } catch {} }, FALLBACK_BURST_MS);
-  }).catch(err => console.error('[sr] getUserMedia error', err));
-}
-
-// ---------- Utils ----------
-function sanitize(s) { return (s || '').replace(/\s+/g, ' ').trim(); }
-
-function echoGuard(text) {
-  const st = getState();
-  if (!st.lastCoach) return false;
-  const now = Date.now();
-  const lastAt = st._lastCoachAt || 0;
-  if (now - lastAt < ECHO_WINDOW) {
-    const a = norm(text), b = norm(st.lastCoach);
-    if (a === b || a.includes(b) || b.includes(a)) return true;
+    mediaRecorder.start();
+    setTimeout(() => { try { mediaRecorder.stop(); } catch {} }, CFG.IOS_RECORD_MS);
+  } catch (e) {
+    console.warn('[sr] iOS beginRecord failed', e);
   }
-  return false;
 }
-function norm(s) { return (s || '').toLowerCase().replace(/[^\p{L}\p{N} ]/gu, '').trim(); }
+
+function stopRecord() {
+  try { mediaRecorder && mediaRecorder.state !== 'inactive' && mediaRecorder.stop(); } catch {}
+}
+
+/* ---------------- Helpers ---------------- */
+function looksLikeSpeech(s) {
+  const txt = String(s || '').trim();
+
+  // Too short or just punctuation?
+  if (txt.length < 2) return false;
+  if (/^[\W_]+$/.test(txt)) return false;
+
+  // Only digits? (often false positives)
+  if (/^\d+$/.test(txt)) return false;
+
+  // Repeated short tokens like "uh uh uh uh"
+  if (/^(\w{1,2})(\s+\1){3,}$/i.test(txt)) return false;
+
+  return true;
+}
+const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent);
+const sleep = (ms)=> new Promise(r=>setTimeout(r, ms));

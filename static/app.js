@@ -147,6 +147,8 @@ window.addEventListener('keydown', (e) => {
 window.addEventListener('speech:final', (e) => Ctrl.handleUserTurn(e.detail));
 
 /* ------------------ Auto SR resume after TTS ------------------ */
+// Pause SR while TTS is speaking (prevents the echo loop)
+window.addEventListener('tts:started', () => { try { SR.stop(); } catch {} });
 window.addEventListener('tts:ended', () => {
   if (getState().voiceEnabled) { try { SR.start(); } catch {} }
 });

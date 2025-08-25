@@ -1,4 +1,4 @@
-// static/modules/controller.js
+// /static/modules/controller.js  (v25)
 import { getState, set, pushHistory, getFirstName } from 'state';
 import * as API from 'api';
 import * as TTS from 'tts';
@@ -6,33 +6,73 @@ import * as Board from 'board';
 import { appendBubble, setModelTag, setStatus } from 'ui';
 
 let turnToken = 0;
+let busy = false;
+
+// --- de-dupe helpers (5s window) ---
+let lastUserSig = '',  lastUserAt  = 0;
+let lastCoachSig = '', lastCoachAt = 0;
+const DEDUPE_MS = 5000;
+
+const norm = s => String(s || '')
+  .toLowerCase()
+  .replace(/\s+/g, ' ')
+  .replace(/[^\p{L}\p{N}\s]/gu, '')
+  .trim();
+
+const sig = s => norm(s).slice(0, 200);
+
+function appendUserOnce(text) {
+  const now = Date.now(), h = sig(text);
+  if (!h) return;
+  if (h === lastUserSig && (now - lastUserAt) < DEDUPE_MS) return;
+  appendBubble('user', text);
+  pushHistory('user', text);
+  lastUserSig = h; lastUserAt = now;
+}
+
+function appendCoachOnce(text) {
+  const now = Date.now(), h = sig(text);
+  if (!h) return;
+  if (h === lastCoachSig && (now - lastCoachAt) < DEDUPE_MS) return;
+  appendBubble('coach', text);
+  pushHistory('assistant', text);
+  lastCoachSig = h; lastCoachAt = now;
+}
+
+function boardSnippet(board) {
+  if (!board || !Array.isArray(board.blocks)) return '';
+  const quiz = board.blocks.find(b => b.type === 'quiz' && b.question);
+  if (quiz?.question) return quiz.question;
+  if (board.title) return board.title;
+  const text = board.blocks.find(b => b.type === 'text' && b.md);
+  return text ? String(text.md).replace(/\*\*(.*?)\*\*/g,'$1').replace(/_(.*?)_/g,'$1').slice(0,160) : '';
+}
 
 export function initController(){
-  // Echo board clicks immediately as a user bubble
   window.addEventListener('board:user-echo', (e) => {
     const txt = (e.detail ?? '').toString().trim();
-    if (txt) { appendBubble('user', txt); pushHistory('user', txt); }
+    if (txt) appendUserOnce(txt);
   });
-
-  // Board event → send to /chat
-  window.addEventListener('board:event', (e) => {
-    handleUserTurn('', e.detail);
-  });
+  window.addEventListener('board:event', (e) => handleUserTurn('', e.detail));
 }
 
 export async function handleUserTurn(text = '', boardEvent = null){
   const st = getState();
   if (!st.uid) { setStatus('Please sign in to use Sunny.'); return; }
+  if (busy) { console.debug('[controller] drop turn while busy'); return; }
+  busy = true;
+
+  if (text) appendUserOnce(text);
+  setStatus('Thinking…');
   const token = ++turnToken;
 
-  if (text) { appendBubble('user', text); pushHistory('user', text); }
-  setStatus('Thinking…');
-
-  // Language policy (lock unless interpreter)
-  const useInterpreter = st.mode === 'interpreter';
-  const targetLang = useInterpreter
+  const interpreterOn = (st.mode === 'interpreter');
+  const targetLang = interpreterOn
     ? (st.currentLang || st.profileLang || 'en-US')
     : (st.profileLang || st.currentLang || 'en-US');
+
+  const age = st.age ?? 18;
+  const tutorOn = !!(st.tutorActive || age < 18 || st.mode === 'tutor');
 
   const payload = {
     user_text: text,
@@ -43,9 +83,9 @@ export async function handleUserTurn(text = '', boardEvent = null){
     mode: st.mode,
     lang: targetLang,
     profile_lang: st.profileLang,
-    no_lang_guess: !useInterpreter,
-    interpreter: useInterpreter,
-    tutor: st.mode === 'tutor',
+    no_lang_guess: !interpreterOn,
+    interpreter: interpreterOn,
+    tutor: tutorOn,
     study: !!st.studyEnabled,
     history: st.history.slice(-12),
     prefs: st.prefs,
@@ -55,48 +95,36 @@ export async function handleUserTurn(text = '', boardEvent = null){
 
   let out;
   try { out = await API.chat(payload); }
-  catch (err) { console.error('[controller] chat error', err); setStatus('Network error'); return; }
-  if (token !== turnToken) return;
+  catch (err) { console.error('[controller] chat error', err); setStatus('Network error'); busy=false; return; }
+  if (token !== turnToken) { busy=false; return; }
 
-  const reply = (out?.reply || '').trim();
-  if (reply){
-    appendBubble('coach', reply);
-    pushHistory('assistant', reply);
-    set({ lastCoach: reply, _lastCoachAt: Date.now() });
+  const reply   = (out?.reply || '').trim();
+  const snippet = boardSnippet(out?.board);
+  const rSig = sig(reply), sSig = sig(snippet);
+
+  let coachText = reply || snippet || '';
+  if (reply && snippet && (rSig === sSig || rSig.includes(sSig) || sSig.includes(rSig))) {
+    coachText = reply;
+  }
+
+  if (coachText) {
+    appendCoachOnce(coachText);
+    set({ lastCoach: coachText, _lastCoachAt: Date.now() });
   }
   setModelTag(out?.model_used || 'model');
-  try { await TTS.speak(reply); } catch {}
+
+  try { if (coachText) await TTS.speak(coachText); } catch {}
 
   const allowBoard = getState().studyEnabled || !!boardEvent;
   if (out?.board && allowBoard){
     Board.render(out.board);
-    mirrorBoardAsBubble(out.board, reply);
   } else if (!allowBoard){
     Board.clear();
   }
+
   setStatus('Ready');
+  busy = false;
 }
-
-function mirrorBoardAsBubble(board, alreadySaid = ''){
-  if (!board || !Array.isArray(board.blocks)) return;
-  const said = alreadySaid.toLowerCase();
-  const quiz = board.blocks.find(b => b.type === 'quiz' && b.question);
-  const text = board.blocks.find(b => b.type === 'text' && b.md);
-  const title = board.title;
-
-  let snippet = '';
-  if (quiz) snippet = quiz.question;
-  else if (title) snippet = title;
-  else if (text) snippet = stripMd(text.md).slice(0,160);
-
-  if (!snippet) return;
-  const s = snippet.toLowerCase();
-  if (!said.includes(s.slice(0, Math.min(20, s.length)))){
-    appendBubble('coach', snippet);
-    pushHistory('assistant', snippet);
-  }
-}
-function stripMd(md){ return String(md||'').replace(/\*\*(.*?)\*\*/g,'$1').replace(/_(.*?)_/g,'$1'); }
 
 export function afterLoginBootstrap({ isReturning = false } = {}){
   const st = getState();
@@ -104,11 +132,11 @@ export function afterLoginBootstrap({ isReturning = false } = {}){
   if (isReturning){
     return handleUserTurn(`Greet me by my first name (${first}). Resume exactly where we left off with the next small step.`);
   }
-  if (st.mode === 'child'){
+  if (st.age < 13){
     return handleUserTurn(`Greet me by my first name (${first}). Start a quick kid assessment with one short question at a time.`);
   }
-  if (st.mode === 'teen' || st.mode === 'tutor'){
-    return handleUserTurn(`Greet me by my first name (${first}). Ask if I need help with homework and offer to look at a photo of a problem.`);
+  if (st.age < 18){
+    return handleUserTurn(`Greet me by my first name (${first}). Ask if I need homework help. Offer to look at a photo of a problem.`);
   }
   return handleUserTurn(`Greet me by my first name (${first}). Ask how you can help today (languages, skills/career, day-to-day problems).`);
 }
