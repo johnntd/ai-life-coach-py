@@ -135,10 +135,20 @@ function wireOnceOrDefer() {
       set({ uid:safe.uid, user:safe });
       setStatus(`Signed in (dev) as ${email}`, { toast: true, kind: 'success' });
 
-      const { isReturning } = loadSession(safe.uid); LAST_IS_RETURNING = isReturning;
-      const prof = loadProfile(safe.uid);
+      const { isReturning } = loadSession(safe.uid); 
+      LAST_IS_RETURNING = isReturning;
+      const prof = loadProfile(safe.uid); // should return saved {name, age, lang} if present
       if(!prof.hasProfile){
+        // first time in dev → create a default profile (user can edit in Signup)
         setProfile({ name: email.split('@')[0], sex:'', age:30, lang:'en-US' });
+      } else {
+        // IMPORTANT: hydrate state from existing profile so language isn’t lost
+        set({
+          name: (prof.name || '').trim(),
+          age: Number(prof.age ?? 18),
+          profileLang: prof.lang || 'en-US',
+          currentLang: prof.lang || 'en-US',
+        });
       }
 
       applyAgeDefaults();
@@ -281,9 +291,21 @@ function wireOnceOrDefer() {
         }
 
         // With a profile present, apply age defaults and continue
+        // We have a stored profile: hydrate state with its values first
+        try {
+          set({
+            name: (prof.name || '').trim(),
+            age: Number(prof.age ?? 18),
+            // CRITICAL: lock both profileLang and currentLang to the saved language
+            profileLang: (prof.lang || 'en-US'),
+            currentLang: (prof.lang || 'en-US'),
+          });
+        } catch { /* no-op */ }
         applyAgeDefaults();
 
-        closeDialog($id('authDialog'));
+        //closeDialog($id('authDialog'));
+        // Continue boot flow
+        dlg?.close();
         await Ctrl.afterLoginBootstrap({ isReturning });
       });
     } catch {

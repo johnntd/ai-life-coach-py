@@ -8,6 +8,99 @@ export function clear(){
   window.dispatchEvent(new CustomEvent('board:rendered', { detail: null }));
 }
 
+function mountSketchpad(container){
+  // wrapper
+  const wrap = document.createElement('div');
+  wrap.className = 'sketchpad';
+  wrap.style.marginTop = '8px';
+
+  // canvas
+  const cvs = document.createElement('canvas');
+  cvs.width = container.clientWidth - 4;
+  cvs.height = Math.max(180, Math.floor((container.clientWidth - 4) * 0.5));
+  cvs.style.width = '100%';
+  cvs.style.border = '1px solid var(--soft)';
+  cvs.style.borderRadius = '8px';
+  cvs.style.background = '#0b1b2a';
+  const ctx = cvs.getContext('2d');
+  ctx.lineWidth = 3;
+  ctx.lineJoin = 'round';
+  ctx.lineCap  = 'round';
+  ctx.strokeStyle = '#7FD3FF';
+
+  // drawing state
+  let drawing = false;
+  let lastX = 0, lastY = 0;
+  const strokes = []; // for undo
+  let currentStroke = null;
+
+  const pos = (e) => {
+    const r = cvs.getBoundingClientRect();
+    const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left;
+    const y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top;
+    return { x: Math.max(0, Math.min(cvs.width,  x * (cvs.width  / r.width))),
+             y: Math.max(0, Math.min(cvs.height, y * (cvs.height / r.height))) };
+  };
+
+  const start = (e) => { e.preventDefault(); drawing = true; currentStroke = []; const p = pos(e); lastX=p.x; lastY=p.y; currentStroke.push([lastX,lastY]); };
+  const move  = (e) => {
+    if (!drawing) return;
+    const p = pos(e);
+    ctx.beginPath(); ctx.moveTo(lastX, lastY); ctx.lineTo(p.x, p.y); ctx.stroke();
+    lastX = p.x; lastY = p.y;
+    currentStroke.push([lastX,lastY]);
+  };
+  const end = () => { if (drawing) { drawing = false; if (currentStroke && currentStroke.length>1) strokes.push(currentStroke); currentStroke = null; } };
+
+  cvs.addEventListener('pointerdown', start);
+  cvs.addEventListener('pointermove',  move);
+  cvs.addEventListener('pointerup',    end);
+  cvs.addEventListener('pointerleave', end);
+  cvs.addEventListener('touchstart', start, {passive:false});
+  cvs.addEventListener('touchmove',  move,  {passive:false});
+  cvs.addEventListener('touchend',   end);
+
+  // controls
+  const row = document.createElement('div');
+  row.style.display = 'flex'; row.style.gap = '8px'; row.style.marginTop = '6px';
+
+  const btnClear = document.createElement('button');
+  btnClear.className = 'pill'; btnClear.textContent = '🧽 Clear';
+  btnClear.onclick = () => { ctx.clearRect(0,0,cvs.width,cvs.height); strokes.length = 0; };
+
+  const btnUndo = document.createElement('button');
+  btnUndo.className = 'pill'; btnUndo.textContent = '↩ Undo';
+  btnUndo.onclick = () => {
+    if (!strokes.length) return;
+    strokes.pop();
+    ctx.clearRect(0,0,cvs.width,cvs.height);
+    // redraw
+    ctx.beginPath();
+    strokes.forEach(st => {
+      for (let i=1;i<st.length;i++){
+        const [x0,y0] = st[i-1], [x1,y1]=st[i];
+        ctx.moveTo(x0,y0); ctx.lineTo(x1,y1);
+      }
+    });
+    ctx.stroke();
+  };
+
+  const btnSend = document.createElement('button');
+  btnSend.className = 'pill'; btnSend.textContent = '📤 Send drawing';
+  btnSend.onclick = () => {
+    const dataURL = cvs.toDataURL('image/png');
+    // Quick echo
+    window.dispatchEvent(new CustomEvent('board:user-echo', { detail: '(sent a drawing)' }));
+    // Full event
+    const detail = { id: 'sketch:png', kind: 'image', dataURL };
+    window.dispatchEvent(new CustomEvent('board:event', { detail }));
+  };
+
+  row.append(btnUndo, btnClear, btnSend);
+  wrap.append(cvs, row);
+  container.appendChild(wrap);
+}
+
 export function render(board){
   if(!board){ clear(); return; }
   ensureBoardOpen();
@@ -78,7 +171,8 @@ export function render(board){
 
   // Smoothly bring the board into view
   try { document.getElementById('studyBoard')?.scrollIntoView({ behavior:'smooth', block:'start' }); } catch {}
-
+  // NEW: always offer a small sketchpad so kids can draw answers/ideas
+  mountSketchpad(b);
   // 🔔 Announce to the app for chat/TTS sync
   window.dispatchEvent(new CustomEvent('board:rendered', { detail: board }));
 }

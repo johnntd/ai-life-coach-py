@@ -1,4 +1,4 @@
-// /static/app.js  (v35) — boot after DOMContentLoaded to ensure elements exist
+// /static/app.js  (v36) — boot after DOMContentLoaded to ensure elements exist
 import { getState, set } from 'state';
 import * as UI from 'ui';
 import * as Auth from 'auth';
@@ -6,7 +6,6 @@ import * as SR from 'sr';
 import * as TTS from 'tts';
 import * as Board from 'board';
 import * as Ctrl from 'controller';
-import * as Media from 'media';
 
 function boot() {
   // Core init
@@ -36,43 +35,46 @@ function boot() {
     window.addEventListener(evt, _unlockOnce, { once:true, capture:true })
   );
 
-  // Defaults based on AGE:
+  // Light defaults based on AGE (do NOT touch language here)
   (function ensureDefaults() {
     const st = getState();
     const age = (st.age ?? 18);
     const defaultMode = st.mode || (age < 13 ? 'child' : age < 18 ? 'teen' : 'adult');
-    const profileLang = st.profileLang || st.currentLang || 'en-US';
     const tutorDefault = (age < 18);
     const voiceDefault = (age < 13) || (age >= 18); // kids+adults ON; teen OFF
 
     set({
       mode: defaultMode,
       prevMode: st.prevMode ?? null,
-      currentLang: st.currentLang || profileLang,
-      profileLang,
       studyEnabled: st.studyEnabled ?? true,
       tutorActive: (typeof st.tutorActive === 'boolean') ? st.tutorActive : tutorDefault,
       voiceEnabled: (typeof st.voiceEnabled === 'boolean') ? st.voiceEnabled : voiceDefault
+      // ⬆️ leave profileLang/currentLang untouched until profile loads
     });
 
     syncPillsFromState();
     if (getState().voiceEnabled) { try { SR.start(); } catch {} }
   })();
 
-  // If auth later hydrates name/age, apply age-based defaults again
+  // When auth hydrates profile, finish language + defaults
   window.addEventListener('profile:loaded', () => {
     const st = getState();
     const age = (st.age ?? 18);
     const tutorDefault = (age < 18);
     const voiceDefault = (age < 13) || (age >= 18);
+
     set({
+      // lock current language to profile language once we have it
+      currentLang: st.profileLang || st.currentLang || 'en-US',
       tutorActive: tutorDefault,
       voiceEnabled: voiceDefault
     });
+
     syncPillsFromState();
     try { if (getState().voiceEnabled) SR.start(); else SR.stop(); } catch {}
   });
 
+  // After auth/session ready, re-sync pills + SR
   window.addEventListener('login:ready', () => {
     syncPillsFromState();
     try { if (getState().voiceEnabled) SR.start(); else SR.stop(); } catch {}
@@ -107,6 +109,7 @@ function boot() {
     if (UI.els.tutorBtn) UI.els.tutorBtn.innerHTML = `🧭 Tutor: <b>${tutorOn ? 'ON' : 'OFF'}</b>`;
   }
 
+  // Study toggle
   UI.els.studyBtn?.addEventListener('click', () => {
     const on = !getState().studyEnabled;
     set({ studyEnabled: on });
@@ -114,6 +117,7 @@ function boot() {
     syncPillsFromState();
   });
 
+  // Voice toggle
   UI.els.voiceBtn?.addEventListener('click', () => {
     const on = !getState().voiceEnabled;
     set({ voiceEnabled: on });
@@ -121,6 +125,7 @@ function boot() {
     try { if (on) SR.start(); else SR.stop(); } catch {}
   });
 
+  // Interpreter toggle (true mode)
   UI.els.interpreterBtn?.addEventListener('click', () => {
     const st = getState();
     if (st.mode === 'interpreter') {
@@ -132,6 +137,7 @@ function boot() {
     syncPillsFromState();
   });
 
+  // Tutor feature toggle
   UI.els.tutorBtn?.addEventListener('click', () => {
     const on = !getState().tutorActive;
     set({ tutorActive: on });
@@ -149,17 +155,19 @@ function boot() {
     import('media').then(m => { m.captureAndSend(); m.closeCamera(); });
   });
 
-  // Duplex helpers
+  // Duplex helpers (space to take the floor)
   window.addEventListener('keydown', (e) => {
     if (e.key === ' ' && !/iPad|iPhone|iPod/.test(navigator.userAgent)) {
       TTS.cancel();
       SR.start();
-      UI.appendBubble('coach', '(Okay, your turn!)');
+      UI.appendBubble('coach', '(dev) (Okay, your turn!)'); // mark as dev so it can be filtered
     }
   });
 
   // SR → controller
-  window.addEventListener('speech:final', (e) => import('controller').then(m=>m.handleUserTurn(e.detail)));
+  window.addEventListener('speech:final', (e) =>
+    import('controller').then(m => m.handleUserTurn(e.detail))
+  );
 
   // Auto resume after TTS
   window.addEventListener('tts:started', () => { try { SR.stop(); } catch {} });
@@ -171,8 +179,8 @@ function boot() {
     .then(x => UI.setModelTag(x?.ok ? 'online' : 'offline'))
     .catch(() => UI.setModelTag('offline'));
 
-  // Seed
-  UI.appendBubble('coach', "Hi, I'm Sunny. Please log in or sign up to begin.");
+  // Seed (mark as dev so controller/controller filter can strip it)
+  UI.appendBubble('coach', "(dev) Hi, I'm Sunny. Please log in or sign up to begin.");
 }
 
 // Run after DOM exists

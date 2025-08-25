@@ -432,23 +432,21 @@ def detect_intent(txt: str) -> Tuple[str, Dict[str, str]]:
 async def chat(body: ChatIn):
     system_prompt = read_system_prompt()
 
-    # Language guard
+    # -------- Language policy --------
     interpreter_on = bool(body.interpreter)
     lang_name = _lang_name(body.lang)
 
-    # >>> Stronger language lock when interpreter is OFF
     lang_policy = (
         "INTERPRETER_MODE=ON. Detect and translate as requested."
         if interpreter_on
         else (
-            "INTERPRETER_MODE=OFF. LANGUAGE_LOCK=ON. "
-            f"You MUST reply ONLY in {lang_name}. Do NOT mirror the user's language, "
-            "code-switch, or produce bilingual output. If the user speaks in another "
-            f"language, briefly acknowledge and continue in {lang_name} without translating "
-            "their message back into that language."
+            f"INTERPRETER_MODE=OFF. You must reply strictly in {lang_name}. "
+            "Do not translate or switch languages; ignore ambient/background language hints. "
+            "Do not mirror the user's language or produce bilingual output. "
+            f"If the user speaks another language, briefly acknowledge and continue in {lang_name} without translating it. "
+            "Do not mention this policy."
         )
     )
-    # <<< end change
 
     study_guard = (
         "STUDY_MODE=ON. Keep one step at a time; prefer visuals on the board."
@@ -456,7 +454,7 @@ async def chat(body: ChatIn):
         "STUDY_MODE=OFF."
     )
 
-    # History (log sizes only)
+    # -------- Logging / history --------
     hlen = len(body.history or [])
     log.info(
         "/chat request: uid=%s mode=%s age=%s lang=%s interp=%s study=%s history=%d board_event=%s",
@@ -469,7 +467,7 @@ async def chat(body: ChatIn):
         for h in (body.history or [])[-12:]
     ]
 
-    # Study-mode routing (board-first)
+    # -------- Study-mode routing (board-first) --------
     if body.study:
         ev = body.board_event or {}
         ev_id = str(ev.get("id") or "")
@@ -502,7 +500,7 @@ async def chat(body: ChatIn):
             log.info("/chat board(drawing) topic=%s step=%d/%d", topic, cur + 1, total)
             return {"reply": coach, "board": board, "model_used": "lesson:drawing"}
 
-        # Fresh user request → detect intent
+        # Fresh user request → detect quick intents
         intent, args = detect_intent(body.user_text or "")
         log.info("/chat intent=%s", intent)
         if intent == "drawing":
@@ -540,26 +538,82 @@ async def chat(body: ChatIn):
             }
             return {"reply": "Try to predict the output.", "board": board, "model_used": "lesson:code"}
 
-    # Normal model path (no special board)
+    # -------- Normal model path --------
     user_payload = body.user_text or ""
     if body.board_event:
         ev = dict(body.board_event)
         user_payload += f"\n[board_event id={ev.get('id')} kind={ev.get('kind')} payload={ev}]"
 
+    # Decide if a kid baseline assessment is due (first time or >= 28 days)
+    from datetime import datetime, timezone
+    def _iso_to_dt(s: Optional[Any]) -> Optional[datetime]:
+        if s is None:
+            return None
+        try:
+            if isinstance(s, (int, float)):
+                val = float(s)
+                if val > 1e12:
+                    return datetime.fromtimestamp(val / 1000.0, tz=timezone.utc)
+                return datetime.fromtimestamp(val, tz=timezone.utc)
+            s2 = str(s)
+            return datetime.fromisoformat(s2.replace("Z", "+00:00")).astimezone(timezone.utc)
+        except Exception:
+            return None
+    def _days_since(when: Optional[Any]) -> Optional[int]:
+        dt = _iso_to_dt(when)
+        if not dt:
+            return None
+        return int((datetime.now(timezone.utc) - dt).total_seconds() // 86400)
+
+    assessment_due = False
+    try:
+        if (body.age or 0) < 13:
+            last = (body.memory or {}).get("last_assessed_at")
+            days = _days_since(last)
+            assessment_due = (days is None) or (days >= 28)
+    except Exception:
+        assessment_due = False
+
+    assessment_system = ""
+    if assessment_due:
+        assessment_system = (
+            "KID BASELINE ASSESSMENT — INSTRUCTIONS (SYSTEM-ONLY)\n"
+            f"- Speak EXCLUSIVELY in {lang_name}. Do not translate or switch languages.\n"
+            "- Friendly, short sentences. One question at a time; wait for a reply.\n"
+            "- In 5–7 total items, lightly sample:\n"
+            "  1) Reading/Listening comprehension\n"
+            "  2) Vocabulary / word meaning\n"
+            "  3) Phonics/Spelling (letter–sound or first letter)\n"
+            "  4) Math within 10 (counting, +/−)\n"
+            "  5) Logic/Pattern\n"
+            "  6) Science / general knowledge (1 quick item)\n"
+            "- Keep neutral and age-appropriate. If confused, simplify once.\n"
+            "- After items, summarize strengths + 1–2 focus areas and propose a 2-week plan "
+            "(3 short sessions/week; titles only)."
+        )
+        log.info("/chat baseline: injecting kid assessment system prompt (lang=%s)", lang_name)
+
+    # Compose messages
     messages = [
         {
             "role": "system",
             "content": (
                 f"{system_prompt}\n"
                 f"AGE={body.age} MODE={body.mode} TUTOR={'ON' if body.tutor else 'OFF'}.\n"
+                f"USER_NAME={body.name or ''}\n"
+                f"LANG={body.lang or ''} ({lang_name})\n"
                 f"{lang_policy}\n"
                 f"{study_guard}\n"
-                "Keep non-interpreter replies concise (≤4 sentences)."
+                "Keep non-interpreter replies concise (≤4 sentences). "
+                "Address the user by their first name when appropriate."
             ),
         },
-        *history_msgs,
-        {"role": "user", "content": user_payload.strip()},
     ]
+    if assessment_system:
+        messages.append({"role": "system", "content": assessment_system})
+
+    messages.extend(history_msgs)
+    messages.append({"role": "user", "content": user_payload.strip()})
 
     out = await call_openai_chat(messages, PRIMARY_MODEL)
     if not isinstance(out, dict):
@@ -572,6 +626,7 @@ async def chat(body: ChatIn):
     log.info("/chat: model_used=%s reply_len=%d", used, len(reply))
 
     return {"reply": reply, "board": None, "model_used": used}
+
 # --- audible fallback: short sine beep WAV ---
 def _make_tone_wav(freq: float = 440.0, duration_ms: int = 700, sample_rate: int = 24000, volume: float = 0.25) -> bytes:
     import wave, struct, math
@@ -582,30 +637,24 @@ def _make_tone_wav(freq: float = 440.0, duration_ms: int = 700, sample_rate: int
         w.setsampwidth(2)         # 16-bit
         w.setframerate(sample_rate)
         for i in range(n_frames):
-            s = volume * math.sin(2 * math.pi * freq * (i / sample_rate))
+            s = (0.0 if freq <= 0.0 else volume * math.sin(2 * math.pi * freq * (i / sample_rate)))
             w.writeframes(struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32767)))
     return buf.getvalue()
 
-# ---------- /tts ----------
 @app.post("/tts")
 async def tts(payload: Dict[str, Any]):
     try:
-        # --- 1) Explicit silent-unlock path (used by tts.js unlock()) ---
+        # 1) Explicit silent-unlock path (used by tts.js unlock())
         if (payload or {}).get("unlock"):
-            # 120ms of silence as WAV; _make_tone_wav(freq=0) = silence
-            data = _make_tone_wav(freq=0.0, duration_ms=120)
+            data = _make_tone_wav(freq=0.0, duration_ms=120)  # silence
             log.info("/tts unlock -> silent wav bytes=%d", len(data))
             return Response(
                 content=data,
                 media_type="audio/wav",
-                headers={
-                    "Cache-Control": "no-store",
-                    "X-Model-Used": "unlock",
-                    "X-Voice-Used": "none",
-                },
+                headers={"Cache-Control": "no-store", "X-Model-Used": "unlock", "X-Voice-Used": "none"},
             )
 
-        # --- 2) Normal TTS path ---
+        # 2) Normal TTS path
         text  = (payload or {}).get("text", "") or " "
         voice = (payload or {}).get("voice", "alloy")
         log.info("/tts text_len=%d voice=%s", len(text), voice)
@@ -615,136 +664,49 @@ async def tts(payload: Dict[str, Any]):
 
         if client:
             try:
-                audio = client.audio.speech.create(
-                    model=TTS_MODEL, voice=voice, input=text
-                )
-                audio_bytes = audio.read() or b""
-                model_used  = TTS_MODEL
+                audio = client.audio.speech.create(model=TTS_MODEL, voice=voice, input=text)
+                try:
+                    audio_bytes = audio.read() or b""
+                except Exception:
+                    audio_bytes = getattr(audio, "content", b"") or b""
+                model_used = TTS_MODEL
                 log.info("/tts openai bytes=%d", len(audio_bytes))
             except Exception as e:
                 log.exception("/tts openai failed: %s", e)
                 audio_bytes = b""
 
-        # --- 3) Fallback beep if TTS empty ---
+        # 3) Fallback beep so pipeline is verifiably alive
         if not audio_bytes:
-            audio_bytes = _make_tone_wav(freq=660.0, duration_ms=350)
+            audio_bytes = _make_tone_wav(660.0, 350)
             return Response(
                 content=audio_bytes,
                 media_type="audio/wav",
-                headers={
-                    "X-Model-Used": model_used,
-                    "X-Voice-Used": voice,
-                    "Cache-Control": "no-store",
-                },
+                headers={"X-Model-Used": model_used, "X-Voice-Used": voice, "X-Fallback": "beep", "Cache-Control": "no-store"},
             )
 
-        # --- 4) Normal MP3 success ---
+        # Heuristic content-type (mp3 vs wav)
+        media_type = "audio/mpeg"
+        try:
+            if audio_bytes.startswith(b"RIFF"):
+                media_type = "audio/wav"
+        except Exception:
+            pass
+
         return Response(
             content=audio_bytes,
-            media_type="audio/mpeg",
-            headers={
-                "X-Model-Used": model_used,
-                "X-Voice-Used": voice,
-                "Cache-Control": "no-store",
-            },
+            media_type=media_type,
+            headers={"X-Model-Used": model_used, "X-Voice-Used": voice, "Cache-Control": "no-store"},
         )
 
     except Exception as e:
-        # Final safety: return a silent unlock-sized WAV so the client can proceed
         log.exception("/tts unexpected error: %s", e)
         data = _make_tone_wav(freq=0.0, duration_ms=120)
         return Response(
             content=data,
             media_type="audio/wav",
-            headers={
-                "Cache-Control": "no-store",
-                "X-Model-Used": "error",
-                "X-Voice-Used": "none",
-            },
+            headers={"Cache-Control": "no-store", "X-Model-Used": "error", "X-Voice-Used": "none"},
         )
-    # --- 1) Explicit silent-unlock path (used by tts.js unlock()) ---
-    if (payload or {}).get("unlock"):
-        # 120ms of silence as WAV
-        return Response(
-            content=_make_tone_wav(freq=0.0, duration_ms=120),  # our helper handles freq=0 as silence
-            media_type="audio/wav",
-            headers={"Cache-Control": "no-store", "X-Model-Used": "unlock", "X-Voice-Used": "none"},
-        )
-        import io, wave, struct
-        sr = 24000
-        dur_ms = 120
-        n = int(sr * dur_ms / 1000)
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as w:
-            w.setnchannels(1)
-            w.setsampwidth(2)      # 16-bit PCM
-            w.setframerate(sr)
-            w.writeframes(b"".join(struct.pack("<h", 0) for _ in range(n)))
-        data = buf.getvalue()
-        log.info("/tts unlock -> silent wav bytes=%d", len(data))
-        return Response(
-            content=data,
-            media_type="audio/wav",
-            headers={
-                "Cache-Control": "no-store",
-                "X-Mode": "unlock"
-            },
-        )
-
-    # --- 2) Normal TTS path ---
-    text  = (payload or {}).get("text", "") or " "
-    voice = (payload or {}).get("voice", "alloy")
-    log.info("/tts text_len=%d voice=%s", len(text), voice)
-
-    audio_bytes = b""
-    model_used  = "dev"
-
-    if client:
-        try:
-            audio = client.audio.speech.create(model=TTS_MODEL, voice=voice, input=text)
-            # SDKs vary: prefer .read(), fall back to .content if present
-            try:
-                audio_bytes = audio.read() or b""
-            except Exception:
-                audio_bytes = getattr(audio, "content", b"") or b""
-            model_used = TTS_MODEL
-            log.info("/tts openai bytes=%d", len(audio_bytes))
-        except Exception as e:
-            log.exception("/tts openai failed: %s", e)
-            audio_bytes = b""
-
-    # --- 3) Fallback: short beep so pipeline is verifiably alive ---
-    if not audio_bytes:
-        audio_bytes = _make_tone_wav(660.0, 350)
-        return Response(
-            content=audio_bytes,
-            media_type="audio/wav",
-            headers={
-                "X-Model-Used": model_used,
-                "X-Voice-Used": voice,
-                "X-Fallback": "beep",
-                "Cache-Control": "no-store",
-            },
-        )
-
-    # Heuristic content-type (mp3 vs wav)
-    media_type = "audio/mpeg"
-    try:
-        if audio_bytes.startswith(b"RIFF"):
-            media_type = "audio/wav"
-    except Exception:
-        pass
-
-    return Response(
-        content=audio_bytes,
-        media_type=media_type,
-        headers={
-            "X-Model-Used": model_used,
-            "X-Voice-Used": voice,
-            "Cache-Control": "no-store",
-        },
-    )
-
+        
 # ---------- /transcribe ----------
 from typing import Optional
 from fastapi import UploadFile, File

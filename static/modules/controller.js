@@ -1,4 +1,4 @@
-// /static/modules/controller.js  (v26)
+// /static/modules/controller.js  (v27)
 import { getState, set, pushHistory, getFirstName } from 'state';
 import * as API from 'api';
 import * as TTS from 'tts';
@@ -43,7 +43,6 @@ function appendCoachOnce(text) {
 const DAY_MS = 24 * 60 * 60 * 1000;
 const REASSESS_DAYS = 30;
 
-/** true if user is <13 and never assessed, or last assessment ≥ REASSESS_DAYS ago */
 function needsKidAssessment(st) {
   const age = Number(st.age ?? 18);
   if (age >= 13) return false;
@@ -52,9 +51,32 @@ function needsKidAssessment(st) {
   return (Date.now() - last) >= (REASSESS_DAYS * DAY_MS);
 }
 
-/** Stamp assessment time (store in state so it persists via your state layer) */
 function markAssessedNow() {
   set({ last_assessed_at: Date.now() });
+}
+
+// --- Extract a plan JSON the model returns ---
+// We ask the model to label it with [PLAN_JSON] and put the JSON in a ```json``` block.
+// This parser is defensive and will also try a raw { ... } if present.
+function extractPlanJSON(text) {
+  if (!text) return null;
+  let m = text.match(/\[PLAN_JSON\][\s\S]*?```json\s*([\s\S]*?)```/i);
+  if (m && m[1]) {
+    try { return JSON.parse(m[1]); } catch {}
+  }
+  m = text.match(/\{[\s\S]*\}/);
+  if (m) {
+    try { return JSON.parse(m[0]); } catch {}
+  }
+  return null;
+}
+
+function stripPlanSection(text) {
+  if (!text) return text;
+  // Remove [PLAN_JSON] … code fence block if present
+  return text
+    .replace(/\[PLAN_JSON\][\s\S]*?```json[\s\S]*?```/ig, '')
+    .trim();
 }
 
 function boardSnippet(board) {
@@ -74,21 +96,19 @@ export function initController(){
   window.addEventListener('board:event', (e) => handleUserTurn('', e.detail));
 }
 
-export async function handleUserTurn(text = '', boardEvent = null){
+export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
   const st = getState();
   if (!st.uid) { setStatus('Please sign in to use Sunny.'); return; }
   if (busy) { console.debug('[controller] drop turn while busy'); return; }
   busy = true;
 
-  if (text) appendUserOnce(text);
+  // Do not show internal/control messages when opts.silent === true
+  if (text && !opts.silent) appendUserOnce(text);
+
   setStatus('Thinking…');
   const token = ++turnToken;
 
   const interpreterOn = (st.mode === 'interpreter');
-  let userTextForModel = text;
-  if (!interpreterOn) {
-    userTextForModel = `${text}\n\n[Note: Please reply only in ${st.profileLang || 'en-US'}.]`;
-  }
   const targetLang = interpreterOn
     ? (st.currentLang || st.profileLang || 'en-US')
     : (st.profileLang || st.currentLang || 'en-US');
@@ -109,7 +129,7 @@ export async function handleUserTurn(text = '', boardEvent = null){
     interpreter: interpreterOn,
     tutor: tutorOn,
     study: !!st.studyEnabled,
-    history: (st.history || []).slice(-12),
+    history: st.history.slice(-12),
     prefs: st.prefs,
     memory: { plan_json: st.plan_json, last_assessed_at: st.last_assessed_at },
     board_event: boardEvent
@@ -126,56 +146,41 @@ export async function handleUserTurn(text = '', boardEvent = null){
   }
   if (token !== turnToken) { busy = false; return; }
 
-  // Clean reply (strip "(dev) " prefix)
-  const replyRaw   = String(out?.reply || '').trim();
-  const reply      = replyRaw.replace(/^\(dev\)\s*/i, '');
-  const snippet    = boardSnippet(out?.board);
-
-  // If the model updated a plan in memory via your state layer, refresh timestamp
-  if (getState().plan_json) {
-    set({ last_assessed_at: Date.now() });
-  }
-  // Choose coach text to speak/show
-  let coachText = reply || snippet || '';
-
-  // Avoid echoing the user's own text
-  if (text && sig(coachText) === sig(text)) coachText = '';
-
-  // If both reply & snippet exist and are near-duplicates, prefer reply
-  if (reply && snippet) {
-    const rSig = sig(reply), sSig = sig(snippet);
-    if (rSig === sSig || rSig.includes(sSig) || sSig.includes(rSig)) {
-      coachText = reply;
-    }
+  // Capture and strip any embedded plan JSON/control scaffolding
+  let replyRaw = (out?.reply || '').trim().replace(/^\(dev\)\s*/i,'');
+  const plan = extractPlanJSON(replyRaw);
+  if (plan) {
+    set({ plan_json: plan });
+    markAssessedNow();
+    replyRaw = stripPlanSection(replyRaw);
   }
 
-  // If nothing to say and no new board, bail quietly
-  if (!coachText && !out?.board) { setStatus('Ready'); busy = false; return; }
+  if (!replyRaw && !out?.board) { setStatus('Ready'); busy = false; return; }
 
-  const modelUsed = String(out?.model_used || '');
-  const isDev     = modelUsed.toLowerCase() === 'dev';
+  const snippet = boardSnippet(out?.board);
+  const rSig = sig(replyRaw), sSig = sig(snippet);
 
-  // Show bubble only if not dev (you asked to hide dev text in the chat)
-  if (coachText && !isDev) {
-    appendCoachOnce(coachText);
+  let coachText = replyRaw || snippet || '';
+  if (replyRaw && snippet && (rSig === sSig || rSig.includes(sSig) || sSig.includes(rSig))) {
+    coachText = replyRaw;
   }
-
-  // Save last coach for echo-guard and SR
+  // Avoid echoing the user's exact text as the coach bubble
+  if (text && sig(coachText) === sig(text)) {
+    coachText = '';
+  }
   if (coachText) {
+    appendCoachOnce(coachText);
     set({ lastCoach: coachText, _lastCoachAt: Date.now() });
     try { window.dispatchEvent(new CustomEvent('coach:utterance', { detail: coachText })); } catch {}
   }
+  setModelTag(out?.model_used || 'model');
 
-  setModelTag(modelUsed || 'model');
-
-  // Speak (even in dev so you hear the beep/TTS), only if Voice is ON
   try {
     if (coachText && getState().voiceEnabled) {
       await TTS.speak(coachText);
     }
   } catch {}
 
-  // Board sync
   const allowBoard = getState().studyEnabled || !!boardEvent;
   if (out?.board && allowBoard) {
     Board.render(out.board);
@@ -187,49 +192,31 @@ export async function handleUserTurn(text = '', boardEvent = null){
   busy = false;
 }
 
-export function afterLoginBootstrap({ isReturning = false } = {}){
+// -------- Login bootstrap: send *silent* directives so nothing shows in chat
+export function afterLoginBootstrap({ isReturning = false } = {}) {
   const st = getState();
   const first = getFirstName() || 'friend';
+  const langCode = (st.profileLang || st.currentLang || 'en-US');
 
-  // Is there something meaningful to resume?
-  const hasRealResume =
-    (Array.isArray(st.history) && st.history.length > 0) ||
-    !!st.plan_json ||
-    !!st._lastBoardId;
-
-  // KIDS: assessment first time, then every 30 days
-  if (st.age < 13) {
-    if (needsKidAssessment(st)) {
-      // Mark the timestamp now, so we don’t keep re-triggering if the user reloads during the assessment
-      markAssessedNow();
-
-      // Ask the coach to run a short assessment and produce/update a plan.
-      // Keep it simple, one short question at a time.
-      return handleUserTurn(
-        `Greet me by my first name (${first}). 
-Start a quick kid assessment with one short question at a time. 
-When finished, create or update a 4-week personalized learning plan and store it as plan_json in memory. 
-Keep it friendly and very short for a 5-year-old.`
-      );
-    }
-
-    // If we don't need a new assessment but have real progress → resume; otherwise start fresh kid flow
-    if (isReturning && hasRealResume) {
-      return handleUserTurn(
-        `Greet me by my first name (${first}). Resume exactly where we left off with the next tiny step.`
-      );
-    }
-    return handleUserTurn(
-      `Greet me by my first name (${first}). Ask one simple question to get started.`
-    );
+  // Returning users → resume immediately (silent)
+  if (isReturning) {
+    const msg =
+      `Greet me by my first name (${first}). Resume exactly where we left off with the next small step.`;
+    return handleUserTurn(msg, null, { silent: true });
   }
 
-  // TEENS/ADULTS: unchanged
-  if (isReturning && hasRealResume) {
-    return handleUserTurn(`Greet me by my first name (${first}). Resume exactly where we left off with the next small step.`);
+  // Kids (<13) → baseline assessment across domains (silent)
+  if ((st.age ?? 18) < 13) {
+    const msg =
+      `Greet me by my first name (${first}). Start a quick kid baseline assessment across reading/listening, ` +
+      `phonics/letters, math (very easy first), science/general knowledge, and logic/executive function. ` +
+      `Ask ONE very short question at a time. Keep it encouraging and age-appropriate. ` +
+      `At the end, produce a concise JSON plan labeled [PLAN_JSON] in a \`\`\`json block.\`\`\` ` +
+      `Speak ONLY in my profile language.`;
+    return handleUserTurn(msg, null, { silent: true });
   }
-  if (st.age < 18){
-    return handleUserTurn(`Greet me by my first name (${first}). Ask if I need homework help. Offer to look at a photo of a problem.`);
-  }
-  return handleUserTurn(`Greet me by my first name (${first}). Ask how you can help today (languages, skills/career, day-to-day problems).`);
+
+  // Teens/adults → light opener (silent so we don't show a control message)
+  const msg = `Greet me by my first name (${first}). Ask how you can help today.`;
+  return handleUserTurn(msg, null, { silent: true });
 }

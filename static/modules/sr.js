@@ -6,13 +6,13 @@ import { toast } from 'ui';
 // ---- Config knobs ----
 const CFG = {
   VAD_MIN_RMS    : 0.012,  // ↓ from 0.020
-  VAD_MARGIN     : 2.2,    // ↓ from 2.8
-  VAD_RECENT_MS  : 900,    // ↓ a bit
+  VAD_MARGIN     : 2,    // ↓ from 2.8
+  VAD_RECENT_MS  : 800,    // ↓ a bit
   IOS_RECORD_MS  : 2800,
   ECHO_WINDOW_MS : 8000,
   LOOP_HZ        : 30,
   COOLDOWN_TTS   : 700,
-  OPEN_HOT_FRAMES: 1,      // ↓ from 4 (open gate sooner)
+  OPEN_HOT_FRAMES: 2,      // ↓ from 4 (open gate sooner)
   MIN_SPEECH_FRAMES: 3     // ↓ from 10 (require fewer “hot” frames)
 };
 
