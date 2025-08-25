@@ -39,6 +39,24 @@ function appendCoachOnce(text) {
   lastCoachSig = h; lastCoachAt = now;
 }
 
+// --- Kid assessment scheduling ---
+const DAY_MS = 24 * 60 * 60 * 1000;
+const REASSESS_DAYS = 30;
+
+/** true if user is <13 and never assessed, or last assessment ≥ REASSESS_DAYS ago */
+function needsKidAssessment(st) {
+  const age = Number(st.age ?? 18);
+  if (age >= 13) return false;
+  const last = Number(st.last_assessed_at || 0);
+  if (!last) return true;
+  return (Date.now() - last) >= (REASSESS_DAYS * DAY_MS);
+}
+
+/** Stamp assessment time (store in state so it persists via your state layer) */
+function markAssessedNow() {
+  set({ last_assessed_at: Date.now() });
+}
+
 function boardSnippet(board) {
   if (!board || !Array.isArray(board.blocks)) return '';
   const quiz = board.blocks.find(b => b.type === 'quiz' && b.question);
@@ -113,6 +131,10 @@ export async function handleUserTurn(text = '', boardEvent = null){
   const reply      = replyRaw.replace(/^\(dev\)\s*/i, '');
   const snippet    = boardSnippet(out?.board);
 
+  // If the model updated a plan in memory via your state layer, refresh timestamp
+  if (getState().plan_json) {
+    set({ last_assessed_at: Date.now() });
+  }
   // Choose coach text to speak/show
   let coachText = reply || snippet || '';
 
@@ -168,11 +190,43 @@ export async function handleUserTurn(text = '', boardEvent = null){
 export function afterLoginBootstrap({ isReturning = false } = {}){
   const st = getState();
   const first = getFirstName() || 'friend';
-  if (isReturning){
-    return handleUserTurn(`Greet me by my first name (${first}). Resume exactly where we left off with the next small step.`);
+
+  // Is there something meaningful to resume?
+  const hasRealResume =
+    (Array.isArray(st.history) && st.history.length > 0) ||
+    !!st.plan_json ||
+    !!st._lastBoardId;
+
+  // KIDS: assessment first time, then every 30 days
+  if (st.age < 13) {
+    if (needsKidAssessment(st)) {
+      // Mark the timestamp now, so we don’t keep re-triggering if the user reloads during the assessment
+      markAssessedNow();
+
+      // Ask the coach to run a short assessment and produce/update a plan.
+      // Keep it simple, one short question at a time.
+      return handleUserTurn(
+        `Greet me by my first name (${first}). 
+Start a quick kid assessment with one short question at a time. 
+When finished, create or update a 4-week personalized learning plan and store it as plan_json in memory. 
+Keep it friendly and very short for a 5-year-old.`
+      );
+    }
+
+    // If we don't need a new assessment but have real progress → resume; otherwise start fresh kid flow
+    if (isReturning && hasRealResume) {
+      return handleUserTurn(
+        `Greet me by my first name (${first}). Resume exactly where we left off with the next tiny step.`
+      );
+    }
+    return handleUserTurn(
+      `Greet me by my first name (${first}). Ask one simple question to get started.`
+    );
   }
-  if (st.age < 13){
-    return handleUserTurn(`Greet me by my first name (${first}). Start a quick kid assessment with one short question at a time.`);
+
+  // TEENS/ADULTS: unchanged
+  if (isReturning && hasRealResume) {
+    return handleUserTurn(`Greet me by my first name (${first}). Resume exactly where we left off with the next small step.`);
   }
   if (st.age < 18){
     return handleUserTurn(`Greet me by my first name (${first}). Ask if I need homework help. Offer to look at a photo of a problem.`);

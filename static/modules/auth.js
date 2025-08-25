@@ -130,7 +130,8 @@ function wireOnceOrDefer() {
     const fb = firebaseReady();
     if(!fb.ok){
       // Dev quick path
-      const safe = { uid:'dev-uid', displayName: email, email };
+      const devUid = ('dev-' + (email || 'local').toLowerCase().replace(/[^\w]/g,'_'));
+      const safe   = { uid: devUid, displayName: email, email };
       set({ uid:safe.uid, user:safe });
       setStatus(`Signed in (dev) as ${email}`, { toast: true, kind: 'success' });
 
@@ -170,7 +171,7 @@ function wireOnceOrDefer() {
         applyAgeDefaults();
         setStatus('Profile saved', { toast: true, kind: 'success' });
         closeDialog(dlg);
-        await Ctrl.afterLoginBootstrap({ isReturning: LAST_IS_RETURNING });
+        await Ctrl.afterLoginBootstrap({ isReturning: false });
       } finally {
         PROFILE_ONLY = false;
         if (signupBtn){ signupBtn.textContent = 'Create account'; signupBtn.disabled = false; }
