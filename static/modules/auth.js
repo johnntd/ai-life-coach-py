@@ -18,15 +18,15 @@ function firebaseReady() {
 
 const $id  = (id) => document.getElementById(id);
 const show = (el, on = true) => { if (!el) return; el.classList.toggle('hidden', !on); };
-const openDialog = (dlg) => { try { dlg?.showModal?.(); } catch {} if (!dlg?.open) dlg?.setAttribute?.('open',''); };
+const openDialog  = (dlg) => { try { dlg?.showModal?.(); } catch {} if (!dlg?.open) dlg?.setAttribute?.('open',''); };
 const closeDialog = (dlg) => { try { dlg?.close?.(); } catch {} dlg?.removeAttribute?.('open'); };
 
-// Flags for “complete profile” flow (no Firebase call)
+// Flags
 let PROFILE_ONLY = false;
 let LAST_IS_RETURNING = false;
 let INIT_WIRED = false;
 
-/** Apply age-based defaults and notify the rest of the app */
+/** Apply age-based defaults and notify rest of the app */
 function applyAgeDefaults() {
   const st = getState();
   const age = Number(st?.age ?? 18);
@@ -42,8 +42,8 @@ function applyAgeDefaults() {
     mode: isKid ? 'child' : (isTeen ? 'teen' : 'adult'),
 
     // Feature flags
-    tutorActive : (isKid || isTeen),          // Tutor ON for kids/teens
-    voiceEnabled: (isKid || isAdult),         // Voice ON for kids/adults, OFF for teens
+    tutorActive : (isKid || isTeen),
+    voiceEnabled: (isKid || isAdult),
 
     // Language lock to profile
     profileLang,
@@ -57,9 +57,7 @@ function applyAgeDefaults() {
 
 function wireOnceOrDefer() {
   if (INIT_WIRED) return true;
-  // We need the buttons/forms to exist
   if (!$id('openLoginBtn') || !$id('openSignupBtn') || !$id('authDialog')) return false;
-
   INIT_WIRED = true;
 
   // Buttons in the main UI
@@ -135,20 +133,12 @@ function wireOnceOrDefer() {
       set({ uid:safe.uid, user:safe });
       setStatus(`Signed in (dev) as ${email}`, { toast: true, kind: 'success' });
 
-      const { isReturning } = loadSession(safe.uid); 
+      const { isReturning } = loadSession(safe.uid);
       LAST_IS_RETURNING = isReturning;
-      const prof = loadProfile(safe.uid); // should return saved {name, age, lang} if present
-      if(!prof.hasProfile){
-        // first time in dev → create a default profile (user can edit in Signup)
+
+      const loaded = loadProfile(safe.uid); // calls setProfile if present
+      if(!loaded.hasProfile){
         setProfile({ name: email.split('@')[0], sex:'', age:30, lang:'en-US' });
-      } else {
-        // IMPORTANT: hydrate state from existing profile so language isn’t lost
-        set({
-          name: (prof.name || '').trim(),
-          age: Number(prof.age ?? 18),
-          profileLang: prof.lang || 'en-US',
-          currentLang: prof.lang || 'en-US',
-        });
       }
 
       applyAgeDefaults();
@@ -196,7 +186,7 @@ function wireOnceOrDefer() {
 
     const fb = firebaseReady();
     if(!fb.ok){
-      // Dev fallback: create local account/session
+      // Dev fallback
       const safe = { uid:'dev-uid', displayName: name||email, email: email||'dev@local' };
       set({ uid:safe.uid, user:safe });
       setProfile({ name, sex, age, lang });
@@ -208,22 +198,29 @@ function wireOnceOrDefer() {
       return;
     }
 
-    // Real Firebase signup
+    // Real Firebase signup (ensure uid is set BEFORE setProfile so it persists)
     if (signupBtn){ signupBtn.disabled = true; signupBtn.textContent = 'Creating…'; }
     setStatus('Creating account…', { toast: true });
 
     try{
-      await fb.app.auth().createUserWithEmailAndPassword(email, pass);
-      if(name){ try { await fb.app.auth().currentUser.updateProfile({ displayName: name }); } catch {} }
+      const cred = await fb.app.auth().createUserWithEmailAndPassword(email, pass);
+      const u = cred?.user;
+      if (u) {
+        set({ uid: u.uid, user: { uid: u.uid, displayName: u.displayName || name || '', email: u.email || email } });
+      }
+      if (name) { try { await fb.app.auth().currentUser.updateProfile({ displayName: name }); } catch {} }
+
       setProfile({ name, sex, age, lang });
       applyAgeDefaults();
       setStatus('Account created — signing you in…', { toast: true, kind: 'success' });
-      // onAuthStateChanged will fire next and handle greeting/assessment
+      // onAuthStateChanged will still run; state is already correct
     } catch(e){
       if(e?.code === 'auth/email-already-in-use'){
         setStatus('Email in use — signing you in…', { toast: true });
         try{
-          await fb.app.auth().signInWithEmailAndPassword(email, pass);
+          const cred = await fb.app.auth().signInWithEmailAndPassword(email, pass);
+          const u = cred?.user;
+          if (u) set({ uid: u.uid, user: { uid: u.uid, displayName: u.displayName || name || '', email: u.email || email } });
           setProfile({ name: name || (window.firebase.auth().currentUser?.displayName||''), sex, age, lang });
           applyAgeDefaults();
         }catch(err){
@@ -264,25 +261,19 @@ function wireOnceOrDefer() {
 
         const safe = { uid: user.uid, displayName: user.displayName || '', email: user.email || '' };
         set({ uid: user.uid, user: safe });
-
         setStatus(`Signed in as ${safe.email || getFirstName()}`, { toast: true, kind: 'success' });
 
-        // Load session (history/memory) + profile
+        // Load session + profile
         const { isReturning } = loadSession(user.uid);
         LAST_IS_RETURNING = isReturning;
 
-        const prof = loadProfile(user.uid);   // hydrates state with name/age/lang if stored
+        const prof = loadProfile(user.uid);   // calls setProfile(profile) if stored
         if (!prof.hasProfile) {
-          // Complete profile locally (no extra Firebase call)
+          // Complete profile locally
           PROFILE_ONLY = true;
-          const title = $id('authModeTitle');
-          const signupBtn = $id('signupBtn');
-          const signupEmail = $id('signupEmail');
-
           if (title) title.textContent = 'Complete your profile';
           if (signupBtn) signupBtn.textContent = 'Save profile';
           if (signupEmail) signupEmail.value = safe.email || '';
-
           show($id('loginForm'), false);
           show($id('signupForm'), true);
           openDialog($id('authDialog'));
@@ -290,26 +281,14 @@ function wireOnceOrDefer() {
           return;
         }
 
-        // With a profile present, apply age defaults and continue
-        // We have a stored profile: hydrate state with its values first
-        try {
-          set({
-            name: (prof.name || '').trim(),
-            age: Number(prof.age ?? 18),
-            // CRITICAL: lock both profileLang and currentLang to the saved language
-            profileLang: (prof.lang || 'en-US'),
-            currentLang: (prof.lang || 'en-US'),
-          });
-        } catch { /* no-op */ }
+        // Profile exists: state is already hydrated by loadProfile()
         applyAgeDefaults();
 
-        //closeDialog($id('authDialog'));
         // Continue boot flow
-        dlg?.close();
+        closeDialog($id('authDialog'));
         await Ctrl.afterLoginBootstrap({ isReturning });
       });
     } catch {
-      // Firebase available but something went wrong; fall back
       devSignedOut();
     }
   } else {
@@ -328,12 +307,10 @@ function wireOnceOrDefer() {
 }
 
 export function init() {
-  // If DOM not ready, wire after content is loaded
   if (!wireOnceOrDefer()) {
     if (document.readyState === 'loading') {
       window.addEventListener('DOMContentLoaded', () => wireOnceOrDefer(), { once: true });
     } else {
-      // DOM is ready but elements not yet in DOM (rare), try shortly
       setTimeout(() => wireOnceOrDefer(), 0);
     }
   }

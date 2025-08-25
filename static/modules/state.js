@@ -1,4 +1,4 @@
-// /static/modules/state.js  (v7) — single source of truth + persistence
+// /static/modules/state.js  (v9) — single source of truth + persistence
 
 export const CONFIG = {
   SILENCE_HOLD : 350,
@@ -9,43 +9,70 @@ export const CONFIG = {
   ECHO_WINDOW  : 2500
 };
 
+/* ---------- Voice defaults ---------- */
+const DEFAULT_TTS_VOICE = 'alloy';
+const DEFAULT_VOICE_BY_LANG = {
+  'en-US': 'alloy',
+  'vi-VN': 'alloy',
+  'es-ES': 'alloy',
+  'ja-JP': 'alloy',
+  'ko-KR': 'alloy',
+  'zh-CN': 'alloy'
+};
+
+/* ---------- In-memory state ---------- */
 const _state = {
   talking: false,
   cooldown: false,
 
-  // Language & age/mode
-  voiceEnabled: false,         // set by mode on login
+  // Audio/voice
+  voiceEnabled: false,              // set by mode on login
+  ttsVoice: DEFAULT_TTS_VOICE,      // locked per profile language
+
+  // Language & profile
   currentLang: 'en-US',
-  profileLang: 'en-US',        // <-- NEW: persisted “user’s chosen language”
+  profileLang: 'en-US',             // user's chosen language (persisted)
   age: 18,
-  mode: 'adult',               // 'child'|'teen'|'adult'|'tutor'|'interpreter'
+  mode: 'adult',                    // 'child'|'teen'|'adult'|'tutor'|'interpreter'
 
   // Identity
   uid: null,
-  user: null,                  // sanitized firebase user { uid, displayName, email }
-  profile: null,               // { name, sex, age, lang }
+  user: null,                       // sanitized firebase user { uid, displayName, email }
+  profile: null,                    // { name, sex, age, lang }
 
   // Conversation
   lastCoach: '',
   _lastCoachAt: 0,
-  history: [],                 // [{role, content, t}]
+  history: [],                      // [{role, content, t}]
 
   // Memory
   lastLoginAt: 0,
-  plan_json: null,             // “memory” payload we pass to /chat
+  plan_json: null,
   last_assessed_at: null,
 
   // UI prefs
-  prefs: { langs: ['en-US','vi-VN','es-ES','ja-JP','ko-KR','zh-CN'] }
+  prefs: {
+    langs: ['en-US','vi-VN','es-ES','ja-JP','ko-KR','zh-CN'],
+    voiceByLang: { ...DEFAULT_VOICE_BY_LANG }
+  }
 };
 
+/* ---------- Storage keys (with migration from v6 -> v7) ---------- */
+const KEY_SESSION          = (uid)=> `sunny:v7:session:${uid}`;
+const KEY_PROFILE          = (uid)=> `sunny:v7:profile:${uid}`;
+const LEGACY_KEY_SESSION   = (uid)=> `sunny:v6:session:${uid}`;
+const LEGACY_KEY_PROFILE   = (uid)=> `sunny:v6:profile:${uid}`;
+
+/* ---------- Events/helpers ---------- */
 const listeners = new Map();
-const KEY_SESSION = (uid)=> `sunny:v7:session:${uid}`;
-const KEY_PROFILE = (uid)=> `sunny:v7:profile:${uid}`;
 
-function sanitizeUser(u){ return !u ? null : { uid: u.uid, displayName: u.displayName || '', email: u.email || '' }; }
+function sanitizeUser(u){
+  return !u ? null : { uid: u.uid, displayName: u.displayName || '', email: u.email || '' };
+}
 
-export function getState(){ return { ..._state, user: sanitizeUser(_state.user) }; }
+export function getState(){
+  return { ..._state, user: sanitizeUser(_state.user) };
+}
 
 export function set(partial){
   Object.assign(_state, partial);
@@ -61,12 +88,21 @@ export function on(evt, cb){
   listeners.get(evt).add(cb);
   return ()=>listeners.get(evt)?.delete(cb);
 }
-export function emit(evt, payload){ (listeners.get(evt)||[]).forEach(cb=>{ try{ cb(payload); }catch(e){ console.error(e); } }); }
+
+export function emit(evt, payload){
+  (listeners.get(evt)||[]).forEach(cb=>{ try{ cb(payload); }catch(e){ console.error(e); } });
+}
 
 export function pushHistory(role, content){
   _state.history.push({ role, content, t: Date.now() });
   emit('history:add', { role, content });
   if(_state.uid) saveSession(_state.uid);
+}
+
+function pickVoiceFor(lang){
+  const code = (lang || 'en-US');
+  const map  = _state?.prefs?.voiceByLang || {};
+  return map[code] || DEFAULT_TTS_VOICE;
 }
 
 /* ---------- Profile helpers ---------- */
@@ -84,9 +120,10 @@ export function setProfile(p){
   _state.age = age;
   _state.mode = mode;
 
-  // CRITICAL: lock both languages
+  // Lock language & voice to profile language
   _state.profileLang = lang;
   _state.currentLang = lang;
+  _state.ttsVoice    = pickVoiceFor(lang);
 
   // audio defaults: ON for child/adult, OFF for teen
   _state.voiceEnabled = (mode==='child' || mode==='adult');
@@ -107,10 +144,20 @@ function saveProfile(uid, profile){
 
 export function loadProfile(uid){
   try{
-    const raw = localStorage.getItem(KEY_PROFILE(uid));
+    // Try v7
+    let raw = localStorage.getItem(KEY_PROFILE(uid));
+    // Migrate v6 -> v7 if needed
+    if(!raw){
+      const legacy = localStorage.getItem(LEGACY_KEY_PROFILE(uid));
+      if (legacy) {
+        localStorage.setItem(KEY_PROFILE(uid), legacy);
+        localStorage.removeItem(LEGACY_KEY_PROFILE(uid));
+        raw = legacy;
+      }
+    }
     if(!raw) return { hasProfile:false };
     const profile = JSON.parse(raw);
-    setProfile(profile); // updates age/mode/langs/voiceEnabled
+    setProfile(profile); // updates age/mode/lang/voiceEnabled/ttsVoice
     return { hasProfile:true, profile };
   }catch(e){
     console.warn('[state] loadProfile failed', e);
@@ -125,7 +172,8 @@ function saveSession(uid){
       age: _state.age,
       mode: _state.mode,
       currentLang: _state.currentLang,
-      profileLang: _state.profileLang,           // <-- NEW
+      profileLang: _state.profileLang,
+      ttsVoice: _state.ttsVoice,
       prefs: _state.prefs,
       last_assessed_at: _state.last_assessed_at,
       plan_json: _state.plan_json,
@@ -137,7 +185,17 @@ function saveSession(uid){
 
 export function loadSession(uid){
   try{
-    const raw = localStorage.getItem(KEY_SESSION(uid));
+    // Try v7
+    let raw = localStorage.getItem(KEY_SESSION(uid));
+    // Migrate v6 -> v7 if needed
+    if(!raw){
+      const legacy = localStorage.getItem(LEGACY_KEY_SESSION(uid));
+      if (legacy) {
+        localStorage.setItem(KEY_SESSION(uid), legacy);
+        localStorage.removeItem(LEGACY_KEY_SESSION(uid));
+        raw = legacy;
+      }
+    }
     if(!raw) return { isReturning:false };
     const data = JSON.parse(raw);
     set({
@@ -145,7 +203,8 @@ export function loadSession(uid){
       age: data.age ?? _state.age,
       mode: data.mode ?? _state.mode,
       currentLang: data.currentLang || _state.currentLang,
-      profileLang: data.profileLang || data.currentLang || _state.profileLang, // <-- NEW
+      profileLang: data.profileLang || data.currentLang || _state.profileLang,
+      ttsVoice: data.ttsVoice || _state.ttsVoice,
       prefs: data.prefs || _state.prefs,
       last_assessed_at: data.last_assessed_at || null,
       plan_json: data.plan_json || null,
@@ -158,11 +217,21 @@ export function loadSession(uid){
   }
 }
 
-export function clearSession(uid){ try{ localStorage.removeItem(KEY_SESSION(uid)); }catch{} }
+export function clearSession(uid){
+  try{ localStorage.removeItem(KEY_SESSION(uid)); }catch{}
+}
+
+/* ---------- Voice control ---------- */
+export function setTTSVoice(v){
+  _state.ttsVoice = String(v || DEFAULT_TTS_VOICE);
+  emit('state:change', getState());
+  if(_state.uid) saveSession(_state.uid);
+}
 
 /* ---------- Tiny debug helper ---------- */
 export function __dumpLang(){
   const st = getState();
-  console.debug('[state] lang dump', { currentLang: st.currentLang, profileLang: st.profileLang, mode: st.mode, age: st.age });
-  return { currentLang: st.currentLang, profileLang: st.profileLang, mode: st.mode, age: st.age };
+  const dump = { currentLang: st.currentLang, profileLang: st.profileLang, mode: st.mode, age: st.age, ttsVoice: st.ttsVoice };
+  console.debug('[state] lang dump', dump);
+  return dump;
 }

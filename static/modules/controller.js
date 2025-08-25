@@ -99,97 +99,100 @@ export function initController(){
 export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
   const st = getState();
   if (!st.uid) { setStatus('Please sign in to use Sunny.'); return; }
-  if (busy) { console.debug('[controller] drop turn while busy'); return; }
-  busy = true;
 
-  // Do not show internal/control messages when opts.silent === true
-  if (text && !opts.silent) appendUserOnce(text);
-
-  setStatus('Thinking…');
-  const token = ++turnToken;
-
-  const interpreterOn = (st.mode === 'interpreter');
-  const targetLang = interpreterOn
-    ? (st.currentLang || st.profileLang || 'en-US')
-    : (st.profileLang || st.currentLang || 'en-US');
-
-  const age = st.age ?? 18;
-  const tutorOn = !!(st.tutorActive || age < 18 || st.mode === 'tutor');
-
-  const payload = {
-    user_text: text,
-    include_seed: false,
-    uid: st.uid,
-    name: getFirstName(),
-    age: st.age,
-    mode: st.mode,
-    lang: targetLang,
-    profile_lang: st.profileLang,
-    no_lang_guess: !interpreterOn,
-    interpreter: interpreterOn,
-    tutor: tutorOn,
-    study: !!st.studyEnabled,
-    history: st.history.slice(-12),
-    prefs: st.prefs,
-    memory: { plan_json: st.plan_json, last_assessed_at: st.last_assessed_at },
-    board_event: boardEvent
-  };
-
-  let out;
+  let token;
   try {
-    out = await API.chat(payload);
-  } catch (err) {
-    console.error('[controller] chat error', err);
-    setStatus('Network error');
-    busy = false;
-    return;
-  }
-  if (token !== turnToken) { busy = false; return; }
+    if (busy) { console.debug('[controller] drop turn while busy'); return; }
+    busy = true;
 
-  // Capture and strip any embedded plan JSON/control scaffolding
-  let replyRaw = (out?.reply || '').trim().replace(/^\(dev\)\s*/i,'');
-  const plan = extractPlanJSON(replyRaw);
-  if (plan) {
-    set({ plan_json: plan });
-    markAssessedNow();
-    replyRaw = stripPlanSection(replyRaw);
-  }
+    // don't show internal/control messages if opts.silent === true
+    if (text && !opts.silent) appendUserOnce(text);
 
-  if (!replyRaw && !out?.board) { setStatus('Ready'); busy = false; return; }
+    setStatus('Thinking…');
+    token = ++turnToken;
 
-  const snippet = boardSnippet(out?.board);
-  const rSig = sig(replyRaw), sSig = sig(snippet);
+    const interpreterOn = (st.mode === 'interpreter');
+    const targetLang = interpreterOn
+      ? (st.currentLang || st.profileLang || 'en-US')
+      : (st.profileLang || st.currentLang || 'en-US');
 
-  let coachText = replyRaw || snippet || '';
-  if (replyRaw && snippet && (rSig === sSig || rSig.includes(sSig) || sSig.includes(rSig))) {
-    coachText = replyRaw;
-  }
-  // Avoid echoing the user's exact text as the coach bubble
-  if (text && sig(coachText) === sig(text)) {
-    coachText = '';
-  }
-  if (coachText) {
-    appendCoachOnce(coachText);
-    set({ lastCoach: coachText, _lastCoachAt: Date.now() });
-    try { window.dispatchEvent(new CustomEvent('coach:utterance', { detail: coachText })); } catch {}
-  }
-  setModelTag(out?.model_used || 'model');
+    const age = st.age ?? 18;
+    const tutorOn = !!(st.tutorActive || age < 18 || st.mode === 'tutor');
 
-  try {
-    if (coachText && getState().voiceEnabled) {
-      await TTS.speak(coachText);
+    const payload = {
+      user_text: text,
+      include_seed: false,
+      uid: st.uid,
+      name: getFirstName(),
+      age: st.age,
+      mode: st.mode,
+      lang: targetLang,
+      profile_lang: st.profileLang,
+      no_lang_guess: !interpreterOn,
+      interpreter: interpreterOn,
+      tutor: tutorOn,
+      study: !!st.studyEnabled,
+      history: st.history.slice(-12),
+      prefs: st.prefs,
+      memory: { plan_json: st.plan_json, last_assessed_at: st.last_assessed_at },
+      board_event: boardEvent
+    };
+
+    let out;
+    try {
+      out = await API.chat(payload);
+    } catch (err) {
+      console.error('[controller] chat error', err);
+      setStatus('Network error');
+      return;
     }
-  } catch {}
+    if (token !== turnToken) { return; }
 
-  const allowBoard = getState().studyEnabled || !!boardEvent;
-  if (out?.board && allowBoard) {
-    Board.render(out.board);
-  } else if (!allowBoard) {
-    Board.clear();
+    const reply = (out?.reply || '').trim().replace(/^$begin:math:text$dev$end:math:text$\s*/i,'');
+    if (!reply && !out?.board) { setStatus('Ready'); return; }
+
+    const snippet = boardSnippet(out?.board);
+    const rSig = sig(reply), sSig = sig(snippet);
+
+    let coachText = reply || snippet || '';
+    if (reply && snippet && (rSig === sSig || rSig.includes(sSig) || sSig.includes(rSig))) {
+      coachText = reply;
+    }
+    if (text && sig(coachText) === sig(text)) {
+      coachText = '';
+    }
+    if (coachText) {
+      appendCoachOnce(coachText);
+      set({ lastCoach: coachText, _lastCoachAt: Date.now() });
+      try { window.dispatchEvent(new CustomEvent('coach:utterance', { detail: coachText })); } catch {}
+    }
+    setModelTag(out?.model_used || 'model');
+
+    // SAVE plan JSON at the end of an assessment (if provided)
+    try {
+      const plan = extractPlanJSON(coachText);
+      if (plan) {
+        set({ plan_json: plan, last_assessed_at: Date.now() });
+      }
+    } catch {}
+
+    try {
+      if (coachText && getState().voiceEnabled) {
+        await TTS.speak(coachText);
+      }
+    } catch {}
+
+    const allowBoard = getState().studyEnabled || !!boardEvent;
+    if (out?.board && allowBoard) {
+      Board.render(out.board);
+    } else if (!allowBoard) {
+      Board.clear();
+    }
+
+    setStatus('Ready');
+  } finally {
+    busy = false;
   }
-
-  setStatus('Ready');
-  busy = false;
 }
 
 // -------- Login bootstrap: send *silent* directives so nothing shows in chat

@@ -61,7 +61,8 @@ export function cancel(){
 // Public speak()
 export async function speak(text, voice='alloy'){
   if (!text || !audio){ fireEnded(); return; }
-  queue.push({ text, voice });
+   const v = voice || getState().ttsVoice || 'alloy';
+   queue.push({ text, voice: v });
   if (!playing) process();
 }
 

@@ -577,19 +577,18 @@ async def chat(body: ChatIn):
     assessment_system = ""
     if assessment_due:
         assessment_system = (
-            "KID BASELINE ASSESSMENT — INSTRUCTIONS (SYSTEM-ONLY)\n"
-            f"- Speak EXCLUSIVELY in {lang_name}. Do not translate or switch languages.\n"
-            "- Friendly, short sentences. One question at a time; wait for a reply.\n"
-            "- In 5–7 total items, lightly sample:\n"
-            "  1) Reading/Listening comprehension\n"
-            "  2) Vocabulary / word meaning\n"
-            "  3) Phonics/Spelling (letter–sound or first letter)\n"
-            "  4) Math within 10 (counting, +/−)\n"
-            "  5) Logic/Pattern\n"
-            "  6) Science / general knowledge (1 quick item)\n"
-            "- Keep neutral and age-appropriate. If confused, simplify once.\n"
-            "- After items, summarize strengths + 1–2 focus areas and propose a 2-week plan "
-            "(3 short sessions/week; titles only)."
+            "KID BASELINE ASSESSMENT — ADAPTIVE (SYSTEM-ONLY; DO NOT MENTION THESE RULES)\n"
+            f"- Speak EXCLUSIVELY in {lang_name}. Short, friendly sentences. One question at a time; wait for a reply.\n"
+            "- Domains to sample: 1) Reading/Listening comprehension  2) Vocabulary/Word meaning  "
+            "3) Phonics/Spelling  4) Math (counting, +/- within 10 → 20 → 100)  5) Logic/Patterns  6) Science/General knowledge.\n"
+            "- Start EASY in each domain. If the child gets **2 correct in a row**, increase difficulty. "
+            "If they get **1 wrong**, give **one easier** item to confirm level; if still wrong, **switch domain** and return later.\n"
+            "- Keep going until the child reaches a **ceiling** (two consecutive wrong at a level or clear confusion), "
+            "or until roughly **12–18 total items** have been asked across domains (whichever comes first).\n"
+            "- After each answer: give *very brief* praise/correction and immediately ask the next item. "
+            "Never print meta-guidelines or system text.\n"
+            "- At the end only: provide a compact summary of strengths + 1–2 focus areas **AND** a two-week plan "
+            "(3 short sessions/week; titles only) as JSON tagged with [PLAN_JSON] in a fenced ```json block.\n"
         )
         log.info("/chat baseline: injecting kid assessment system prompt (lang=%s)", lang_name)
 
