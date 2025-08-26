@@ -3,6 +3,8 @@ import os, io, re, json, random, base64, time, logging
 from typing import Any, Dict, List, Optional, Tuple, DefaultDict
 from collections import defaultdict
 from pathlib import Path
+from string import Template
+from datetime import datetime, timezone
 
 from fastapi import FastAPI, UploadFile, File, Request
 from fastapi.responses import FileResponse, Response, JSONResponse, PlainTextResponse
@@ -19,11 +21,12 @@ logging.basicConfig(
 log = logging.getLogger("sunny")
 
 # ---------- Environment / Model names ----------
-PRIMARY_MODEL    = os.getenv("PRIMARY_MODEL", "gpt-4o")
-FALLBACK_MODEL   = os.getenv("FALLBACK_MODEL", "gpt-4o-mini")
-TTS_MODEL        = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")    # set to "tts-1" if you prefer
-TRANSCRIBE_MODEL = os.getenv("TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
-ALLOWED_ORIGINS  = os.getenv("ALLOWED_ORIGINS", "*")
+PRIMARY_MODEL     = os.getenv("PRIMARY_MODEL", "gpt-4o")
+FALLBACK_MODEL    = os.getenv("FALLBACK_MODEL", "gpt-4o-mini")
+TTS_MODEL         = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")    # set to "tts-1" if you prefer
+TRANSCRIBE_MODEL  = os.getenv("TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
+ALLOWED_ORIGINS   = os.getenv("ALLOWED_ORIGINS", "*")
+CHAT_TEMPERATURE  = float(os.getenv("CHAT_TEMPERATURE", "0.4"))  # stable default
 
 def _mask(s: Optional[str]) -> str:
     if not s: return ""
@@ -49,15 +52,7 @@ app.add_middleware(
     allow_credentials=True,
 )
 
-
-# ---- Path setup & static mounts (matches your layout) ----
-# project/
-# ├── server/main.py  (this file)
-# ├── templates/index.html
-# └── static/
-#     ├── app.js
-#     ├── style.css
-#     └── modules/ (state.js, ui.js, auth.js, sr.js, tts.js, board.js, controller.js, media.js)
+# ---- Path setup & static mounts ----
 BASE_DIR      = Path(__file__).resolve().parent.parent
 TEMPLATES_DIR = BASE_DIR / "templates"
 STATIC_DIR    = BASE_DIR / "static"
@@ -67,6 +62,43 @@ INDEX_FILE    = TEMPLATES_DIR / "index.html"
 if not STATIC_DIR.exists():
     log.error("STATIC_DIR missing: %s", STATIC_DIR)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+# ---------- Prompt loader (templated, hot-reloading) ----------
+PROMPTS_DIR   = BASE_DIR / "prompts"
+COACH_PROMPT  = PROMPTS_DIR / "coach_system_prompt.md"
+_PROMPT_CACHE = {"mtime": None, "text": ""}
+
+def _load_coach_prompt_raw() -> str:
+    """Read prompts/coach_system_prompt.md with hot reload."""
+    try:
+        if COACH_PROMPT.exists():
+            mtime = COACH_PROMPT.stat().st_mtime
+            if _PROMPT_CACHE["mtime"] != mtime:
+                _PROMPT_CACHE["text"] = COACH_PROMPT.read_text(encoding="utf-8")
+                _PROMPT_CACHE["mtime"] = mtime
+                log.info("Loaded coach_system_prompt.md (chars=%d)", len(_PROMPT_CACHE["text"]))
+            return _PROMPT_CACHE["text"]
+    except Exception as e:
+        log.warning("Failed reading %s: %s", COACH_PROMPT, e)
+
+    # Fallback if file missing
+    return (
+        "You are Sunny, a concise multi-age study/life coach.\n"
+        "- Reply only in the user's selected language unless Interpreter mode is ON.\n"
+        "- Prefer short, clear replies. For kids, use simple language.\n"
+        "- When Study Mode is ON, keep lessons stepwise and use visuals via the Study Board.\n"
+        "- ${LANG_POLICY}\n"
+        "- ${STUDY_GUARD}\n"
+        "- Keep non-interpreter replies concise (≤4 sentences).\n"
+    )
+
+def render_coach_prompt(vars: Dict[str, str]) -> str:
+    raw = _load_coach_prompt_raw()
+    try:
+        return Template(raw).safe_substitute(vars)
+    except Exception as e:
+        log.warning("Template substitute failed: %s", e)
+        return raw  # best-effort fallback
 
 # ---------- Startup diagnostics ----------
 @app.on_event("startup")
@@ -80,7 +112,6 @@ async def on_startup():
              PRIMARY_MODEL, FALLBACK_MODEL, TTS_MODEL, TRANSCRIBE_MODEL)
     log.info("CORS allowed origins: %s", ALLOWED_ORIGINS)
     if STATIC_DIR.exists():
-        # quick visibility into expected client files
         main_js = STATIC_DIR / "app.js"
         style   = STATIC_DIR / "style.css"
         modules = STATIC_DIR / "modules"
@@ -93,7 +124,6 @@ async def on_startup():
             except Exception as e:
                 log.warning("Unable to list modules/: %s", e)
     log.info("===========================================")
-
 
 # ---------- Request logging middleware ----------
 @app.middleware("http")
@@ -117,7 +147,6 @@ async def log_requests(request: Request, call_next):
     log.info("← %s %s  %s  %.1fms", method, path, getattr(response, "status_code", "?"), dt)
     return response
 
-
 # Serve index.html from ./templates
 @app.get("/")
 async def root():
@@ -127,7 +156,6 @@ async def root():
     msg = "templates/index.html not found. Expected at: " + str(INDEX_FILE)
     log.error(msg)
     return Response(content=msg, status_code=500, media_type="text/plain")
-
 
 # ---------- Schemas ----------
 class ChatIn(BaseModel):
@@ -153,40 +181,22 @@ class ChatOut(BaseModel):
     board: Optional[Dict[str, Any]] = None
     model_used: str
 
-# ---------- Prompt & model helpers ----------
-def read_system_prompt() -> str:
-    """Load system prompt if present; otherwise use a sane default."""
-    path = BASE_DIR / "prompts" / "coach_system_prompt.md"
-    if path.exists():
-        try:
-            txt = path.read_text(encoding="utf-8")
-            log.info("Loaded system prompt: %s (chars=%d)", path, len(txt))
-            return txt
-        except Exception as e:
-            log.warning("Failed reading prompt %s: %s", path, e)
-    return (
-        "You are Sunny, a concise multi-age study/life coach.\n"
-        "- Reply only in the user's selected language unless Interpreter mode is ON.\n"
-        "- Prefer short, clear replies. For kids, use simple language.\n"
-        "- When Study Mode is ON, keep lessons stepwise and use visuals via Study Board."
-    )
-
-async def call_openai_chat(messages: List[Dict[str, str]], model: str) -> Dict[str, str]:
+# ---------- Model helpers ----------
+async def call_openai_chat(messages: List[Dict[str, str]], model: str, temperature: Optional[float] = None) -> Dict[str, str]:
     """Call OpenAI if available; otherwise echo last user message for dev."""
     if not client:
         text = (messages[-1]["content"] if messages else "")[:320]
-        return {"text": text, "model": "dev"}  # no "(dev)" prefix to avoid leaking into UI
+        return {"text": text, "model": "dev"}
     try:
         resp = client.chat.completions.create(
             model=model,
             messages=messages,
-            temperature=0.4,
+            temperature=CHAT_TEMPERATURE if temperature is None else temperature,
         )
         text = resp.choices[0].message.content or ""
         return {"text": text, "model": model}
     except Exception as e:
         log.exception("OpenAI chat failed: %s", e)
-        # Make sure we never return None
         return {"text": "", "model": model + ":error"}
 
 def clamp_non_interpreter(text: str, mode: str) -> str:
@@ -310,24 +320,31 @@ async def llm_drawing_plan(topic: str, lang_name: str) -> Dict[str, Any]:
     return data
 
 def drawing_board_for(uid: str, topic: str, step: int, lang_name: str) -> Tuple[str, Dict[str, Any]]:
-    """Render a specific step for a cached drawing lesson."""
     key = f"drawing:{topic.lower().strip()}"
     plan = LESSON_CACHE[uid].get(key)
     if not plan:
-        plan = {"title": f"Let’s draw {topic}", "steps": [{"instruction": "Draw a big circle.", "shapes": [{"type": "circle", "cx": 30, "cy": 60, "r": 18}]}]}
+        plan = {
+            "title": f"Let’s draw {topic}",
+            "steps": [{"instruction": "Draw a big circle.",
+                       "shapes": [{"type": "circle", "cx": 30, "cy": 60, "r": 18}]}]
+        }
     steps = plan["steps"]
     step = max(0, min(step, len(steps) - 1))
+
     svg = _svg_from_steps(steps, step)
+    cue = steps[step].get("instruction", "")
+    coach = cue
+
     board = {
         "version": "2",
         "title": f'{plan.get("title","Drawing")} — Step {step + 1} / {len(steps)}',
         "blocks": [
-            {"type": "image", "src": _to_data_url(svg)},
-            {"type": "steps", "items": [steps[step].get("instruction", "")]},
+            {"type": "image", "src": _to_data_url(svg)},                 # Sunny’s demo
+            {"type": "steps", "items": [cue, "Now you try on the pad below!"]},
+            {"type": "drawpad", "id": f"kidpad:{topic}:{step}"},         # child canvas
             _nav_quiz(f"draw:{topic}", step, len(steps), "Ready for the next step?"),
         ],
     }
-    coach = steps[step].get("instruction", "")
     return coach, board
 
 def math_number_line_board(a: int, b: int, op: str = "+") -> Dict[str, Any]:
@@ -407,6 +424,17 @@ async def science_flow_board(topic: str, lang_name: str) -> Dict[str, Any]:
     svg = f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" style="background:#0e2740;border-radius:12px">{"".join(parts)}</svg>'
     return {"version": "2", "title": f"{topic} — Flow", "blocks": [{"type": "image", "src": _to_data_url(svg)}, _nav_quiz("science:flow", 0, 1, "Explore each stage. What comes next?")]}
 
+def _recent_question_stems(history: List[Dict[str, Any]], limit: int = 8) -> List[str]:
+    """Collect short, de-duplicated stems of recent assistant questions to avoid repeats."""
+    stems: List[str] = []
+    for h in (history or [])[-20:]:
+        if (h.get("role") == "assistant") and ("?" in (h.get("content") or "")):
+            q = (h["content"].split("?")[0]).strip().lower()
+            q = re.sub(r"[^0-9a-zà-öø-ÿ\s]", "", q)[:120]
+            if q and q not in stems:
+                stems.append(q)
+    return stems[-limit:]
+
 def detect_intent(txt: str) -> Tuple[str, Dict[str, str]]:
     s = (txt or "").lower()
     if any(k in s for k in ["draw ", "how to draw", "sketch", "doodle"]):
@@ -427,11 +455,26 @@ def detect_intent(txt: str) -> Tuple[str, Dict[str, str]]:
         return "code", {}
     return "generic", {}
 
+def scratch_board(prompt: Optional[str] = None) -> Dict[str, Any]:
+    """Generic board with a draw pad so kids can write/draw their answer."""
+    items = []
+    if prompt:
+        items.append(prompt.strip()[:160])
+    if not items:
+        items = ["Use the pad to write, circle, or draw your answer."]
+
+    return {
+        "version": "2",
+        "title": "Study Board",
+        "blocks": [
+            {"type": "steps", "items": items},
+            {"type": "drawpad", "id": "kidpad:scratch:0"},
+        ],
+    }
 # ---------- /chat ----------
+
 @app.post("/chat")
 async def chat(body: ChatIn):
-    system_prompt = read_system_prompt()
-
     # -------- Language policy --------
     interpreter_on = bool(body.interpreter)
     lang_name = _lang_name(body.lang)
@@ -467,6 +510,64 @@ async def chat(body: ChatIn):
         for h in (body.history or [])[-12:]
     ]
 
+    # -------- Helpers (local to this endpoint) --------
+    def _recent_question_stems(history: List[Dict[str, Any]], limit: int = 8) -> List[str]:
+        stems: List[str] = []
+        for h in (history or [])[-20:]:
+            if (h.get("role") == "assistant") and ("?" in (h.get("content") or "")):
+                q = (h["content"].split("?")[0]).strip().lower()
+                q = re.sub(r"[^0-9a-zà-öø-ÿ\s]", "", q)[:120]
+                if q and q not in stems:
+                    stems.append(q)
+        return stems[-limit:]
+
+    def _spelling_board(word: str) -> Dict[str, Any]:
+        w = re.sub(r"[^A-Za-z]", "", word or "").upper()
+        spaced = " ".join(list(w))
+        return {
+            "version": "2",
+            "title": f"Spelling — {w}",
+            "blocks": [
+                {"type": "text", "md": f"**Write this on the pad:**  \n# {w}"},
+                {"type": "drawpad", "id": f"spell:{w}"},
+                {"type": "input", "id": f"spell:typed:{w}", "prompt": "Type what you wrote (optional)"},
+            ],
+        }
+
+    def _board_from_reply(reply: str) -> Optional[Dict[str, Any]]:
+        """
+        Create board content ONLY when the assistant's reply clearly calls for board use.
+        - Spelling: “spell 'cat'” -> show CAT big + drawpad
+        - Simple math: “… what is 10 plus 5 / 7 minus 2 …” -> number line quiz
+        (You can extend with more patterns later.)
+        """
+        s = (reply or "").strip()
+
+        # 1) Spelling pattern
+        m = re.search(r"spell(?: the word)? [\"“']?([A-Za-z]{2,})[\"”']?", s, flags=re.I)
+        if m:
+            return _spelling_board(m.group(1))
+
+        # 2) Simple math pattern
+        m2 = re.search(r"\b(?:what\s+is\s+)?(\d+)\s*([+\-])\s*(\d+)\b", s, flags=re.I)
+        if m2:
+            a, op, b = int(m2.group(1)), m2.group(2), int(m2.group(3))
+            return math_number_line_board(a, b, op)
+
+        # 3) “on the study board” with quoted content → show that content big
+        m3 = re.search(r"(?:on|to)\s+the\s+study\s+board.*?[\"“']([^\"”']{1,24})[\"”']", s, flags=re.I)
+        if m3:
+            return {
+                "version": "2",
+                "title": "Study Board",
+                "blocks": [
+                    {"type": "text", "md": f"# {m3.group(1)}"},
+                    {"type": "drawpad", "id": f"write:{m3.group(1)}"}
+                ],
+            }
+
+        return None
+
     # -------- Study-mode routing (board-first) --------
     if body.study:
         ev = body.board_event or {}
@@ -484,12 +585,13 @@ async def chat(body: ChatIn):
             except Exception:
                 topic, cur, total = topic or "something", 0, 5
 
-            choice = (ev.get("choice") or "").strip()
-            if choice.startswith("◀"):
+            choice_raw = (ev.get("choice") or "").strip()
+            choice_norm = choice_raw.lower()
+            if "prev" in choice_norm or "◀" in choice_raw:
                 cur = max(0, cur - 1)
-            elif choice.startswith("Next"):
+            elif "next" in choice_norm or "▶" in choice_raw:
                 cur = min(total - 1, cur + 1)
-            elif choice.startswith("Restart"):
+            elif "restart" in choice_norm or "again" in choice_norm:
                 cur = 0
 
             key = f"drawing:{topic.lower()}"
@@ -545,20 +647,20 @@ async def chat(body: ChatIn):
         user_payload += f"\n[board_event id={ev.get('id')} kind={ev.get('kind')} payload={ev}]"
 
     # Decide if a kid baseline assessment is due (first time or >= 28 days)
-    from datetime import datetime, timezone
     def _iso_to_dt(s: Optional[Any]) -> Optional[datetime]:
         if s is None:
             return None
         try:
             if isinstance(s, (int, float)):
                 val = float(s)
-                if val > 1e12:
+                if val > 1e12:   # ms → s
                     return datetime.fromtimestamp(val / 1000.0, tz=timezone.utc)
                 return datetime.fromtimestamp(val, tz=timezone.utc)
             s2 = str(s)
             return datetime.fromisoformat(s2.replace("Z", "+00:00")).astimezone(timezone.utc)
         except Exception:
             return None
+
     def _days_since(when: Optional[Any]) -> Optional[int]:
         dt = _iso_to_dt(when)
         if not dt:
@@ -579,41 +681,53 @@ async def chat(body: ChatIn):
         assessment_system = (
             "KID BASELINE ASSESSMENT — ADAPTIVE (SYSTEM-ONLY; DO NOT MENTION THESE RULES)\n"
             f"- Speak EXCLUSIVELY in {lang_name}. Short, friendly sentences. One question at a time; wait for a reply.\n"
-            "- Domains to sample: 1) Reading/Listening comprehension  2) Vocabulary/Word meaning  "
-            "3) Phonics/Spelling  4) Math (counting, +/- within 10 → 20 → 100)  5) Logic/Patterns  6) Science/General knowledge.\n"
+            "- Domains: 1) Reading/Listening  2) Vocabulary/Word meaning  3) Phonics/Spelling  "
+            "4) Math (10 → 20 → 100)  5) Logic/Patterns  6) Science/General knowledge.\n"
             "- Start EASY in each domain. If the child gets **2 correct in a row**, increase difficulty. "
-            "If they get **1 wrong**, give **one easier** item to confirm level; if still wrong, **switch domain** and return later.\n"
-            "- Keep going until the child reaches a **ceiling** (two consecutive wrong at a level or clear confusion), "
-            "or until roughly **12–18 total items** have been asked across domains (whichever comes first).\n"
-            "- After each answer: give *very brief* praise/correction and immediately ask the next item. "
-            "Never print meta-guidelines or system text.\n"
-            "- At the end only: provide a compact summary of strengths + 1–2 focus areas **AND** a two-week plan "
-            "(3 short sessions/week; titles only) as JSON tagged with [PLAN_JSON] in a fenced ```json block.\n"
+            "If **wrong**, give **one easier** item to confirm; if still wrong, **switch domain** and return later.\n"
+            "- Continue until a clear **ceiling** (two consecutive wrong at a level or visible confusion), "
+            "or **12–18 total items** asked across domains (whichever comes first).\n"
+            "- **Never repeat** a previously asked question or trivially paraphrase it; track your own asked stems.\n"
+            "- After each answer: extremely brief praise/correction, then the next item.\n"
+            "- End with a compact summary of strengths + 1–2 focus areas **AND** a two-week plan "
+            "(3 short sessions/week; titles only) as JSON tagged with [PLAN_JSON] inside a fenced ```json block."
         )
         log.info("/chat baseline: injecting kid assessment system prompt (lang=%s)", lang_name)
 
-    # Compose messages
-    messages = [
-        {
+    # -------- Compose templated system message from /prompts/coach_system_prompt.md --------
+    now_iso = datetime.now(timezone.utc).isoformat()
+    sys_vars = {
+        "APP_NAME": "Sunny",
+        "NOW_ISO": now_iso,
+        "AGE": str(body.age or 18),
+        "MODE": body.mode or "adult",
+        "TUTOR_ON": "ON" if body.tutor else "OFF",
+        "LANG_CODE": body.lang or "en-US",
+        "LANG_NAME": lang_name,
+        "LANG_POLICY": lang_policy,
+        "STUDY_GUARD": study_guard,
+        "USER_NAME": body.name or "",
+        "UID": body.uid or "",
+    }
+    system_text = render_coach_prompt(sys_vars)
+
+    messages = [{"role": "system", "content": system_text}]
+
+    # Add "no repeats" guard if we see recent stems
+    recent_stems = _recent_question_stems(body.history or [])
+    if recent_stems:
+        messages.append({
             "role": "system",
-            "content": (
-                f"{system_prompt}\n"
-                f"AGE={body.age} MODE={body.mode} TUTOR={'ON' if body.tutor else 'OFF'}.\n"
-                f"USER_NAME={body.name or ''}\n"
-                f"LANG={body.lang or ''} ({lang_name})\n"
-                f"{lang_policy}\n"
-                f"{study_guard}\n"
-                "Keep non-interpreter replies concise (≤4 sentences). "
-                "Address the user by their first name when appropriate."
-            ),
-        },
-    ]
+            "content": "DO NOT repeat questions similar to any of these stems: " + "; ".join(recent_stems)
+        })
+
     if assessment_system:
         messages.append({"role": "system", "content": assessment_system})
 
     messages.extend(history_msgs)
-    messages.append({"role": "user", "content": user_payload.strip()})
+    messages.append({"role": "user", "content": (user_payload or "").strip()})
 
+    # -------- Model call --------
     out = await call_openai_chat(messages, PRIMARY_MODEL)
     if not isinstance(out, dict):
         log.error("/chat: model returned non-dict: %r", out)
@@ -622,9 +736,17 @@ async def chat(body: ChatIn):
     reply_text = (out.get("text") or "").strip()
     reply = clamp_non_interpreter(reply_text, body.mode)
     used = out.get("model") or "unknown"
-    log.info("/chat: model_used=%s reply_len=%d", used, len(reply))
 
-    return {"reply": reply, "board": None, "model_used": used}
+    # Only produce a board when the reply calls for it (no duplication of sentences)
+    board = None
+    if body.study:
+        try:
+            board = _board_from_reply(reply_text)
+        except Exception as e:
+            log.warning("board_from_reply failed: %s", e)
+
+    log.info("/chat: model_used=%s reply_len=%d board=%s", used, len(reply), bool(board))
+    return {"reply": reply, "board": board, "model_used": used}
 
 # --- audible fallback: short sine beep WAV ---
 def _make_tone_wav(freq: float = 440.0, duration_ms: int = 700, sample_rate: int = 24000, volume: float = 0.25) -> bytes:
@@ -640,6 +762,7 @@ def _make_tone_wav(freq: float = 440.0, duration_ms: int = 700, sample_rate: int
             w.writeframes(struct.pack("<h", int(max(-1.0, min(1.0, s)) * 32767)))
     return buf.getvalue()
 
+# ---------- /tts ----------
 @app.post("/tts")
 async def tts(payload: Dict[str, Any]):
     try:
@@ -705,35 +828,59 @@ async def tts(payload: Dict[str, Any]):
             media_type="audio/wav",
             headers={"Cache-Control": "no-store", "X-Model-Used": "error", "X-Voice-Used": "none"},
         )
-        
-# ---------- /transcribe ----------
-from typing import Optional
-from fastapi import UploadFile, File
 
+# ---------- /transcribe ----------
 @app.post("/transcribe")
 async def transcribe(file: UploadFile = File(...), lang: Optional[str] = None):
     """
     Transcribe mic audio. We honor ?lang=en-US (or similar) from the client
     and pass it to the model so it *does not* auto-detect.
+    If the result is empty, we retry ONCE with auto-detect to be forgiving.
     """
     prefer = (lang or "en-US").split("-")[0].lower()
-    log.info("/transcribe lang=%s", prefer)
+    ctype  = (file.content_type or "audio/webm").lower()
+    name   = getattr(file, "filename", "audio.webm") or "audio.webm"
+    log.info("/transcribe lang=%s ctype=%s name=%s", prefer, ctype, name)
 
     if not client:
         return {"ok": True, "text": "", "lang": prefer, "model_used": "dev"}
 
     try:
         data = await file.read()
+        size = len(data or b"")
+        log.info("/transcribe bytes=%d", size)
         buf = io.BytesIO(data)
-        result = client.audio.transcriptions.create(
-            model=TRANSCRIBE_MODEL,
-            file=("audio.webm", buf, "audio/webm"),
-            language=prefer,  # <- critical: force language
-        )
-        txt = (result.text or "").strip()
+
+        # First pass: force language (best UX when we know the user's profile language)
+        try:
+            result = client.audio.transcriptions.create(
+                model=TRANSCRIBE_MODEL,
+                file=(name, buf, ctype),
+                language=prefer,
+            )
+            txt = (result.text or "").strip()
+        except Exception as e:
+            log.exception("/transcribe first pass failed: %s", e)
+            txt = ""
+
+        # Fallback once with auto-detect if the forced-language pass produced nothing
+        if not txt:
+            try:
+                buf.seek(0)
+                result2 = client.audio.transcriptions.create(
+                    model=TRANSCRIBE_MODEL,
+                    file=(name, buf, ctype),
+                    # no language -> auto-detect
+                )
+                txt = (result2.text or "").strip()
+                log.info("/transcribe fallback(auto) len=%d", len(txt))
+            except Exception as e:
+                log.exception("/transcribe fallback failed: %s", e)
+                txt = ""
+
         return {"ok": True, "text": txt, "lang": prefer, "model_used": TRANSCRIBE_MODEL}
     except Exception as e:
-        log.exception("/transcribe failed: %s", e)
+        log.exception("/transcribe failed outer: %s", e)
         return {"ok": False, "text": "", "lang": prefer, "model_used": TRANSCRIBE_MODEL}
 
 # ---------- /health ----------

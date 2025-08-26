@@ -14,17 +14,24 @@
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-auth.js"></script>
 
   <!-- Import map controls module versions (update ?v= as needed) -->
+<!-- Enable debug flags BEFORE app/controller/sr modules load -->
+<script>
+  window.DEBUG_CTRL = true;  // controller debug logs
+  window.DEBUG_SR   = true;  // speech/VAD debug logs
+</script>
+<script type="module" src="/static/app.js"></script>
+
 <script type="importmap">
 {
   "imports": {
     "api": "/static/modules/api.js?v=40",
-    "state": "/static/modules/state.js?v=32",
+    "state": "/static/modules/state.js?v=42",
     "ui": "/static/modules/ui.js?v=30",
-    "auth": "/static/modules/auth.js?v=40",
-    "sr": "/static/modules/sr.js?v=40",
-    "tts": "/static/modules/tts.js?v=40",
-    "board": "/static/modules/board.js?v=40",
-    "controller": "/static/modules/controller.js?v=40",
+    "auth": "/static/modules/auth.js?v=42",
+    "controller": "/static/modules/controller.js?v=47",
+    "sr": "/static/modules/sr.js?v=47",
+    "tts": "/static/modules/tts.js?v=47",
+    "board": "/static/modules/board.js?v=47",
     "media": "/static/modules/media.js?v=31",
     "/static/firebase-init.js": "/static/firebase-init.js?v=30",
     "/static/app.js": "/static/app.js?v=40"

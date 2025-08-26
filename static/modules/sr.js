@@ -1,398 +1,276 @@
-// static/modules/sr.js  (VAD + EchoGuard, duplex-safe)
-import { getState, set } from 'state';
-import { toast } from 'ui';
+// /static/modules/sr.js — tighten quick-answer; keep grace window; clearer reasons (v37)
+import { getState } from 'state';
+import { toast, setStatus } from 'ui';
 
-// ---- Config knobs (yours, tuned) ----
-// ---- Config knobs ----
 const CFG = {
-  VAD_MIN_RMS    : 0.012,  // ↓ from 0.020
-  VAD_MARGIN     : 2,    // ↓ from 2.8
-  VAD_RECENT_MS  : 800,    // ↓ a bit
-  IOS_RECORD_MS  : 2800,
-  ECHO_WINDOW_MS : 8000,
-  LOOP_HZ        : 30,
-  COOLDOWN_TTS   : 700,
-  OPEN_HOT_FRAMES: 2,      // ↓ from 4 (open gate sooner)
-  MIN_SPEECH_FRAMES: 3     // ↓ from 10 (require fewer “hot” frames)
+  VAD_MIN_RMS       : 0.006,
+  VAD_MARGIN        : 1.6,
+  VAD_RECENT_MS     : 450,
+  ECHO_WINDOW_MS    : 5000,
+  COOLDOWN_TTS      : 700,
+  OPEN_HOT_FRAMES   : 1,
+  MIN_SPEECH_FRAMES : 2,
+  MAX_UTTER_MS      : 6000,
+  QUICK_AFTER_TTS_MS: 8000,
 };
 
-let hardMuteUntil = 0;      // NEW: timestamp to ignore recordings until
-let lastTakeSpeechy = true; // NEW: set by closeGate, read by onRecordingStop
-const DEBUG = !!window.DEBUG_SR; // optional: set window.DEBUG_SR = true in DevTools
-let meterEl = null;
-// ---- State ----
-let stream = null;
-let ctx = null;
-let source = null;
-let analyser = null;
-let raf = 0;
+const MIC_CONSTRAINTS = {
+  audio: { channelCount: 1, sampleRate: 48000, noiseSuppression: true, echoCancellation: true, autoGainControl: true },
+};
 
-let recording = false;
-let mediaRec = null;
-let chunks = [];
+let stream=null, ctx=null, source=null, analyser=null, raf=0;
+let recording=false, mediaRec=null, chunks=[], transcribing=false;
 
-let baseline = 0.006;       // moving noise floor
-let lastVoiceTs = 0;
-let transcribing = false;
-let pausedByTTS = false;
+let pausedByTTS=false;
+let baseline=0.006;
+let lastVoiceTs=0;
+let lastTakeSpeechy=true;
+let recordMaxTimer=null;
 
-const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
-// Add at top of sr.js
-function isSecureOrigin(){
-  // Mic access requires https or a local origin
-  return (
-    location.protocol === 'https:' ||
-    location.hostname === 'localhost' ||
-    location.hostname === '127.0.0.1' ||
-    location.hostname === '[::1]'
-  );
+let lastCoachText='', lastCoachAt=0;
+let lastTtsEndedAt=0;
+
+let lastStatusAt=0, lastStatusText='';
+let expectUntil=0;
+let hardMuteUntil=0;
+
+let recordStartedAt=0;
+const MIN_UTTER_MS=240;
+
+/* utils (unchanged except for quick-answer / noise tweaks) */
+function secureContextOK(){ try{ if (window.isSecureContext) return true; const h=location.hostname; return location.protocol==='https:'||h==='localhost'||h==='127.0.0.1'||h==='::1'||h==='[::1]'; }catch{ return false; } }
+async function getMicStream(){ return await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS); }
+function setMicStatus(text){ const now=Date.now(); if (now-lastStatusAt<100) return; lastStatusAt=now; if (text===lastStatusText) return; lastStatusText=text; setStatus(text); }
+function vuBar(r){ const ratio=Math.max(0,Math.min(1.6,r||0)); const n=Math.round((ratio/1.6)*12); return '█'.repeat(n)+' '.repeat(12-n); }
+function norm(s){ return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[\.\,\!\?\-:;'"“”’]/g,' ').replace(/\s+/g,' ').trim(); }
+function looksLikeEcho(a,b){
+  const s = norm(a), t = norm(b); if (!s||!t) return false;
+  const A = new Set(s.split(' ').slice(0,16).map((w,i,arr)=> i<arr.length-1?arr[i]+' '+arr[i+1]:null).filter(Boolean));
+  const B = new Set(t.split(' ').slice(0,16).map((w,i,arr)=> i<arr.length-1?arr[i]+' '+arr[i+1]:null).filter(Boolean));
+  const inter = new Set([...A].filter(x => B.has(x)));
+  const jac = (A.size||B.size) ? inter.size / new Set([...A,...B]).size : 0;
+  const toksA = s.split(' '), toksB = t.split(' ');
+  const lcs = (()=>{ const m=toksA.length,n=toksB.length; if(!m||!n) return 0; const dp=Array(m+1).fill(0).map(()=>Array(n+1).fill(0)); for(let i=1;i<=m;i++) for(let j=1;j<=n;j++) dp[i][j]=(toksA[i-1]===toksB[j-1])?dp[i-1][j-1]+1:Math.max(dp[i-1][j],dp[i][j-1]); return dp[m][n]/Math.max(m,n); })();
+  return jac>=0.82 || lcs>=0.88;
 }
 
-// Consider HTTPS or local addresses as secure
-// Treat HTTPS and common local hosts as "secure enough" for getUserMedia
-function secureContextOK() {
-  try {
-    if (window.isSecureContext) return true;
-    const h = location.hostname;
-    return location.protocol === 'https:' || h === 'localhost' || h === '127.0.0.1' || h === '::1';
-  } catch { return false; }
-}
+function looksLikeNoiseText(t){
+   const s = String(t||'').trim();
+   if (!s) return true;
+   if (s.length <= 2 && /\p{L}/u.test(s)) return false; // allow "b", "ba"
+   if (/^[\p{P}\p{S}\p{N}\s]+$/u.test(s)) return true;  // only punct/digits/space → noise
+   return false;
+ }
 
-// Mic stream factory with sane defaults
-async function getMicStream() {
-  return await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: false,
-      channelCount: 1,
-    }
-  });
+function passesLangGuard(text){
+  const s = String(text||'').trim();
+  if (/^\d{1,6}$/.test(s)) return true; // digits ok
+  return /\p{L}/u.test(s);
 }
+// TIGHTER quick answers: digits, single letter, yes/no, small numbers spelled 0–10
+const SMALL_NUM_WORD = /^(zero|one|two|three|four|five|six|seven|eight|nine|ten)$/i;
+function stripEdgePunct(s){
+  // remove leading/trailing punctuation & spaces for quick-answer checks
+  return String(s||'').replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu,'');
+}
+function isQuickAnswer(t) {
+  const s = stripEdgePunct(t).trim().toLowerCase();
+   if (/^\d{1,3}$/.test(s)) return true;
+   if (/^\p{L}$/u.test(s)) return true;
+   if (/^(yes|no|yep|nope|yeah|ok|okay)$/i.test(s)) return true;
+   if (SMALL_NUM_WORD.test(s)) return true;
+   return false;
+ }
 
-// Echo guard context
-let lastCoachAt = 0;
-function ensureMeter(){
-  if (!DEBUG || meterEl) return;
-  meterEl = document.createElement('div');
-  meterEl.style.cssText = 'position:fixed;left:12px;bottom:72px;z-index:9999;min-width:160px;background:#0b1b2a;border:1px solid #24455f;color:#cfe7ff;border-radius:8px;padding:6px 8px;font:12px/1.2 system-ui';
-  meterEl.innerHTML = 'VAD <span id="m1"></span><br/><div style="height:6px;background:#11263a;border-radius:4px;overflow:hidden"><div id="bar" style="height:6px;width:0;background:#4db0ff"></div></div>';
-  document.body.appendChild(meterEl);
-}
-function updateMeter(rms, thr){
-  if (!DEBUG) return;
-  ensureMeter();
-  const m1 = meterEl.querySelector('#m1');
-  const bar = meterEl.querySelector('#bar');
-  m1.textContent = `rms=${rms.toFixed(4)} thr=${thr.toFixed(4)}`;
-  bar.style.width = Math.min(100, Math.max(0, (rms/thr)*100)) + '%';
-}
-// If your controller dispatches the coach utterance, we’ll capture text for better echo matching
-let lastCoachText = '';
+/* expecting window and tts coordination */
+window.addEventListener('expecting:start', (e) => { const ms=Number(e?.detail?.ms||0); expectUntil = Date.now() + ms; });
+
+window.addEventListener('expecting:stop', () => { expectUntil = 0; });
+
+function looksLikeQuestion(txt){ const s=String(txt||'').toLowerCase(); return s.includes('?') || /^(what|which|when|where|why|how|can you|could you|spell|say|count|find|choose|tell me|what is)\b/.test(s); }
+
 window.addEventListener('coach:utterance', (e) => {
   lastCoachText = (e?.detail || '').toString();
-  lastCoachAt = Date.now();
+  lastCoachAt   = Date.now();
+  // Always extend the expect window on a fresh question (don’t rely on it being zero)
+  if (looksLikeQuestion(lastCoachText)) {
+    const now = Date.now();
+    const target = now + 10000; // 10s default
+    expectUntil = Math.max(expectUntil || 0, target);
+  }
 });
 
 window.addEventListener('tts:started', () => {
-  pausedByTTS = true;
-  stop();                 // stop MediaRecorder immediately
-  // while TTS is playing, we keep the mic "paused"
+  pausedByTTS = true; stop(); setMicStatus('🔈 Sunny is speaking…');
+  hardMuteUntil = Number.MAX_SAFE_INTEGER;
 });
 
 window.addEventListener('tts:ended', () => {
-  pausedByTTS = false;
-  if (getState().voiceEnabled) {
-    // Always give the mic a short breather after Sunny finishes talking
-    setTimeout(() => start(), CFG.COOLDOWN_TTS);   // was 0 on desktop before
-  }
+  pausedByTTS = false; lastTtsEndedAt = Date.now();
+  hardMuteUntil = lastTtsEndedAt + CFG.COOLDOWN_TTS;
+  setTimeout(()=>start(), 720);
 });
 
-// ---- Public API ----
-export async function start() {
-  if (pausedByTTS) return;
-  if (recording || raf) return; // already running
-
-  // Basic environment checks
-  if (!navigator.mediaDevices?.getUserMedia) {
-    toast('This browser does not support getUserMedia for microphone.');
-    return;
-  }
-  // Do NOT hard-stop on non-HTTPS; just warn (some browsers allow localhost over http)
-  if (!secureContextOK()) {
-    console.warn('[sr] Not a secure context; some browsers block mic outside HTTPS/localhost.');
-  }
-
-  try {
-    // (Re)acquire a live stream
+/* public API */
+export async function start(){
+  if (pausedByTTS || recording || raf) return;
+  if (!navigator.mediaDevices?.getUserMedia) { toast('This browser does not support microphone capture.'); return; }
+  if (!secureContextOK()) console.warn('[sr] Not a secure context; some browsers block mic outside HTTPS/localhost.');
+  try{
     if (!stream) stream = await getMicStream();
-
-    // Create / resume audio context after a gesture
     if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
-    if (ctx.state === 'suspended') {
-      try { await ctx.resume(); } catch {}
-    }
-
-    // Guard against ended tracks (e.g., permission changed)
-    if (stream.getAudioTracks().some(t => t.readyState !== 'live')) {
-      stream = await getMicStream();
-    }
-
-    // Nodes
+    if (ctx.state === 'suspended') { try{ await ctx.resume(); }catch{} }
+    if (stream.getAudioTracks().some(t => t.readyState !== 'live')) stream = await getMicStream();
     if (!source) source = ctx.createMediaStreamSource(stream);
-    if (!analyser) {
-      analyser = ctx.createAnalyser();
-      analyser.fftSize = 1024;
-      analyser.smoothingTimeConstant = 0.8;
-      source.connect(analyser);
-    }
-
-    // iOS: half-duplex snapshots
-    if (isIOS) {
-      scheduleIOSBurst();
-      return;
-    }
-
-    // Desktop: full-duplex VAD loop
+    if (!analyser) { analyser = ctx.createAnalyser(); analyser.fftSize = 1024; analyser.smoothingTimeConstant = 0.8; source.connect(analyser); }
     loop();
-  } catch (err) {
+  }catch(err){
     console.warn('[sr] start error', err);
     const n = (err && err.name) || '';
-    if (n === 'NotAllowedError') {
-      toast('Mic permission denied. Please allow microphone access.');
-    } else if (n === 'NotFoundError' || n === 'DevicesNotFoundError') {
-      toast('No microphone found.');
-    } else if (n === 'NotReadableError') {
-      toast('Mic is in use by another application.');
-    } else if (n === 'OverconstrainedError') {
-      toast('Mic constraints not supported by your device.');
-    } else if (n === 'AbortError' || n === 'SecurityError') {
-      toast('Mic start aborted. Check site permissions & https.');
-    } else {
-      toast('Mic unavailable. Check browser permissions.');
-    }
+    if (n === 'NotAllowedError') toast('Mic permission denied. Please allow microphone access.');
+    else if (n === 'NotFoundError' || n === 'DevicesNotFoundError') toast('No microphone found.');
+    else if (n === 'NotReadableError') toast('Mic is in use by another application.');
+    else if (n === 'OverconstrainedError') toast('Mic constraints not supported by your device.');
+    else if (n === 'AbortError' || n === 'SecurityError') toast('Mic start aborted. Check site permissions & https.');
+    else toast('Mic unavailable. Check browser permissions.');
+    setMicStatus('🎙️ Mic unavailable');
   }
 }
+export function stop(){ if (raf) { cancelAnimationFrame(raf); raf = 0; } if (recording) { try{ mediaRec?.stop(); }catch{} recording = false; } lastVoiceTs = 0; setMicStatus('🎙️ Mic idle'); }
 
-export function stop() {
-  if (raf) {
-    cancelAnimationFrame(raf);
-    raf = 0;
-  }
-  if (recording) {
-    try { mediaRec?.stop(); } catch {}
-    recording = false;
-  }
-  lastVoiceTs = 0;
-  // keep stream/context alive for faster restart
-}
-
-// ---- Core VAD loop (desktop/full-duplex) ----
-function loop() {
+/* VAD loop */
+function loop(){
   const buf = new Float32Array(analyser.fftSize);
-  let hotFrames = 0;
-  let speechFrames = 0; // counts hot frames while recording
-
+  let hotFrames = 0, speechFrames = 0;
   const tick = () => {
     raf = requestAnimationFrame(tick);
     analyser.getFloatTimeDomainData(buf);
-
-    // RMS
-    let sum = 0;
-    for (let i=0;i<buf.length;i++) sum += buf[i]*buf[i];
+    let sum = 0; for (let i=0;i<buf.length;i++) sum += buf[i]*buf[i];
     const rms = Math.sqrt(sum / buf.length);
-
-    // Update baseline when not recording
     if (!recording) baseline = (baseline * 0.97) + (rms * 0.03);
-
-    const threshold = Math.max(CFG.VAD_MIN_RMS, baseline * CFG.VAD_MARGIN);
-    const above = rms > threshold;
-
-    updateMeter(rms, threshold);
-
+    const thr = Math.max(CFG.VAD_MIN_RMS, baseline * CFG.VAD_MARGIN);
+    const above = rms > thr;
+    const ratio = rms / thr;
+    if (!pausedByTTS) setMicStatus(recording ? `🎤 Hearing ${vuBar(ratio)}` : `🎤 Listening ${vuBar(ratio)}`);
     if (!recording) {
+      if (Date.now() < hardMuteUntil) return;
       hotFrames = above ? (hotFrames + 1) : 0;
-      if (hotFrames >= CFG.OPEN_HOT_FRAMES) {
-        speechFrames = 0;
-        openGate(rms, threshold);
-        hotFrames = 0;
-      }
+      if (hotFrames >= CFG.OPEN_HOT_FRAMES) { speechFrames = 0; openGate(); hotFrames = 0; }
     } else {
-      if (above) {
-        speechFrames++;
-        lastVoiceTs = 0;
-      } else {
+      if (above) { speechFrames++; lastVoiceTs = 0; }
+      else {
         if (!lastVoiceTs) lastVoiceTs = Date.now();
-        if (Date.now() - lastVoiceTs > CFG.VAD_RECENT_MS) {
-          const lookedLikeSpeech = (speechFrames >= CFG.MIN_SPEECH_FRAMES);
-          closeGate(lookedLikeSpeech, rms, threshold);
-        }
+        if (Date.now() - lastVoiceTs > CFG.VAD_RECENT_MS) closeGate(speechFrames >= CFG.MIN_SPEECH_FRAMES);
+        if (recordStartedAt && (Date.now() - recordStartedAt) > CFG.MAX_UTTER_MS) closeGate(true);
       }
     }
   };
   tick();
 }
 
-// ---- iOS half-duplex bursts ----
-function scheduleIOSBurst() {
-  if (pausedByTTS) return;
-  if (Date.now() < hardMuteUntil) {
-    // try again after the mute window
-    const wait = Math.max(50, hardMuteUntil - Date.now() + 50);
-    setTimeout(scheduleIOSBurst, wait);
-    return;
-  }
-  startMediaRecorder();
-  setTimeout(() => {
-    try { mediaRec?.stop(); } catch {}
-    recording = false;
-    if (getState().voiceEnabled && !pausedByTTS) {
-      setTimeout(scheduleIOSBurst, CFG.COOLDOWN_TTS);
-    }
-  }, CFG.IOS_RECORD_MS);
-}
-
-// ---- Gate control ----
-function openGate(rms, thr) {
-  // console.debug('[sr] OPEN', rms?.toFixed?.(4), thr?.toFixed?.(4));
-  if (recording) return;
-  startMediaRecorder();
-}
-
-function closeGate(lookedLikeSpeech = true, rms, thr) {
-  // console.debug('[sr] CLOSE', lookedLikeSpeech, rms?.toFixed?.(4), thr?.toFixed?.(4));
-  if (!recording) return;
-  lastTakeSpeechy = !!lookedLikeSpeech;  // <- robust flag for the *next* onstop
-  try { mediaRec?.stop(); } catch {}
-  recording = false;
-}
-
-function startMediaRecorder() {
-  if (!stream) return;
+/* Recorder */
+function openGate() {
+  if (recording || !stream) return;
+  if (Date.now() < hardMuteUntil) return;
   try {
     chunks = [];
     mediaRec = new MediaRecorder(stream, { mimeType: pickMime() });
     mediaRec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
     mediaRec.onstop = onRecordingStop;
-    mediaRec.start(100); // gather chunks
+    mediaRec.start(100);
     recording = true;
+    recordStartedAt = Date.now();
     lastVoiceTs = 0;
+    if (window.DEBUG_SR) console.debug('[sr] openGate ▶️ recording');
+    clearTimeout(recordMaxTimer);
+    recordMaxTimer = setTimeout(() => { if (recording) { if (window.DEBUG_SR) console.debug('[sr] MAX_UTTER_MS reached → closeGate'); closeGate(true); } }, CFG.MAX_UTTER_MS + 50);
   } catch (err) {
     console.warn('[sr] MediaRecorder error', err);
+    setMicStatus('🎙️ Recorder error');
   }
 }
-
-
-
-function pickMime() {
-  // Prefer webm/opus where available; Safari may only allow audio/mp4
-  const cand = [
-    'audio/webm;codecs=opus',
-    'audio/webm',
-    'audio/mp4;codecs=mp4a.40.2',  // often required on Safari
-    'audio/ogg',
-  ];
-  for (const m of cand) {
-    if (MediaRecorder.isTypeSupported?.(m)) return m;
-  }
-  return '';
+function closeGate(looksSpeech=true){
+  if (!recording) return;
+  lastTakeSpeechy = !!looksSpeech;
+  try{ mediaRec?.stop(); }catch{}
+  recording = false;
+  clearTimeout(recordMaxTimer);
+  setMicStatus('⏳ Processing…');
+  if (window.DEBUG_SR) console.debug('[sr] closeGate ⏹ looksSpeech=', looksSpeech);
 }
-function passesLangGuard(text, langCode = 'en-US') {
-  const lang = (langCode || 'en-US').split('-')[0].toLowerCase();
+function pickMime(){ const cand=['audio/webm;codecs=opus','audio/webm','audio/mp4;codecs=mp4a.40.2','audio/ogg']; for (const m of cand) if (MediaRecorder.isTypeSupported?.(m)) return m; return ''; }
 
-  // All Latin languages (en, es, fr, de, it, pt, etc.) should have Latin letters.
-  const latinish = /^(en|es|fr|de|it|pt|nl|sv|da|no|fi|ro|hu|pl|cs|sk|sl|hr)$/;
-  if (latinish.test(lang)) {
-    const letters = (text.match(/[A-Za-z]/g) || []).length;
-    const nonLatin = (text.match(/[^\x00-\x7F]/g) || []).length;
-    // Require at least 2 Latin letters and keep non-ASCII low relative to letters
-    return letters >= 2 && nonLatin <= Math.max(2, Math.floor(letters * 0.5));
-  }
-
-  // For non-Latin target languages, skip guard (or add specific scripts if needed)
-  return true;
-}
-// ---- On recording finish → send to /transcribe ----
-function looksLikeNoiseText(t) {
-  const s = String(t || '').trim();
-  if (!s) return true;
-  if (s.length <= 2) return true;
-  if (/^[\p{P}\p{S}\p{N}\s]+$/u.test(s)) return true;
-  return false;
-}
-async function onRecordingStop() {
-  if (!chunks.length) return;
-   // If VAD decided it wasn't speechy enough, drop before STT
-  if (!lastTakeSpeechy) { chunks = []; lastTakeSpeechy = true; return; }
-
-  if (!mediaRec) { chunks = []; return; }
-  if (transcribing) { chunks = []; return; }
+/* Recorder → /transcribe */
+async function onRecordingStop(){
+  if (Date.now() < hardMuteUntil) { chunks = []; setStatus('🎤 Listening'); return; }
+  if (!chunks.length || !lastTakeSpeechy) { chunks = []; lastTakeSpeechy = true; setStatus('🎤 Listening'); return; }
+  if (recordStartedAt && (Date.now() - recordStartedAt) < MIN_UTTER_MS) { chunks = []; setStatus('🎤 Listening'); return; }
+  if (!mediaRec || transcribing) { chunks = []; setStatus('🎤 Listening'); return; }
 
   const blob = new Blob(chunks, { type: chunks[0]?.type || 'audio/webm' });
   chunks = [];
-
   transcribing = true;
-  try {
-    const fd = new FormData();
-    fd.append('file', blob, 'speech.webm');
 
+  try{
     const st = getState();
-    const langPref = (st.currentLang || st.profileLang || 'en-US');
-    const res = await fetch(`/transcribe?lang=${encodeURIComponent(langPref)}`, {
-      method: 'POST',
-      body: fd
-    });
-    const data = await res.json().catch(() => ({}));
+    const lang = (st.currentLang || st.profileLang || 'en-US');
+    const fd = new FormData(); fd.append('file', blob, 'speech.webm');
 
+    if (window.DEBUG_SR) console.debug('[sr] → /transcribe', { size: blob.size, lang });
+    const res  = await fetch(`/transcribe?lang=${encodeURIComponent(lang)}`, { method: 'POST', body: fd });
+    const data = await res.json().catch(()=>({}));
     const text = (data?.text || '').trim();
-    if (!text || looksLikeNoiseText(text)) { transcribing = false; return; }
-    if (!text) { transcribing = false; return; }
+    const clean = stripEdgePunct(text);
+    if (window.DEBUG_SR) console.debug('[sr] ← /transcribe', { text });
 
-    // Drop transcripts that clearly don't match selected language (lightweight)
-    if (!passesLangGuard(text, langPref)) {
-      transcribing = false;
-      return;
-    }
+    const inExpect      = expectUntil && (Date.now() < expectUntil);
+    const sinceAsk      = Date.now() - (lastCoachAt || 0);
+    const quickAfterAsk = (sinceAsk > 250 && sinceAsk < 12000);
+    const quickAfterTTS = (Date.now() - lastTtsEndedAt) <= CFG.QUICK_AFTER_TTS_MS;
 
-    // Echo guard (unchanged)
+    // Echo guard
     if (Date.now() - lastCoachAt < CFG.ECHO_WINDOW_MS) {
       const coach = (lastCoachText || getState()?.lastCoach || '').toString().trim();
       if (coach && looksLikeEcho(text, coach)) {
-        transcribing = false;
-        return;
+        setMicStatus('🛡️ Ignored (echo)'); if (window.DEBUG_SR) console.debug('[sr] reject: echo'); transcribing=false; return;
       }
     }
 
+    // Fast path: quick answers (tight)
+    if (clean && isQuickAnswer(clean) && (inExpect || quickAfterAsk || quickAfterTTS)) {
+      const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;  
+      setMicStatus(`👂 Heard: “${preview}”`);
+      if (window.DEBUG_SR) console.debug('[sr] accept: quick-answer', { inExpect, quickAfterAsk, quickAfterTTS });
+      window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
+      transcribing=false; return;
+    }
+
+    // Standard guards
+    if (!clean || looksLikeNoiseText(clean)) { setMicStatus('🎤 Listening'); if (window.DEBUG_SR) console.debug('[sr] reject: noise/empty'); transcribing=false; return; }
+    if (!passesLangGuard(clean))            { setMicStatus('🎤 Listening'); if (window.DEBUG_SR) console.debug('[sr] reject: lang-guard'); transcribing=false; return; }
+
+    // Expecting gate for longer utterances (allow if quick-after-TTS)
+    if (!(inExpect || quickAfterTTS)) {
+      if (!(quickAfterAsk && isQuickAnswer(clean))) {
+        const sample = text.length > 40 ? (text.slice(0,37)+'…') : text;
+        setMicStatus(`🛡️ Ignored (not expecting): “${sample}”`);
+        if (window.DEBUG_SR) console.debug('[sr] reject: not-expecting', { inExpect, quickAfterAsk, quickAfterTTS });
+        transcribing=false; return;
+      }
+    }
+
+    // OK → dispatch
+    const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
+    setMicStatus(`👂 Heard: “${preview}”`);
+    if (window.DEBUG_SR) console.debug('[sr] accept: normal', { inExpect, quickAfterAsk, quickAfterTTS });
     window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
-  } catch (err) {
+  }catch(err){
     console.warn('[sr] transcribe error', err);
-  } finally {
+    setStatus('⚠️ Speech-to-text offline — check server');
+  }finally{
     transcribing = false;
   }
 }
 
-// ---- Tiny similarity check for echo guard ----
-function looksLikeEcho(s, t) {
-  const a = norm(s);
-  const b = norm(t);
-  if (!a || !b) return false;
-  if (a.startsWith(b.slice(0, Math.min(16, b.length)))) return true;
-  if (b.startsWith(a.slice(0, Math.min(16, a.length)))) return true;
-  // Jaccard-ish on tokens
-  const A = new Set(a.split(' ').slice(0, 12));
-  const B = new Set(b.split(' ').slice(0, 12));
-  let inter = 0;
-  A.forEach(x => { if (B.has(x)) inter++; });
-  const j = inter / Math.max(1, Math.min(A.size, B.size));
-  return j >= 0.7;
-}
-
-
-function norm(s) {
-  return s.normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')          // strip diacritics
-    .toLowerCase()
-    .replace(/[\.\,\!\?\-:;'"“”’]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
+/* Debug helper */
+export function __forceStartForDebug(){ start().catch(()=>{}); }

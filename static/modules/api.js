@@ -82,6 +82,7 @@ export async function analyze(file, prompt = '') {
 }
 
 /* ---------------- Transcribe (audio → text) ---------------- */
+/*
 export async function transcribe(blob, preferLang) {
   const st = getState();
   const lang = (preferLang || st.currentLang || st.profileLang || 'en-US');
@@ -97,6 +98,20 @@ export async function transcribe(blob, preferLang) {
   if (!res.ok) throw new Error(`transcribe failed (${res.status})`);
   console.debug('[api] /transcribe lang=', lang, '←', json);
   return json;
+}
+*/
+
+export async function transcribe(blob) {
+  const st = (typeof getState === 'function') ? getState() : {};
+  const lang = encodeURIComponent(st?.profileLang || st?.currentLang || 'en-US');
+
+  const fd = new FormData();
+  fd.append('file', blob, 'audio.webm');
+
+  // Send the language so the server doesn't assume English
+  const res = await fetch(`/transcribe?lang=${lang}`, { method: 'POST', body: fd });
+  if (!res.ok) throw new Error(`transcribe failed (${res.status})`);
+  return res.json();
 }
 
 /* ---------------- TTS (text → audio) ---------------- */

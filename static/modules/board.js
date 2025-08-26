@@ -101,13 +101,23 @@ function mountSketchpad(container){
   container.appendChild(wrap);
 }
 
+
+function isDrawingLesson(board){
+  const title = (board?.title || '').toLowerCase();
+  const blocks = board?.blocks || [];
+  if (title.includes('draw')) return true;
+  return blocks.some(b =>
+    b?.type === 'drawpad' ||
+    (b?.type === 'quiz' && String(b.id||'').startsWith('draw:'))
+  );
+}
+
 export function render(board){
   if(!board){ clear(); return; }
   ensureBoardOpen();
   const b = els.boardContent; if(!b) return;
   b.innerHTML = '';
 
-  // annotate container for debugging/telemetry
   try {
     b.dataset.boardTitle = board.title || '';
     b.dataset.blockCount = String((board.blocks||[]).length);
@@ -120,11 +130,23 @@ export function render(board){
     b.appendChild(h);
   }
 
+  const lastCoach = (window.__lastCoachText || '');
+  const looksChattyText = (txt) => {
+    const s = String(txt||'').trim();
+    if (!s) return false;
+    if (s.length > 100) return true; // long prose → hide on board
+    const norm = t => t.toLowerCase().replace(/\s+/g,' ').trim();
+    return norm(s) === norm(lastCoach);
+  };
+
   for (const blk of (board.blocks||[])){
     const div = document.createElement('div');
     div.className = 'board-block';
+
     switch(blk.type){
       case 'text': {
+        // 👉 skip prose that duplicates the coach chat bubble
+        if (looksChattyText(blk.md)) continue;
         div.innerHTML = toMD(blk.md||'');
         break;
       }
@@ -140,8 +162,38 @@ export function render(board){
         div.appendChild(renderInput(blk));
         break;
       }
+      case 'drawpad': {
+        const c = document.createElement('canvas');
+        c.width = 720; c.height = 260;
+        c.className = 'board-drawpad';
+        c.style.background = '#0a1f33';
+        c.style.borderRadius = '12px';
+        c.style.cursor = 'crosshair';
+        div.appendChild(c);  // ✅ fixed target container
+
+        const ctx = c.getContext('2d');
+        ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.strokeStyle = '#7FD3FF';
+
+        let drawing = false, lx = 0, ly = 0;
+        const toXY = (e) => {
+          const r = c.getBoundingClientRect();
+          const x = (e.touches ? e.touches[0].clientX : e.clientX) - r.left;
+          const y = (e.touches ? e.touches[0].clientY : e.clientY) - r.top;
+          return [x * (c.width / r.width), y * (c.height / r.height)];
+        };
+        const down = (e)=>{ drawing = true; [lx, ly] = toXY(e); e.preventDefault(); };
+        const move = (e)=>{ if(!drawing) return; const [x,y]=toXY(e); ctx.beginPath(); ctx.moveTo(lx,ly); ctx.lineTo(x,y); ctx.stroke(); [lx,ly]=[x,y]; e.preventDefault(); };
+        const up   = ()=>{ drawing = false; };
+
+        c.addEventListener('mousedown', down);
+        c.addEventListener('mousemove', move);
+        window.addEventListener('mouseup', up);
+        c.addEventListener('touchstart', down, { passive:false });
+        c.addEventListener('touchmove',  move, { passive:false });
+        window.addEventListener('touchend', up);
+        break;
+      }
       case 'image': {
-        // async decode & friendly sizing
         const img = document.createElement('img');
         img.alt = '';
         img.decoding = 'async';
@@ -163,19 +215,24 @@ export function render(board){
         div.innerHTML = `<pre><code class="${blk.lang||''}">${escapeHtml(blk.text||'')}</code></pre>`;
         break;
       }
-      default:
+      default: {
         div.textContent = '[Unsupported block]';
+      }
     }
     b.appendChild(div);
   }
 
-  // Smoothly bring the board into view
+  // bring into view
   try { document.getElementById('studyBoard')?.scrollIntoView({ behavior:'smooth', block:'start' }); } catch {}
-  // NEW: always offer a small sketchpad so kids can draw answers/ideas
-  mountSketchpad(b);
-  // 🔔 Announce to the app for chat/TTS sync
+
+  // Only add the extra freehand pad for drawing lessons / draw navigation
+  if (isDrawingLesson(board) || (board.blocks||[]).some(x => x?.type==='quiz' && String(x.id||'').startsWith('draw:'))) {
+    mountSketchpad(b);
+  }
+
   window.dispatchEvent(new CustomEvent('board:rendered', { detail: board }));
 }
+
 
 function renderQuiz(q){
   const wrap = document.createElement('div');

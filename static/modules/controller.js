@@ -1,12 +1,20 @@
-// /static/modules/controller.js  (v27)
+// /static/modules/controller.js  (v35 — idempotent wiring + duplicate in-flight guard)
 import { getState, set, pushHistory, getFirstName } from 'state';
 import * as API from 'api';
 import * as TTS from 'tts';
 import * as Board from 'board';
 import { appendBubble, setModelTag, setStatus } from 'ui';
 
+const DEBUG = !!window.DEBUG_CTRL;
+
 let turnToken = 0;
 let busy = false;
+let awaitingUser = false; // prevent self-advance while waiting for answer
+
+// --- wiring & dedupe guards ---
+const WIRE_KEY = '__SUNNY_CTRL_WIRED_V35';
+const TTS_KEY  = '__SUNNY_CTRL_TTS_WIRED_V35';
+let inflightUserText = ''; // current text being processed (for busy-duplicate guard)
 
 // --- de-dupe helpers (5s window) ---
 let lastUserSig = '',  lastUserAt  = 0;
@@ -37,48 +45,22 @@ function appendCoachOnce(text) {
   appendBubble('coach', text);
   pushHistory('assistant', text);
   lastCoachSig = h; lastCoachAt = now;
+  try { window.__lastCoachText = text; } catch {}
 }
 
-// --- Kid assessment scheduling ---
-const DAY_MS = 24 * 60 * 60 * 1000;
-const REASSESS_DAYS = 30;
-
-function needsKidAssessment(st) {
-  const age = Number(st.age ?? 18);
-  if (age >= 13) return false;
-  const last = Number(st.last_assessed_at || 0);
-  if (!last) return true;
-  return (Date.now() - last) >= (REASSESS_DAYS * DAY_MS);
-}
-
-function markAssessedNow() {
-  set({ last_assessed_at: Date.now() });
-}
-
-// --- Extract a plan JSON the model returns ---
-// We ask the model to label it with [PLAN_JSON] and put the JSON in a ```json``` block.
-// This parser is defensive and will also try a raw { ... } if present.
+/* =========================
+   Plan JSON (lightweight)
+   ========================= */
 function extractPlanJSON(text) {
   if (!text) return null;
-  let m = text.match(/\[PLAN_JSON\][\s\S]*?```json\s*([\s\S]*?)```/i);
-  if (m && m[1]) {
-    try { return JSON.parse(m[1]); } catch {}
-  }
-  m = text.match(/\{[\s\S]*\}/);
-  if (m) {
-    try { return JSON.parse(m[0]); } catch {}
-  }
+  const m = text.match(/\[PLAN_JSON\][\s\S]*?```json\s*([\s\S]*?)```/i);
+  if (m && m[1]) { try { return JSON.parse(m[1]); } catch {} }
   return null;
 }
 
-function stripPlanSection(text) {
-  if (!text) return text;
-  // Remove [PLAN_JSON] … code fence block if present
-  return text
-    .replace(/\[PLAN_JSON\][\s\S]*?```json[\s\S]*?```/ig, '')
-    .trim();
-}
-
+/* =========================
+   Board snippet (for chat de-dupe)
+   ========================= */
 function boardSnippet(board) {
   if (!board || !Array.isArray(board.blocks)) return '';
   const quiz = board.blocks.find(b => b.type === 'quiz' && b.question);
@@ -88,25 +70,128 @@ function boardSnippet(board) {
   return text ? String(text.md).replace(/\*\*(.*?)\*\*/g,'$1').replace(/_(.*?)_/g,'$1').slice(0,160) : '';
 }
 
+/* =========================
+   Expecting window helpers
+   ========================= */
+function startExpecting(ms = 10000){
+  window.__expectingUntil = Date.now() + ms;
+  try { window.dispatchEvent(new CustomEvent('expecting:start', { detail:{ ms } })); } catch {}
+}
+function stopExpecting(){
+  window.__expectingUntil = 0;
+  try { window.dispatchEvent(new CustomEvent('expecting:stop')); } catch {}
+}
+
+
+function willExpectAnswer(coachText, board){
+  // Be tolerant of emojis/punctuation after the question mark and different locales.
+  const t = String(coachText || '').toLowerCase();
+  const hasQ = /[?？]/.test(t) ||
+               /\b(what|which|when|where|why|how|can you|could you|spell|say|count|choose|tell me|type|enter|pick|select|find)\b/.test(t);
+  if (hasQ) return true;
+  const blocks = (board && Array.isArray(board.blocks)) ? board.blocks : [];
+  return blocks.some(b => b && (b.type === 'quiz' || b.type === 'input' || b.type === 'drawpad'));
+}
+
+function isInteractive(board) {
+  const blocks = (board && Array.isArray(board.blocks)) ? board.blocks : [];
+  return blocks.some(b => ['quiz','input','drawpad'].includes(b?.type));
+}
+
+/* =========================
+   Lightweight answer queue (most-recent wins)
+   ========================= */
+let _queuedTurn = null;
+function queueTurn(text, boardEvent, opts) {
+  _queuedTurn = { text: text||'', boardEvent: boardEvent||null, opts: opts||{} };
+  setStatus('Heard you — one sec…');
+  if (DEBUG) console.debug('[ctrl] queued turn:', _queuedTurn);
+  // Safety fallback: if for any reason we miss tts:ended, try draining soon.
+  setTimeout(() => { if (!busy) drainQueue(); }, 900);
+}
+function drainQueue() {
+  if (!_queuedTurn) return;
+  const next = _queuedTurn;
+  _queuedTurn = null;
+  if (DEBUG) console.debug('[ctrl] draining queued turn:', next);
+  // Defer 1 tick so busy=false fully settles
+  setTimeout(() => { handleUserTurn(next.text, next.boardEvent, next.opts); }, 0);
+}
+
+/* =========================
+   Wiring (idempotent)
+   ========================= */
 export function initController(){
+  if (window[WIRE_KEY]) {
+    if (DEBUG) console.debug('[ctrl] initController: already wired, skipping');
+    return;
+  }
+  window[WIRE_KEY] = true;
+
+  // Primary bridge from SR → controller
+  window.addEventListener('speech:final', (e) => {
+    const d = e?.detail;
+    const txt = (typeof d === 'string' ? d : (d?.text ?? '')).toString().trim();
+    if (DEBUG) console.debug('[ctrl] speech:final received:', txt);
+    if (txt) handleUserTurn(txt);
+  });
+
+  // Board quick echo (don’t send to server)
   window.addEventListener('board:user-echo', (e) => {
     const txt = (e.detail ?? '').toString().trim();
     if (txt) appendUserOnce(txt);
   });
-  window.addEventListener('board:event', (e) => handleUserTurn('', e.detail));
+
+  // Board interactive events → server (+ keep expect window alive)
+  window.addEventListener('board:event', (e) => {
+    startExpecting(12_000);
+    handleUserTurn('', e.detail);
+  });
+
+  // Drain queued answers when TTS ends — attach ONCE
+  if (!window[TTS_KEY]) {
+    window.addEventListener('tts:ended', () => {
+      if (DEBUG) console.debug('[ctrl] tts:ended → drainQueue');
+      if (!busy) drainQueue();
+      setTimeout(() => { if (!busy) drainQueue(); }, 120);
+    });
+    window[TTS_KEY] = true;
+  }
+
+  if (DEBUG) console.debug('[ctrl] initController: wired');
 }
 
+/* =========================
+   Core turn handler (queues while busy)
+   ========================= */
 export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
   const st = getState();
   if (!st.uid) { setStatus('Please sign in to use Sunny.'); return; }
 
+  // Do not auto-advance with empty input while awaiting a user answer
+  if (awaitingUser && !text && !boardEvent) {
+    if (DEBUG) console.debug('[ctrl] blocked: awaiting user input');
+    return;
+  }
+
+  // If a turn is in flight and this "text" is identical to the one we’re already processing, ignore.
+  if (busy && text && sig(text) === sig(inflightUserText)) {
+    if (DEBUG) console.debug('[ctrl] ignored duplicate in-flight text');
+    return;
+  }
+
+  if (busy) {
+    if (text || boardEvent) queueTurn(text, boardEvent, opts);
+    return;
+  }
+
   let token;
   try {
-    if (busy) { console.debug('[controller] drop turn while busy'); return; }
     busy = true;
+    if (DEBUG) console.debug('[ctrl] handleUserTurn begin:', { text, boardEvent });
 
-    // don't show internal/control messages if opts.silent === true
     if (text && !opts.silent) appendUserOnce(text);
+    inflightUserText = text || ''; // track for duplicate suppression while busy
 
     setStatus('Thinking…');
     token = ++turnToken;
@@ -151,9 +236,9 @@ export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
     const reply = (out?.reply || '').trim().replace(/^$begin:math:text$dev$end:math:text$\s*/i,'');
     if (!reply && !out?.board) { setStatus('Ready'); return; }
 
+    // Prefer chat reply unless board snippet is distinct content
     const snippet = boardSnippet(out?.board);
     const rSig = sig(reply), sSig = sig(snippet);
-
     let coachText = reply || snippet || '';
     if (reply && snippet && (rSig === sSig || rSig.includes(sSig) || sSig.includes(rSig))) {
       coachText = reply;
@@ -161,6 +246,7 @@ export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
     if (text && sig(coachText) === sig(text)) {
       coachText = '';
     }
+
     if (coachText) {
       appendCoachOnce(coachText);
       set({ lastCoach: coachText, _lastCoachAt: Date.now() });
@@ -168,19 +254,28 @@ export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
     }
     setModelTag(out?.model_used || 'model');
 
-    // SAVE plan JSON at the end of an assessment (if provided)
+    // Persist plan JSON if present
     try {
       const plan = extractPlanJSON(coachText);
-      if (plan) {
-        set({ plan_json: plan, last_assessed_at: Date.now() });
-      }
+      if (plan) set({ plan_json: plan, last_assessed_at: Date.now() });
     } catch {}
 
+    // Decide whether to expect an answer
+    const expecting = willExpectAnswer(coachText, out?.board);
+    const expectMs  = expecting ? (isInteractive(out?.board) ? 20_000 : 10_000) : 0;
+    awaitingUser = !!expectMs;
+
+    // Speak; when done, (re)open expecting window if needed
     try {
       if (coachText && getState().voiceEnabled) {
         await TTS.speak(coachText);
       }
-    } catch {}
+    } catch (e) {
+      console.warn('[controller] TTS speak failed', e);
+    } finally {
+      if (expectMs) startExpecting(expectMs);
+      else          stopExpecting();
+    }
 
     const allowBoard = getState().studyEnabled || !!boardEvent;
     if (out?.board && allowBoard) {
@@ -192,23 +287,35 @@ export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
     setStatus('Ready');
   } finally {
     busy = false;
+    inflightUserText = ''; // clear after the turn truly ends
+    drainQueue();
+    if (text || boardEvent) awaitingUser = false; // unlock after a real user action
   }
 }
 
-// -------- Login bootstrap: send *silent* directives so nothing shows in chat
+/* =========================
+   Optional direct hook (for tests/devtools)
+   ========================= */
+try {
+  window.__SunnyHandleUserTurn = (txt) => {
+    if (DEBUG) console.debug('[ctrl] __SunnyHandleUserTurn:', txt);
+    handleUserTurn(String(txt || ''));
+  };
+} catch {}
+
+/* =========================
+   Login bootstrap (unchanged)
+   ========================= */
 export function afterLoginBootstrap({ isReturning = false } = {}) {
   const st = getState();
   const first = getFirstName() || 'friend';
-  const langCode = (st.profileLang || st.currentLang || 'en-US');
 
-  // Returning users → resume immediately (silent)
   if (isReturning) {
     const msg =
       `Greet me by my first name (${first}). Resume exactly where we left off with the next small step.`;
     return handleUserTurn(msg, null, { silent: true });
   }
 
-  // Kids (<13) → baseline assessment across domains (silent)
   if ((st.age ?? 18) < 13) {
     const msg =
       `Greet me by my first name (${first}). Start a quick kid baseline assessment across reading/listening, ` +
@@ -219,7 +326,6 @@ export function afterLoginBootstrap({ isReturning = false } = {}) {
     return handleUserTurn(msg, null, { silent: true });
   }
 
-  // Teens/adults → light opener (silent so we don't show a control message)
   const msg = `Greet me by my first name (${first}). Ask how you can help today.`;
   return handleUserTurn(msg, null, { silent: true });
 }
