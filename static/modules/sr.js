@@ -1,4 +1,4 @@
-// /static/modules/sr.js — tighten quick-answer; keep grace window; clearer reasons (v80)
+// /static/modules/sr.js — tighten quick-answer; keep grace window; clearer reasons (v84)
 import { getState } from 'state';
 import { toast, setStatus } from 'ui';
 
@@ -40,7 +40,37 @@ const audioConstraints = {
 const SHORT_FROM_TAG = (tag)=> String(tag||'en-US').split('-')[0].toLowerCase();
 const TAG_FROM_SHORT = (s)=> ({en:'en-US', vi:'vi-VN', es:'es-ES', ja:'ja-JP', ko:'ko-KR', zh:'zh-CN'})[String(s||'en').toLowerCase()] || 'en-US';
 let listenLangOverride = null; // next-turn override from server detection
+// ---- lightweight "voice profile" via spectral centroid ----
+let freqBuf = null;
+let userCentroid = parseFloat(localStorage.getItem('sunny:userCentroid') || '0') || 0;
+let userCentroidN = parseInt(localStorage.getItem('sunny:userCentroidN') || '0', 10) || 0;
+let srExpecting = false;
+window.addEventListener('expecting:start', () => { srExpecting = true; });
+window.addEventListener('expecting:stop',  () => { srExpecting = false; });
+function spectralCentroid() {
+  if (!analyser) return 0;
+  if (!freqBuf || freqBuf.length !== analyser.frequencyBinCount)
+    freqBuf = new Uint8Array(analyser.frequencyBinCount);
+  analyser.getByteFrequencyData(freqBuf);
+  let num = 0, den = 0;
+  const nyquist = (ctx?.sampleRate || 48000) / 2;
+  for (let i = 0; i < freqBuf.length; i++) {
+    const mag = freqBuf[i]; if (!mag) continue;
+    const f = (i / freqBuf.length) * nyquist;
+    num += f * mag; den += mag;
+  }
+  return den ? (num / den) : 0;
+}
 
+function updateVoiceProfile(c) {
+  if (!c || !isFinite(c)) return;
+  userCentroid = userCentroid ? (userCentroid * 0.85 + c * 0.15) : c;
+  userCentroidN++;
+  try {
+    localStorage.setItem('sunny:userCentroid', String(userCentroid.toFixed(2)));
+    localStorage.setItem('sunny:userCentroidN', String(userCentroidN));
+  } catch {}
+}
 function pickUserLang() {
   // prefer profile_language; fall back to study_lang; default en-US
   const s = (getState?.() || {}).profile_language
@@ -91,7 +121,25 @@ function activeLangTag() {
            || 'en-US';
   return LANG_MAP[raw] || raw;
 }
-
+// sr.js — add this helper near the top (after imports)
+function emitFinalSafely(text) {
+  const t = (text ?? '').toString().trim();
+  if (!t) return;
+  try {
+    // Single, canonical way to hand the transcript to controller.js
+    window.dispatchEvent(new CustomEvent('speech:final', { detail: t }));
+  } catch (e) {
+    console.warn('[sr] emitFinalSafely failed', e);
+  }
+  // Slight delay so the controller can accept, then we relax the expect window
+  try { setTimeout(() => window.dispatchEvent(new CustomEvent('expecting:stop')), 300); } catch {}
+}
+function acceptNow(clean, why){
+  if (window.DEBUG_SR) console.debug('[sr] accept →', {why, text: clean});
+  try { emitFinalSafely(clean); } catch (e) { console.warn('[sr] acceptNow emit failed', e); }
+  setMicStatus('Heard you.');
+  transcribing = false;
+}
 // Optional pretty label if you ever want it elsewhere
 async function hasMic() {
   try {
@@ -162,7 +210,9 @@ function langScriptOK(text, tag){
 }
 
 // TIGHTER quick answers: digits, single Latin letter (for Latin langs), yes/no, small number words
-const SMALL_NUM_WORD = /^(zero|one|two|three|four|five|six|seven|eight|nine|ten)$/i;
+
+const SMALL_NUM_WORD = /^(zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty)$/i;
+
 function stripEdgePunct(s){ return String(s||'').replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu,''); }
 
 function isQuickAnswer(t, langTag){
@@ -176,6 +226,11 @@ function isQuickAnswer(t, langTag){
 
   // Yes/No (English only here)
   if (/^(yes|no|yep|nope|yeah|ok|okay)$/i.test(s)) return ['en','es','vi'].includes(L);
+    // Single-phoneme like "/b/" or bare letter for Latin langs
+  if (/^\/?[a-z]\/?$/i.test(s)) return ['en','es','vi'].includes(L);
+
+  // Common kid phonics utterances (keep conservative)
+  if (/^(buh|mmm+|shh+|uhh+|bah|mah)$/i.test(s)) return ['en','es','vi'].includes(L);
 
   if (SMALL_NUM_WORD.test(s)) return L === 'en';
 
@@ -193,7 +248,19 @@ function passesLangGuard(text){
 
 /* expecting window and tts coordination */
 function looksLikeQuestion(txt){ const s=String(txt||'').toLowerCase(); return s.includes('?') || /^(what|which|when|where|why|how|can you|could you|spell|say|count|find|choose|tell me|what is)\b/.test(s); }
-
+// --- Soft-accept / buffer for near-window utterances ---
+let __pendingUtter = null, __pendingUntil = 0;
+window.addEventListener('expecting:start', () => {
+  if (__pendingUtter && Date.now() <= __pendingUntil) {
+    if (window.DEBUG_SR) console.debug('[sr] replay buffered', __pendingUtter);
+    emitFinalSafely(__pendingUtter);         // existing helper you already use
+    __pendingUtter = null; __pendingUntil = 0;
+  }
+});
+function maybeAcceptOrBuffer(text, why){
+  // Old buffering/expect-window logic removed — we ALWAYS accept.
+  acceptNow(text, why || 'always');
+}
 window.addEventListener('coach:utterance', (e) => {
   lastCoachText = (e?.detail || '').toString();
   lastCoachAt   = Date.now();
@@ -560,7 +627,7 @@ if (recordStartedAt && lastCoachAt && recordStartedAt < lastCoachAt) {
     }
 
     const utterMs = recordStartedAt ? (Date.now() - recordStartedAt) : 0;
-
+const centroidNow = spectralCentroid();
 // Post-TTS: allow long answers; only block super-short junk
 const sinceTTS = Date.now() - lastTtsEndedAt;
 if (sinceTTS >= 0 && sinceTTS <= CFG.COOLDOWN_TTS + 600) {
@@ -576,11 +643,20 @@ if (sinceTTS >= 0 && sinceTTS <= CFG.COOLDOWN_TTS + 600) {
 }
 
     // Hard language-script gate (before any acceptance)
-    if (clean && !langScriptOK(clean, L)) {
-      if (window.DEBUG_SR) console.debug('[sr] reject: lang-mismatch', {clean, L});
-      setMicStatus(`🛡️ Ignored (lang mismatch) [${L}]`);
-      transcribing=false; return;
-    }
+    // Prefer the signed-in user's voice for short clips (drop background talk)
+if (userCentroid && userCentroidN >= 8 && centroidNow && !inExpect) {
+  const delta = Math.abs(centroidNow - userCentroid) / Math.max(1, userCentroid);
+  const likelyMismatch = delta > 0.6; // a little looser
+  if (likelyMismatch && utterMs < 1400 && !isQuickAnswer(clean, L)) {
+    if (window.DEBUG_SR) console.debug('[sr] reject: voice mismatch', { centroidNow, userCentroid });
+    setMicStatus('🛡️ Ignored (voice mismatch)');
+    transcribing = false; ensureLoop(); return;
+  }
+}
+if (clean && !langScriptOK(clean, L)) {
+  // Never drop — kids mix languages; controller will clarify if needed.
+  maybeAcceptOrBuffer(clean, 'lang-mismatch-soft'); return;
+}
 
     // QUICK path
     // Consider a 1–4 letter Latin token “quick” when we’re expecting (for phonics, “dog”, etc.)
@@ -590,7 +666,8 @@ if (clean && quickish && (inExpect || quickAfterAsk)) {
       const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
       setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
       window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
-      window.dispatchEvent(new CustomEvent('expecting:stop')); // 🔒 prevents echo cascades
+      //window.dispatchEvent(new CustomEvent('expecting:stop')); // 🔒 prevents echo cascades
+      setTimeout(() => window.dispatchEvent(new CustomEvent('expecting:stop')), 300);
       // Adapt next turn
       if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
       else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
@@ -605,14 +682,27 @@ if (tooShort && !isQuickAnswer(clean, L)) {
 }
 
     // Right before the standard guards, add:
-// Only treat tiny Latin words as echo when we are *not* expecting an answer
-if (!inExpect && !quickAfterAsk &&
-    ['en','es','vi'].includes(SHORT_FROM_TAG(L)) &&
-    /^[a-z]{2,5}\.?$/i.test(clean) &&
-    !isQuickAnswer(clean, L)) {
-  if (window.DEBUG_SR) console.debug('[sr] reject: short latin word (likely echo)', clean);
-  setMicStatus('🎤 Listening'); transcribing=false; return;
+// still keep echo guard when we *know* it’s our own recent TTS
+const st = getState?.() || {};
+const lastCoach = (st.lastCoach || '').toLowerCase();
+if (
+  lastCoach &&
+  lastCoach.includes(clean.toLowerCase()) &&
+  (Date.now() - (st._lastCoachAt || 0) < 8000)
+) {
+  setMicStatus('🛡️ Ignored echo');
+  transcribing = false;
+  return;
 }
+// otherwise, never drop short tokens — pass them to the controller
+// Only fast-accept ultra-short tokens if we’re in/near an answer window
+// Only fast-accept ultra-short tokens when we’re in/near an answer window
+const ultraShort = clean.length <= 8 || /^\d{1,6}$/.test(clean);
+if (ultraShort && (inExpect || quickAfterAsk || quickAfterTTS)) {
+  maybeAcceptOrBuffer(clean, 'short-token');
+  return;
+}
+// else fall through to normal guards
 
     // Standard guards
     if (!clean || looksLikeNoiseText(clean)) { setMicStatus('🎤 Listening'); if (window.DEBUG_SR) console.debug('[sr] reject: noise/empty'); transcribing=false; return; }
@@ -622,7 +712,7 @@ if (!inExpect && !quickAfterAsk &&
       if (!(quickAfterAsk && isQuickAnswer(clean, L))) {
         const sample = text.length > 40 ? (text.slice(0,37)+'…') : text;
         setMicStatus(`🛡️ Ignored (not expecting): “${sample}”`);
-        if (window.DEBUG_SR) console.debug('[sr] reject: not-expecting', { inExpect, quickAfterAsk, quickAfterTTS });
+        maybeAcceptOrBuffer(clean, 'not-expecting-allowed'); return;
         transcribing=false; return;
       }
     }
@@ -633,7 +723,8 @@ const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
 setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
 if (window.DEBUG_SR) console.debug('[sr] accept: normal', { inExpect, quickAfterAsk, quickAfterTTS });
 window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
-window.dispatchEvent(new CustomEvent('expecting:stop')); // prevent echo cascades
+setTimeout(() => window.dispatchEvent(new CustomEvent('expecting:stop')), 300);
+updateVoiceProfile(centroidNow); // learn your voice from accepted speech
 // Adapt next turn
 if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
 else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;

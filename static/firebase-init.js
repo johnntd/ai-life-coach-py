@@ -15,7 +15,8 @@
     apiKey: "AIzaSyAJqZ04ON-lsX2_08ET6CMUAZzxvbHsUpc",
     authDomain: "ai-life-coach-694f9.firebaseapp.com",
     projectId: "ai-life-coach-694f9",
-    storageBucket: "ai-life-coach-694f9.firebasestorage.app",
+   // storageBucket: "ai-life-coach-694f9.firebasestorage.app",
+    storageBucket: "ai-life-coach-694f9.appspot.com",
     messagingSenderId: "328321656985",
     appId: "1:328321656985:web:041c0d8585741cdcbdb008",
     measurementId: "G-K75Q06YF6X"

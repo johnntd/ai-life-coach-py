@@ -13,79 +13,56 @@
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-auth.js"></script>
 
-  <!-- Import map controls module versions (update ?v= as needed) -->
 <!-- Enable debug flags BEFORE app/controller/sr modules load -->
 <script>
   window.DEBUG_CTRL = true;  // controller debug logs
   window.DEBUG_SR   = true;  // speech/VAD debug logs
 </script>
-<script type="module" src="/static/app.js"></script>
 
+<!-- Import map FIRST -->
 <script type="importmap">
 {
   "imports": {
-    "api": "/static/modules/api.js?v=40",
-    "state": "/static/modules/state.js?v=42",
-    "ui": "/static/modules/ui.js?v=30",
-    "auth": "/static/modules/auth.js?v=42",
-    "controller": "/static/modules/controller.js?v=72",
-    "sr": "/static/modules/sr.js?v=80",
-    "tts": "/static/modules/tts.js?v=60",
-    "board": "/static/modules/board.js?v=47",
-    "media": "/static/modules/media.js?v=31",
-    "/static/firebase-init.js": "/static/firebase-init.js?v=30",
-    "/static/app.js": "/static/app.js?v=40"
+    "api": "/static/modules/api.js?v=100",
+    "state": "/static/modules/state.js?v=100",
+    "ui": "/static/modules/ui.js?v=100",
+    "auth": "/static/modules/auth.js?v=100",
+    "controller": "/static/modules/controller.js?v=100",
+    "sr": "/static/modules/sr.js?v=100",
+    "tts": "/static/modules/tts.js?v=100",
+    "board": "/static/modules/board.js?v=100",
+    "media": "/static/modules/media.js?v=100",
+    "/static/firebase-init.js": "/static/firebase-init.js?v=100",
+    "/static/app.js": "/static/app.js?v=100"
   }
 }
 </script>
 
-  <!-- App entry (import order: init Firebase → app) -->
-<!-- App entry (robust loader with diagnostics) -->
+<!-- ONE robust loader (keep this one) -->
 <script type="module">
   const statusEl = document.getElementById('authStatus');
-
-  async function start(version) {
-    // Load Firebase first
+  async function start(version){
     await import(`/static/firebase-init.js?v=${version}`);
-    // Load the app; if any submodule import inside fails, this throw will be caught
     await import(`/static/app.js?v=${version}`);
     console.log('[Sunny] App started OK');
   }
-
   (async () => {
     const v = (new URL(location.href)).searchParams.get('v') || 'boot';
-    try {
-      await start(v);
-    } catch (e) {
+    try { await start(v); if (statusEl) statusEl.textContent = 'Ready'; }
+    catch (e) {
       console.error('[Sunny] Startup failed (first try)', e);
-      // Show a visible hint in the status bar
-      if (statusEl) statusEl.textContent = 'Startup error — open DevTools ➜ Console';
-      // Try one cache-busted retry
-      try {
-        const bust = Date.now().toString();
-        console.warn('[Sunny] Retrying with cache-buster', bust);
-        await start(bust);
-        if (statusEl) statusEl.textContent = 'Ready';
-      } catch (e2) {
-        console.error('[Sunny] Startup failed (retry)', e2);
-        if (statusEl) statusEl.textContent = 'Startup failed — see Console';
-      }
+      if (statusEl) statusEl.textContent = 'Startup error — open Console';
+      try { const bust = Date.now().toString(); await start(bust); if (statusEl) statusEl.textContent = 'Ready'; }
+      catch (e2) { console.error('[Sunny] Startup failed (retry)', e2); if (statusEl) statusEl.textContent = 'Startup failed — see Console'; }
     }
   })();
 </script>
 
-<!-- Optional quick self-check: verify modules are resolvable via import map -->
+<!-- Optional self-check AFTER import map -->
 <script type="module">
   const mods = ['api','state','ui','auth','sr','tts','board','controller','media'];
-  for (const m of mods) {
-    try { await import(m); console.log('[Sunny][check] ok:', m); }
-    catch (err) { console.error('[Sunny][check] FAIL:', m, err); }
-  }
+  for (const m of mods) { try { await import(m); console.log('[Sunny][check] ok:', m); } catch(e){ console.error('[Sunny][check] FAIL:', m, e); } }
 </script>
-  <script type="module">
-    import "/static/firebase-init.js";
-    import "/static/app.js";
-  </script>
 
 </head>
 <body id="app">

@@ -243,7 +243,8 @@
         }
 
         analyser = ctx.createAnalyser();
-        analyser.fftSize = 1024;
+        analyser.fftSize = 2048;
+        analyser.smoothingTimeConstant = 0.0;   // explicit; we use our own EMA
         srcNode.connect(analyser);
         if (!usedCapture) srcNode.connect(ctx.destination); // ensure sound output
       }catch(e){
