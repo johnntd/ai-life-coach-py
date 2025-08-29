@@ -21,6 +21,31 @@ let lastUserSig = '',  lastUserAt  = 0;
 let lastCoachSig = '', lastCoachAt = 0;
 const DEDUPE_MS = 5000;
 
+
+/* single speech:final listener + dedupe identical queued turns */
+let __speechAbort;  // AbortController for the listener
+
+function ensureSingleSpeechListener() {
+  // Remove any previous listener
+  if (__speechAbort) __speechAbort.abort();
+  __speechAbort = new AbortController();
+
+  window.addEventListener('speech:final', (e) => {
+    const d = e?.detail;
+    const txt = (typeof d === 'string' ? d : (d?.text ?? '')).toString().trim();
+    if (DEBUG) console.debug('[ctrl] speech:final received:', txt);
+    if (!txt) return;
+
+    // If we’re busy and an identical item is already queued, drop the duplicate
+    if (busy && _queuedTurn && sig(_queuedTurn.text) === sig(txt)) {
+      if (DEBUG) console.debug('[ctrl] dropped duplicate queued turn');
+      return;
+    }
+
+    handleUserTurn(txt);
+  }, { signal: __speechAbort.signal });
+}
+
 const norm = s => String(s || '')
   .toLowerCase()
   .replace(/\s+/g, ' ')
@@ -103,6 +128,11 @@ function isInteractive(board) {
    ========================= */
 let _queuedTurn = null;
 function queueTurn(text, boardEvent, opts) {
+    // Drop identical duplicates while we’re waiting to drain
+  if (_queuedTurn && sig(_queuedTurn.text) === sig(text || '')) {
+    if (DEBUG) console.debug('[ctrl] dropped duplicate queued turn (already queued)');
+    return;
+  }
   _queuedTurn = { text: text||'', boardEvent: boardEvent||null, opts: opts||{} };
   setStatus('Heard you — one sec…');
   if (DEBUG) console.debug('[ctrl] queued turn:', _queuedTurn);
@@ -129,12 +159,8 @@ export function initController(){
   window[WIRE_KEY] = true;
 
   // Primary bridge from SR → controller
-  window.addEventListener('speech:final', (e) => {
-    const d = e?.detail;
-    const txt = (typeof d === 'string' ? d : (d?.text ?? '')).toString().trim();
-    if (DEBUG) console.debug('[ctrl] speech:final received:', txt);
-    if (txt) handleUserTurn(txt);
-  });
+// Primary bridge from SR → controller (exactly one listener)
+ensureSingleSpeechListener();
 
   // Board quick echo (don’t send to server)
   window.addEventListener('board:user-echo', (e) => {
@@ -265,17 +291,26 @@ export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
     const expectMs  = expecting ? (isInteractive(out?.board) ? 20_000 : 10_000) : 0;
     awaitingUser = !!expectMs;
 
-    // Speak; when done, (re)open expecting window if needed
-    try {
-      if (coachText && getState().voiceEnabled) {
-        await TTS.speak(coachText);
-      }
-    } catch (e) {
-      console.warn('[controller] TTS speak failed', e);
-    } finally {
-      if (expectMs) startExpecting(expectMs);
-      else          stopExpecting();
-    }
+    // ⬅️ NEW: pre-arm the window so SR is ready the instant TTS ends
+if (expectMs) {
+  try {
+    startExpecting(expectMs + 4000); // +4s headroom while the coach is still talking
+  } catch {}
+}
+
+// Pre-block SR to avoid the tiny gap before the audio element fires 'play'
+try {
+  if (coachText && getState().voiceEnabled) {
+    // pre-signal so SR pauses immediately
+    window.dispatchEvent(new CustomEvent('tts:started', { detail: { reason: 'prestart' } }));
+    await TTS.speak(coachText); // tts.js will also fire real started/ended
+  }
+} catch (e) {
+  console.warn('[controller] TTS speak failed', e);
+} finally {
+  if (expectMs) startExpecting(expectMs);  // refresh window “from now”
+  else          stopExpecting();
+}
 
     const allowBoard = getState().studyEnabled || !!boardEvent;
     if (out?.board && allowBoard) {

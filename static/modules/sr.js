@@ -1,22 +1,53 @@
-// /static/modules/sr.js — tighten quick-answer; keep grace window; clearer reasons (v37)
+// /static/modules/sr.js — tighten quick-answer; keep grace window; clearer reasons (v80)
 import { getState } from 'state';
 import { toast, setStatus } from 'ui';
 
 const CFG = {
-  VAD_MIN_RMS       : 0.006,
-  VAD_MARGIN        : 1.6,
-  VAD_RECENT_MS     : 450,
-  ECHO_WINDOW_MS    : 5000,
-  COOLDOWN_TTS      : 700,
+  VAD_MIN_RMS       : 0.0032,
+  VAD_MARGIN        : 1.28,
+  VAD_RECENT_MS     : 420,
+  ECHO_WINDOW_MS    : 16000,
+  COOLDOWN_TTS      : 650,
   OPEN_HOT_FRAMES   : 1,
   MIN_SPEECH_FRAMES : 2,
   MAX_UTTER_MS      : 6000,
-  QUICK_AFTER_TTS_MS: 8000,
+  QUICK_AFTER_TTS_MS: 1500,
 };
 
-const MIC_CONSTRAINTS = {
-  audio: { channelCount: 1, sampleRate: 48000, noiseSuppression: true, echoCancellation: true, autoGainControl: true },
+
+
+// Map profile_language → STT / Web Speech language tags
+const LANG_MAP = {
+  'en': 'en-US', 'en-US': 'en-US',
+  'vi': 'vi-VN', 'vi-VN': 'vi-VN',
+  'es': 'es-ES', 'es-ES': 'es-ES',
+  'ja': 'ja-JP', 'ja-JP': 'ja-JP',
+  'ko': 'ko-KR', 'ko-KR': 'ko-KR',
+  'zh': 'zh-CN', 'zh': 'zh-CN', 'zh-CN': 'zh-CN', 'zh-TW': 'zh-TW'
 };
+
+const audioConstraints = {
+  audio: {
+    echoCancellation: { ideal: true },
+    noiseSuppression: { ideal: true },
+    autoGainControl: { ideal: true },
+    channelCount: { ideal: 1 },
+    sampleRate: { ideal: 48000 }
+  },
+  video: false
+};
+
+const SHORT_FROM_TAG = (tag)=> String(tag||'en-US').split('-')[0].toLowerCase();
+const TAG_FROM_SHORT = (s)=> ({en:'en-US', vi:'vi-VN', es:'es-ES', ja:'ja-JP', ko:'ko-KR', zh:'zh-CN'})[String(s||'en').toLowerCase()] || 'en-US';
+let listenLangOverride = null; // next-turn override from server detection
+
+function pickUserLang() {
+  // prefer profile_language; fall back to study_lang; default en-US
+  const s = (getState?.() || {}).profile_language
+        || (getState?.() || {}).study_lang
+        || 'en-US';
+  return LANG_MAP[s] || s; // if already a valid BCP-47 tag, use as-is
+}
 
 let stream=null, ctx=null, source=null, analyser=null, raf=0;
 let recording=false, mediaRec=null, chunks=[], transcribing=false;
@@ -33,13 +64,49 @@ let lastTtsEndedAt=0;
 let lastStatusAt=0, lastStatusText='';
 let expectUntil=0;
 let hardMuteUntil=0;
-
+let vadFreezeUntil = 0;
+const AUTO_MIC = false; // turn off mic between turns to clear the browser indicator
 let recordStartedAt=0;
 const MIN_UTTER_MS=240;
-
+const HARD_LOCK_LANG = true; // set false to auto-adapt to the user's speech
+function stopMicTracks(){
+  try { stream?.getTracks().forEach(t => t.stop()); } catch {}
+  stream = null;
+  try { source?.disconnect(); } catch {}
+  try { analyser?.disconnect(); } catch {}
+  source = analyser = null;
+  try { ctx?.close(); } catch {}
+  ctx = null;
+}
 /* utils (unchanged except for quick-answer / noise tweaks) */
+// Normalize current app state → BCP-47 tag (e.g., en-US, vi-VN)
+// Normalize current app state → BCP-47 tag (e.g., en-US, vi-VN)
+function activeLangTag() {
+  const st  = (getState?.() || {});
+  const raw = listenLangOverride
+           || st.currentLang
+           || st.profileLang
+           || st.profile_language
+           || st.study_lang
+           || 'en-US';
+  return LANG_MAP[raw] || raw;
+}
+
+// Optional pretty label if you ever want it elsewhere
+async function hasMic() {
+  try {
+    const devs = await navigator.mediaDevices.enumerateDevices();
+    return devs.some(d => d.kind === 'audioinput');
+  } catch { return false; }
+}
+function activeLangLabel() {
+  const tag = activeLangTag();              // e.g., "vi-VN"
+  const short = tag.split('-')[0];          // "vi"
+  const pretty = { en:'English', vi:'Tiếng Việt', es:'Español', ja:'日本語', ko:'한국어', zh:'中文' }[short] || tag;
+  return `${pretty} · ${tag}`;
+}
 function secureContextOK(){ try{ if (window.isSecureContext) return true; const h=location.hostname; return location.protocol==='https:'||h==='localhost'||h==='127.0.0.1'||h==='::1'||h==='[::1]'; }catch{ return false; } }
-async function getMicStream(){ return await navigator.mediaDevices.getUserMedia(MIC_CONSTRAINTS); }
+async function getMicStream(){ return await navigator.mediaDevices.getUserMedia(audioConstraints); }
 function setMicStatus(text){ const now=Date.now(); if (now-lastStatusAt<100) return; lastStatusAt=now; if (text===lastStatusText) return; lastStatusText=text; setStatus(text); }
 function vuBar(r){ const ratio=Math.max(0,Math.min(1.6,r||0)); const n=Math.round((ratio/1.6)*12); return '█'.repeat(n)+' '.repeat(12-n); }
 function norm(s){ return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[\.\,\!\?\-:;'"“”’]/g,' ').replace(/\s+/g,' ').trim(); }
@@ -62,31 +129,69 @@ function looksLikeNoiseText(t){
    return false;
  }
 
+ // --- Script detection (Unicode-aware) ---
+const RX = {
+  han:  /\p{Script=Han}/u,        // Chinese/Japanese Kanji
+  hira: /\p{Script=Hiragana}/u,
+  kana: /\p{Script=Katakana}/u,
+  hang: /\p{Script=Hangul}/u,
+  latin:/\p{Script=Latin}/u,
+};
+
+function shortFromTag(tag){ return String(tag||activeLangTag()||'en-US').split('-')[0].toLowerCase(); }
+
+/** Ensure transcript matches the expected language's script. */
+function langScriptOK(text, tag){
+  const s = String(text||'').trim();
+  if (!s) return false;
+  const L = shortFromTag(tag);
+
+  // Always allow pure digits like "7"
+  if (/^\d{1,6}$/.test(s)) return true;
+
+  // Latin-family: forbid CJK/Hangul; require at least one Latin letter (or digit)
+  if (L === 'en' || L === 'es' || L === 'vi') {
+    if (RX.han.test(s) || RX.hira.test(s) || RX.kana.test(s) || RX.hang.test(s)) return false;
+    return RX.latin.test(s) || /\d/.test(s);
+  }
+  if (L === 'ja') return RX.hira.test(s) || RX.kana.test(s) || RX.han.test(s);
+  if (L === 'ko') return RX.hang.test(s);
+  if (L === 'zh') return RX.han.test(s);
+
+  return true; // fallback
+}
+
+// TIGHTER quick answers: digits, single Latin letter (for Latin langs), yes/no, small number words
+const SMALL_NUM_WORD = /^(zero|one|two|three|four|five|six|seven|eight|nine|ten)$/i;
+function stripEdgePunct(s){ return String(s||'').replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu,''); }
+
+function isQuickAnswer(t, langTag){
+  const s = stripEdgePunct(t).trim().toLowerCase();
+  if (!s) return false;
+
+  // Numbers 0–999
+  if (/^\d{1,3}$/.test(s)) return true;
+
+  const L = shortFromTag(langTag);
+
+  // Yes/No (English only here)
+  if (/^(yes|no|yep|nope|yeah|ok|okay)$/i.test(s)) return ['en','es','vi'].includes(L);
+
+  if (SMALL_NUM_WORD.test(s)) return L === 'en';
+
+  // Single-letter answers only for Latin languages (A/B/C, etc.)
+  if (/^\p{L}$/u.test(s)) return ['en','es','vi'].includes(L) && RX.latin.test(s);
+
+  return false;
+}
+
 function passesLangGuard(text){
   const s = String(text||'').trim();
   if (/^\d{1,6}$/.test(s)) return true; // digits ok
   return /\p{L}/u.test(s);
 }
-// TIGHTER quick answers: digits, single letter, yes/no, small numbers spelled 0–10
-const SMALL_NUM_WORD = /^(zero|one|two|three|four|five|six|seven|eight|nine|ten)$/i;
-function stripEdgePunct(s){
-  // remove leading/trailing punctuation & spaces for quick-answer checks
-  return String(s||'').replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu,'');
-}
-function isQuickAnswer(t) {
-  const s = stripEdgePunct(t).trim().toLowerCase();
-   if (/^\d{1,3}$/.test(s)) return true;
-   if (/^\p{L}$/u.test(s)) return true;
-   if (/^(yes|no|yep|nope|yeah|ok|okay)$/i.test(s)) return true;
-   if (SMALL_NUM_WORD.test(s)) return true;
-   return false;
- }
 
 /* expecting window and tts coordination */
-window.addEventListener('expecting:start', (e) => { const ms=Number(e?.detail?.ms||0); expectUntil = Date.now() + ms; });
-
-window.addEventListener('expecting:stop', () => { expectUntil = 0; });
-
 function looksLikeQuestion(txt){ const s=String(txt||'').toLowerCase(); return s.includes('?') || /^(what|which|when|where|why|how|can you|could you|spell|say|count|find|choose|tell me|what is)\b/.test(s); }
 
 window.addEventListener('coach:utterance', (e) => {
@@ -95,27 +200,103 @@ window.addEventListener('coach:utterance', (e) => {
   // Always extend the expect window on a fresh question (don’t rely on it being zero)
   if (looksLikeQuestion(lastCoachText)) {
     const now = Date.now();
-    const target = now + 10000; // 10s default
+    const target = now + 6000; // 6s expect window
     expectUntil = Math.max(expectUntil || 0, target);
+    // 🔺 If AUTO_MIC killed the mic during TTS, bring it back now
+   if (AUTO_MIC && !stream && !raf) {
+     start().catch(()=>{});
+   }
   }
 });
 
+// ✅ keep this exact version in sr.js
+// Don’t stop the loop — just pause acceptance and hard-mute mic
+let ttsWatchdog = 0;
+// put this near the bottom of sr.js (once), after start()/stop() are defined
+if (!window.__sunnyMicHotplug) {
+  window.__sunnyMicHotplug = true;
+  navigator.mediaDevices?.addEventListener?.('devicechange', async () => {
+    if (await hasMic()) {
+      setStatus('🎙️ Microphone detected — reconnecting…');
+      // only rebuild if graph isn’t live
+      if (!stream || !analyser) { try { await start(); } catch {} }
+    } else {
+      setStatus('⚠️ Microphone disconnected');
+      stop(); // releases tracks & turns off the mic indicator
+    }
+  });
+}
+// When Sunny speaks, kill the mic so TTS can't echo into it AND the indicator turns off
+
 window.addEventListener('tts:started', () => {
-  pausedByTTS = true; stop(); setMicStatus('🔈 Sunny is speaking…');
+  pausedByTTS = true;
   hardMuteUntil = Number.MAX_SAFE_INTEGER;
+
+  // 🔻 stop VAD loop before tearing down nodes
+  if (raf) { cancelAnimationFrame(raf); raf = 0; }
+
+  if (AUTO_MIC) stopMicTracks();
+
+  // reset VAD sensitivity
+  baseline = 0.006;
+  lastVoiceTs = Date.now();
+
+  const L = activeLangTag();
+  setMicStatus(`🔈 Sunny is speaking… [${L}]`);
 });
 
-window.addEventListener('tts:ended', () => {
-  pausedByTTS = false; lastTtsEndedAt = Date.now();
-  hardMuteUntil = lastTtsEndedAt + CFG.COOLDOWN_TTS;
-  setTimeout(()=>start(), 720);
+// --- Always re-open an answer window after TTS and re-arm mic/loop
+window.addEventListener('tts:ended', async () => {
+  const now = Date.now();
+vadFreezeUntil = now + 300;  // pause baseline learning for ~0.6s
+  // Guarantee at least 6s to answer after the coach finishes speaking
+  const MIN_AFTER_TTS = 6000;
+  expectUntil = Math.max(expectUntil || 0, now + MIN_AFTER_TTS);
+
+  // Resume SR but keep a short hard mute to avoid instant echo
+  pausedByTTS    = false;
+  lastTtsEndedAt = now;
+  hardMuteUntil  = now + CFG.COOLDOWN_TTS;
+
+  // Make sure the RAF loop is running, even if stream already exists
+  ensureLoop();
+
+  // If AUTO_MIC tore down tracks, bring them back now (don’t gate on expectUntil)
+  if (AUTO_MIC && !stream) {
+    try { await start(); } catch {}
+  }
+
+  if (window.DEBUG_SR) console.debug('[sr] tts:ended', {
+    now, expectUntil, hardMuteUntil
+  });
+});
+
+window.addEventListener('expecting:start', async (e) => {
+  const ms = Number(e?.detail?.ms || 0);
+  expectUntil = Date.now() + ms;
+
+  // If we killed the loop during TTS, ensure it's back up
+  if (AUTO_MIC && !stream && !raf) await start();
+  ensureLoop(); // <— guarantee the RAF is running
+});
+
+window.addEventListener('expecting:stop', () => {
+  expectUntil = 0;
+  if (AUTO_MIC) setTimeout(() => { if (!recording) stop(); }, 1200);
 });
 
 /* public API */
 export async function start(){
-  if (pausedByTTS || recording || raf) return;
+  // Allow initialization even while TTS is active; acceptance is still gated by hardMuteUntil
+  if (raf && analyser && stream) return;
+  if (!(await hasMic())) {
+  toast('⚠️ No microphone detected. Plug in or enable a mic.');
+  setStatus('⚠️ No microphone detected');
+  return;
+}
   if (!navigator.mediaDevices?.getUserMedia) { toast('This browser does not support microphone capture.'); return; }
   if (!secureContextOK()) console.warn('[sr] Not a secure context; some browsers block mic outside HTTPS/localhost.');
+
   try{
     if (!stream) stream = await getMicStream();
     if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -123,7 +304,7 @@ export async function start(){
     if (stream.getAudioTracks().some(t => t.readyState !== 'live')) stream = await getMicStream();
     if (!source) source = ctx.createMediaStreamSource(stream);
     if (!analyser) { analyser = ctx.createAnalyser(); analyser.fftSize = 1024; analyser.smoothingTimeConstant = 0.8; source.connect(analyser); }
-    loop();
+    loop(); // start VAD loop regardless of pausedByTTS; hardMuteUntil blocks openGate
   }catch(err){
     console.warn('[sr] start error', err);
     const n = (err && err.name) || '';
@@ -136,35 +317,111 @@ export async function start(){
     setMicStatus('🎙️ Mic unavailable');
   }
 }
-export function stop(){ if (raf) { cancelAnimationFrame(raf); raf = 0; } if (recording) { try{ mediaRec?.stop(); }catch{} recording = false; } lastVoiceTs = 0; setMicStatus('🎙️ Mic idle'); }
+export function stop(){
+  if (raf) { cancelAnimationFrame(raf); raf = 0; }
+  if (recording) { try { mediaRec?.stop(); } catch {} recording = false; }
+  lastVoiceTs = 0;
+
+  // fully release mic so the browser indicator turns off
+  stopMicTracks();
+
+  setStatus('🎙️ Mic idle');
+}
 
 /* VAD loop */
 function loop(){
-  const buf = new Float32Array(analyser.fftSize);
+  // If someone accidentally calls loop() twice, don't stack RAFs
+  if (raf) { cancelAnimationFrame(raf); raf = 0; }
+
+  let buf = null;                 // ❗ allocate lazily once analyser is present
   let hotFrames = 0, speechFrames = 0;
+
   const tick = () => {
     raf = requestAnimationFrame(tick);
+
+    // If audio graph is torn down (e.g., during TTS), idle gracefully
+    if (!analyser) { 
+      setMicStatus('🎙️ Mic idle'); // optional, harmless (throttled)
+      return; 
+    }
+
+    // (Re)allocate buffer if analyser exists or fftSize changed
+    if (!buf || buf.length !== analyser.fftSize) {
+      buf = new Float32Array(analyser.fftSize);
+    }
+
     analyser.getFloatTimeDomainData(buf);
-    let sum = 0; for (let i=0;i<buf.length;i++) sum += buf[i]*buf[i];
+
+    // RMS
+    let sum = 0;
+    for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
     const rms = Math.sqrt(sum / buf.length);
-    if (!recording) baseline = (baseline * 0.97) + (rms * 0.03);
-    const thr = Math.max(CFG.VAD_MIN_RMS, baseline * CFG.VAD_MARGIN);
+
+    const now = Date.now();
+
+    // Freeze baseline during TTS and while recording
+    if (!recording && !pausedByTTS && Date.now() > vadFreezeUntil) {
+      baseline = (baseline * 0.97) + (rms * 0.03);
+      // optional clamp to avoid drift too low/high
+      if (baseline < 0.0008) baseline = 0.0008;
+      if (baseline > 0.02)   baseline = 0.02;
+    }
+
+    const thr   = Math.max(CFG.VAD_MIN_RMS, baseline * CFG.VAD_MARGIN);
     const above = rms > thr;
     const ratio = rms / thr;
-    if (!pausedByTTS) setMicStatus(recording ? `🎤 Hearing ${vuBar(ratio)}` : `🎤 Listening ${vuBar(ratio)}`);
+
+    // Status (throttled inside setMicStatus)
+    if (!pausedByTTS) {
+      const L = activeLangTag();
+      const badge = `[${L}]`;
+      setMicStatus(
+        recording ? `🎤 Hearing ${vuBar(ratio)} ${badge}`
+                  : `🎤 Listening ${vuBar(ratio)} ${badge}`
+      );
+    }
+
     if (!recording) {
-      if (Date.now() < hardMuteUntil) return;
+      // Hard mute (during/just after TTS)
+      if (now < hardMuteUntil) {
+    setMicStatus('⏳ Cooldown…'); // throttled; shows why gate isn't opening yet
+    return;
+  }
+      // Open gate after N consecutive hot frames
       hotFrames = above ? (hotFrames + 1) : 0;
-      if (hotFrames >= CFG.OPEN_HOT_FRAMES) { speechFrames = 0; openGate(); hotFrames = 0; }
+      if (hotFrames >= CFG.OPEN_HOT_FRAMES) {
+        speechFrames = 0;
+        openGate();
+        hotFrames = 0;
+      }
+      return;
+    }
+
+    // ---- recording == true ----
+    if (above) {
+      speechFrames++;
+      lastVoiceTs = 0;
     } else {
-      if (above) { speechFrames++; lastVoiceTs = 0; }
-      else {
-        if (!lastVoiceTs) lastVoiceTs = Date.now();
-        if (Date.now() - lastVoiceTs > CFG.VAD_RECENT_MS) closeGate(speechFrames >= CFG.MIN_SPEECH_FRAMES);
-        if (recordStartedAt && (Date.now() - recordStartedAt) > CFG.MAX_UTTER_MS) closeGate(true);
+      if (!lastVoiceTs) lastVoiceTs = now;
+
+      const inHotExpect =
+        (now < expectUntil) ||
+        ((now - lastTtsEndedAt) <= CFG.QUICK_AFTER_TTS_MS);
+
+      const minFrames = inHotExpect ? 1 : CFG.MIN_SPEECH_FRAMES;
+
+      // End of utterance if we've had > VAD_RECENT_MS below threshold
+      if (now - lastVoiceTs > CFG.VAD_RECENT_MS) {
+        closeGate(speechFrames >= minFrames);
+      }
+
+      // Hard stop long rambles
+      if (recordStartedAt && (now - recordStartedAt) > CFG.MAX_UTTER_MS) {
+        closeGate(true);
       }
     }
   };
+
   tick();
 }
 
@@ -174,7 +431,8 @@ function openGate() {
   if (Date.now() < hardMuteUntil) return;
   try {
     chunks = [];
-    mediaRec = new MediaRecorder(stream, { mimeType: pickMime() });
+    const mt = pickMime();
+    mediaRec = mt ? new MediaRecorder(stream, { mimeType: mt }) : new MediaRecorder(stream);
     mediaRec.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
     mediaRec.onstop = onRecordingStop;
     mediaRec.start(100);
@@ -189,6 +447,7 @@ function openGate() {
     setMicStatus('🎙️ Recorder error');
   }
 }
+
 function closeGate(looksSpeech=true){
   if (!recording) return;
   lastTakeSpeechy = !!looksSpeech;
@@ -198,13 +457,60 @@ function closeGate(looksSpeech=true){
   setMicStatus('⏳ Processing…');
   if (window.DEBUG_SR) console.debug('[sr] closeGate ⏹ looksSpeech=', looksSpeech);
 }
-function pickMime(){ const cand=['audio/webm;codecs=opus','audio/webm','audio/mp4;codecs=mp4a.40.2','audio/ogg']; for (const m of cand) if (MediaRecorder.isTypeSupported?.(m)) return m; return ''; }
+
+function pickMime(){
+  const cand = [
+    'audio/webm;codecs=opus',
+    'audio/webm',
+    'audio/mp4;codecs=mp4a.40.2',
+    'audio/mp4',
+    'audio/ogg;codecs=opus',
+    'audio/ogg'
+  ];
+  for (const m of cand) if (MediaRecorder.isTypeSupported?.(m)) return m;
+  return ''; // will trigger constructor without options
+}
 
 /* Recorder → /transcribe */
+function ensureLoop() {
+  // If analyser got torn down, rebuild the nodes
+  if (!analyser && stream && ctx) {
+    try {
+      source = ctx.createMediaStreamSource(stream);
+      analyser = ctx.createAnalyser();
+      analyser.fftSize = 1024;
+      analyser.smoothingTimeConstant = 0.8;
+      source.connect(analyser);
+    } catch {}
+  }
+  // If no RAF is running and we have an analyser, (re)start the loop
+  if (!raf && analyser) {
+    if (window.DEBUG_SR) console.debug('[sr] ensureLoop → start RAF');
+    loop();
+  }
+}
 async function onRecordingStop(){
+  // PRE-ASK RACE GUARD — if this utterance STARTED before the coach's latest prompt, ignore it
+if (recordStartedAt && lastCoachAt && recordStartedAt < lastCoachAt) {
+  chunks = [];
+  setStatus('🎤 Listening');
+  transcribing = false;
+  ensureLoop();
+  return;
+}
   if (Date.now() < hardMuteUntil) { chunks = []; setStatus('🎤 Listening'); return; }
   if (!chunks.length || !lastTakeSpeechy) { chunks = []; lastTakeSpeechy = true; setStatus('🎤 Listening'); return; }
-  if (recordStartedAt && (Date.now() - recordStartedAt) < MIN_UTTER_MS) { chunks = []; setStatus('🎤 Listening'); return; }
+
+  {
+    const nowTs = Date.now();
+    const inHotExpect =
+      (expectUntil && (nowTs < expectUntil)) ||
+      ((nowTs - lastTtsEndedAt) <= CFG.QUICK_AFTER_TTS_MS);
+    if (!inHotExpect && recordStartedAt && (nowTs - recordStartedAt) < MIN_UTTER_MS) {
+      chunks = []; setStatus('🎤 Listening'); return;
+    }
+  }
+
   if (!mediaRec || transcribing) { chunks = []; setStatus('🎤 Listening'); return; }
 
   const blob = new Blob(chunks, { type: chunks[0]?.type || 'audio/webm' });
@@ -212,16 +518,31 @@ async function onRecordingStop(){
   transcribing = true;
 
   try{
-    const st = getState();
-    const lang = (st.currentLang || st.profileLang || 'en-US');
-    const fd = new FormData(); fd.append('file', blob, 'speech.webm');
+    // What we intend to listen in right now
+    const sendTag   = listenLangOverride || activeLangTag();
+    const sendShort = SHORT_FROM_TAG(sendTag);
 
-    if (window.DEBUG_SR) console.debug('[sr] → /transcribe', { size: blob.size, lang });
-    const res  = await fetch(`/transcribe?lang=${encodeURIComponent(lang)}`, { method: 'POST', body: fd });
-    const data = await res.json().catch(()=>({}));
-    const text = (data?.text || '').trim();
-    const clean = stripEdgePunct(text);
-    if (window.DEBUG_SR) console.debug('[sr] ← /transcribe', { text });
+    // Build request
+    const fd = new FormData();
+    fd.append('file', blob, 'speech.webm');
+    fd.append('lang', sendShort);
+
+    if (window.DEBUG_SR) console.debug('[sr] → /transcribe', { size: blob.size, sendTag, sendShort });
+    const res  = await fetch(`/transcribe?lang=${encodeURIComponent(sendShort)}`, {
+      method: 'POST',
+      headers: { 'Accept-Language': sendTag },
+      body: fd
+    });
+
+    const data      = await res.json().catch(()=>({}));
+    const text      = (data?.text || '').trim();
+    const clean     = stripEdgePunct(text);
+    const usedShort = (data?.used_lang || '').toLowerCase();
+    const usedTag   = usedShort ? TAG_FROM_SHORT(usedShort) : sendTag;
+    if (window.DEBUG_SR) console.debug('[sr] ← /transcribe', { text, usedShort, usedTag });
+
+    // Effective language for this utterance
+    const L = usedTag;
 
     const inExpect      = expectUntil && (Date.now() < expectUntil);
     const sinceAsk      = Date.now() - (lastCoachAt || 0);
@@ -232,26 +553,73 @@ async function onRecordingStop(){
     if (Date.now() - lastCoachAt < CFG.ECHO_WINDOW_MS) {
       const coach = (lastCoachText || getState()?.lastCoach || '').toString().trim();
       if (coach && looksLikeEcho(text, coach)) {
-        setMicStatus('🛡️ Ignored (echo)'); if (window.DEBUG_SR) console.debug('[sr] reject: echo'); transcribing=false; return;
+        setMicStatus('🛡️ Ignored (echo)');
+        if (window.DEBUG_SR) console.debug('[sr] reject: echo');
+        transcribing=false; return;
       }
     }
 
-    // Fast path: quick answers (tight)
-    if (clean && isQuickAnswer(clean) && (inExpect || quickAfterAsk || quickAfterTTS)) {
-      const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;  
-      setMicStatus(`👂 Heard: “${preview}”`);
-      if (window.DEBUG_SR) console.debug('[sr] accept: quick-answer', { inExpect, quickAfterAsk, quickAfterTTS });
-      window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
+    const utterMs = recordStartedAt ? (Date.now() - recordStartedAt) : 0;
+
+// Post-TTS: allow long answers; only block super-short junk
+const sinceTTS = Date.now() - lastTtsEndedAt;
+if (sinceTTS >= 0 && sinceTTS <= CFG.COOLDOWN_TTS + 600) {
+  const isQuick = isQuickAnswer(clean, L);
+  const longEnough = utterMs >= 480;
+  if (!isQuick && !longEnough) {
+    if (window.DEBUG_SR) console.debug('[sr] reject: post-TTS short fragment', { utterMs });
+    setMicStatus('🎤 Listening');
+    transcribing = false;
+    ensureLoop();
+    return;                 // ✅ just ignore — no speech:final here
+  }
+}
+
+    // Hard language-script gate (before any acceptance)
+    if (clean && !langScriptOK(clean, L)) {
+      if (window.DEBUG_SR) console.debug('[sr] reject: lang-mismatch', {clean, L});
+      setMicStatus(`🛡️ Ignored (lang mismatch) [${L}]`);
       transcribing=false; return;
     }
 
+    // QUICK path
+    // Consider a 1–4 letter Latin token “quick” when we’re expecting (for phonics, “dog”, etc.)
+const quickish = isQuickAnswer(clean, L) || (inExpect && /^[a-z]{1,4}\.?$/i.test(clean));
+if (clean && quickish && (inExpect || quickAfterAsk)) {  
+      const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
+      const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
+      setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
+      window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
+      window.dispatchEvent(new CustomEvent('expecting:stop')); // 🔒 prevents echo cascades
+      // Adapt next turn
+      if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
+      else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
+      transcribing=false; return;
+    }
+
+// Hard min for non-quick answers (so tiny blips don’t pass)
+const tooShort = utterMs < (inExpect ? 180 : 300);
+if (tooShort && !isQuickAnswer(clean, L)) {
+  if (window.DEBUG_SR) console.debug('[sr] reject: too-short non-quick', { utterMs, clean, inExpect });
+  setMicStatus('🎤 Listening'); transcribing=false; return;
+}
+
+    // Right before the standard guards, add:
+// Only treat tiny Latin words as echo when we are *not* expecting an answer
+if (!inExpect && !quickAfterAsk &&
+    ['en','es','vi'].includes(SHORT_FROM_TAG(L)) &&
+    /^[a-z]{2,5}\.?$/i.test(clean) &&
+    !isQuickAnswer(clean, L)) {
+  if (window.DEBUG_SR) console.debug('[sr] reject: short latin word (likely echo)', clean);
+  setMicStatus('🎤 Listening'); transcribing=false; return;
+}
+
     // Standard guards
     if (!clean || looksLikeNoiseText(clean)) { setMicStatus('🎤 Listening'); if (window.DEBUG_SR) console.debug('[sr] reject: noise/empty'); transcribing=false; return; }
-    if (!passesLangGuard(clean))            { setMicStatus('🎤 Listening'); if (window.DEBUG_SR) console.debug('[sr] reject: lang-guard'); transcribing=false; return; }
 
-    // Expecting gate for longer utterances (allow if quick-after-TTS)
-    if (!(inExpect || quickAfterTTS)) {
-      if (!(quickAfterAsk && isQuickAnswer(clean))) {
+    // Expecting gate for longer utterances
+    if (!inExpect) {
+      if (!(quickAfterAsk && isQuickAnswer(clean, L))) {
         const sample = text.length > 40 ? (text.slice(0,37)+'…') : text;
         setMicStatus(`🛡️ Ignored (not expecting): “${sample}”`);
         if (window.DEBUG_SR) console.debug('[sr] reject: not-expecting', { inExpect, quickAfterAsk, quickAfterTTS });
@@ -259,11 +627,18 @@ async function onRecordingStop(){
       }
     }
 
-    // OK → dispatch
-    const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
-    setMicStatus(`👂 Heard: “${preview}”`);
-    if (window.DEBUG_SR) console.debug('[sr] accept: normal', { inExpect, quickAfterAsk, quickAfterTTS });
-    window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
+// NORMAL accept
+const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
+const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
+setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
+if (window.DEBUG_SR) console.debug('[sr] accept: normal', { inExpect, quickAfterAsk, quickAfterTTS });
+window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
+window.dispatchEvent(new CustomEvent('expecting:stop')); // prevent echo cascades
+// Adapt next turn
+if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
+else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
+
+return; // <-- add this
   }catch(err){
     console.warn('[sr] transcribe error', err);
     setStatus('⚠️ Speech-to-text offline — check server');

@@ -18,7 +18,7 @@ function boot() {
   try {
     if (UI.els.ttsAudio) {
       UI.els.ttsAudio.muted = false;
-      UI.els.ttsAudio.volume = 1.0;
+      UI.els.ttsAudio.volume = 0.85;
       UI.els.ttsAudio.preload = 'auto';
       UI.els.ttsAudio.setAttribute('playsinline','');
     }

@@ -20,6 +20,12 @@ logging.basicConfig(
 )
 log = logging.getLogger("sunny")
 
+# add right after imports
+try:
+    from dotenv import load_dotenv; load_dotenv()
+except Exception:
+    pass
+
 # ---------- Environment / Model names ----------
 PRIMARY_MODEL     = os.getenv("PRIMARY_MODEL", "gpt-4o")
 FALLBACK_MODEL    = os.getenv("FALLBACK_MODEL", "gpt-4o-mini")
@@ -829,59 +835,89 @@ async def tts(payload: Dict[str, Any]):
             headers={"Cache-Control": "no-store", "X-Model-Used": "error", "X-Voice-Used": "none"},
         )
 
+
+# ---------- /transcribe ----------
+def _short(code: str) -> str:
+    return (code or "en").split("-")[0].lower()
+
+def _guess_short_lang(s: str) -> str:
+    # quick unicode-script heuristics for display and gating
+    if not s: return ""
+    # Hangul
+    if re.search(r"[\uAC00-\uD7A3]", s): return "ko"
+    # Hiragana / Katakana
+    if re.search(r"[\u3040-\u309F\u30A0-\u30FF]", s): return "ja"
+    # CJK Unified
+    if re.search(r"[\u4E00-\u9FFF]", s): return "zh"
+    # Spanish-ish punctuation & accents (very rough)
+    if re.search(r"[¡¿ñáéíóúÁÉÍÓÚ]", s): return "es"
+    # Vietnamese diacritics (very rough)
+    if re.search(r"[ăâđêôơưĂÂĐÊÔƠƯ]", s): return "vi"
+    # default Latin → en
+    if re.search(r"[A-Za-z]", s): return "en"
+    return ""
+
 # ---------- /transcribe ----------
 @app.post("/transcribe")
-async def transcribe(file: UploadFile = File(...), lang: Optional[str] = None):
-    """
-    Transcribe mic audio. We honor ?lang=en-US (or similar) from the client
-    and pass it to the model so it *does not* auto-detect.
-    If the result is empty, we retry ONCE with auto-detect to be forgiving.
-    """
-    prefer = (lang or "en-US").split("-")[0].lower()
+async def transcribe(request: Request, file: UploadFile = File(...), lang: Optional[str] = None):
+    def _short(code: str) -> str:
+        return (code or "en").split("-")[0].lower()
+
+    prefer_short = _short(lang or request.query_params.get("lang") or request.headers.get("accept-language") or "en")
     ctype  = (file.content_type or "audio/webm").lower()
     name   = getattr(file, "filename", "audio.webm") or "audio.webm"
-    log.info("/transcribe lang=%s ctype=%s name=%s", prefer, ctype, name)
+    log.info("/transcribe prefer=%s ctype=%s name=%s", prefer_short, ctype, name)
 
     if not client:
-        return {"ok": True, "text": "", "lang": prefer, "model_used": "dev"}
+        return {"ok": True, "text": "", "lang": prefer_short, "used_lang": prefer_short, "model_used": "dev"}
 
     try:
         data = await file.read()
-        size = len(data or b"")
-        log.info("/transcribe bytes=%d", size)
+        log.info("/transcribe bytes=%d", len(data or b""))
         buf = io.BytesIO(data)
+        try: buf.name = name
+        except Exception: pass
 
-        # First pass: force language (best UX when we know the user's profile language)
-        try:
-            result = client.audio.transcriptions.create(
-                model=TRANSCRIBE_MODEL,
-                file=(name, buf, ctype),
-                language=prefer,
-            )
-            txt = (result.text or "").strip()
-        except Exception as e:
-            log.exception("/transcribe first pass failed: %s", e)
-            txt = ""
+        def guess_lang(s: str) -> str:
+            if not s: return ""
+            if re.search(r"[\uAC00-\uD7A3]", s): return "ko"                       # Hangul
+            if re.search(r"[\u3040-\u309F\u30A0-\u30FF]", s): return "ja"           # Hiragana/Katakana
+            if re.search(r"[\u4E00-\u9FFF]", s): return "zh"                        # CJK
+            if re.search(r"[đăâêôơưáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệóòỏõọốồổỗộúùủũụứừửữựíìỉĩịýỳỷỹỵ]", s, flags=re.I):
+                return "vi"                                                         # Vietnamese
+            if re.search(r"[ñáéíóúü¡¿]", s, flags=re.I): return "es"                # Spanish
+            if re.search(r"[A-Za-z]", s): return "en"                                # default Latin
+            return prefer_short
 
-        # Fallback once with auto-detect if the forced-language pass produced nothing
+        def call_stt(force_lang: Optional[str]) -> tuple[str, str]:
+            """Return (text, language_from_api_or_empty). No verbose_json → no 400s."""
+            buf.seek(0)
+            kw = {"model": TRANSCRIBE_MODEL, "file": buf}
+            if force_lang:
+                kw["language"] = force_lang  # 'en','vi','es','ja','ko','zh'
+            r = client.audio.transcriptions.create(**kw)
+            txt = (getattr(r, "text", "") or "").strip()
+            # Some models may attach a .language, most don't. We'll guess if absent.
+            lang_found = (getattr(r, "language", "") or "").lower()
+            return txt, lang_found
+
+        # Pass 1: preferred language
+        txt, lang_found = call_stt(prefer_short)
+        used_short = (lang_found or guess_lang(txt) or prefer_short)
+
+        # Pass 2: auto-detect if empty
         if not txt:
-            try:
-                buf.seek(0)
-                result2 = client.audio.transcriptions.create(
-                    model=TRANSCRIBE_MODEL,
-                    file=(name, buf, ctype),
-                    # no language -> auto-detect
-                )
-                txt = (result2.text or "").strip()
-                log.info("/transcribe fallback(auto) len=%d", len(txt))
-            except Exception as e:
-                log.exception("/transcribe fallback failed: %s", e)
-                txt = ""
+            txt2, lang_found2 = call_stt(None)
+            if txt2:
+                txt = txt2
+                used_short = (lang_found2 or guess_lang(txt2) or prefer_short)
+                log.info("/transcribe fallback(auto) len=%d used=%s", len(txt), used_short)
 
-        return {"ok": True, "text": txt, "lang": prefer, "model_used": TRANSCRIBE_MODEL}
+        return {"ok": True, "text": txt, "lang": prefer_short, "used_lang": used_short, "model_used": TRANSCRIBE_MODEL}
+
     except Exception as e:
         log.exception("/transcribe failed outer: %s", e)
-        return {"ok": False, "text": "", "lang": prefer, "model_used": TRANSCRIBE_MODEL}
+        return {"ok": False, "text": "", "lang": prefer_short, "used_lang": prefer_short, "model_used": TRANSCRIBE_MODEL}
 
 # ---------- /health ----------
 @app.get("/health")
