@@ -1,4 +1,4 @@
-// /static/modules/sr.js — tighten quick-answer; keep grace window; clearer reasons (v84)
+// /static/modules/sr.js — tighten quick-answer; keep grace window; clearer reasons (v105)
 import { getState } from 'state';
 import { toast, setStatus } from 'ui';
 
@@ -8,13 +8,12 @@ const CFG = {
   VAD_RECENT_MS     : 420,
   ECHO_WINDOW_MS    : 16000,
   COOLDOWN_TTS      : 650,
-  OPEN_HOT_FRAMES   : 1,
-  MIN_SPEECH_FRAMES : 2,
+  OPEN_HOT_FRAMES   : 2,   // was 1 → require 2 hot frames to open
+  MIN_SPEECH_FRAMES : 3,   // was 2 → require a touch more speech
   MAX_UTTER_MS      : 6000,
   QUICK_AFTER_TTS_MS: 1500,
+  COOLDOWN_AFTER_ACCEPT_MS: 900,  // new: brief hard mute after accept
 };
-
-
 
 // Map profile_language → STT / Web Speech language tags
 const LANG_MAP = {
@@ -131,13 +130,13 @@ function emitFinalSafely(text) {
   } catch (e) {
     console.warn('[sr] emitFinalSafely failed', e);
   }
-  // Slight delay so the controller can accept, then we relax the expect window
-  try { setTimeout(() => window.dispatchEvent(new CustomEvent('expecting:stop')), 300); } catch {}
 }
 function acceptNow(clean, why){
   if (window.DEBUG_SR) console.debug('[sr] accept →', {why, text: clean});
   try { emitFinalSafely(clean); } catch (e) { console.warn('[sr] acceptNow emit failed', e); }
   setMicStatus('Heard you.');
+  // NEW: brief cool-down to prevent grabbing a second blip before TTS starts
+  hardMuteUntil = Math.max(hardMuteUntil, Date.now() + CFG.COOLDOWN_AFTER_ACCEPT_MS), vadFreezeUntil = Date.now() + 350;
   transcribing = false;
 }
 // Optional pretty label if you ever want it elsewhere
@@ -258,8 +257,18 @@ window.addEventListener('expecting:start', () => {
   }
 });
 function maybeAcceptOrBuffer(text, why){
-  // Old buffering/expect-window logic removed — we ALWAYS accept.
-  acceptNow(text, why || 'always');
+  const now = Date.now();
+  const inWin = expectUntil && (now < expectUntil);
+  if (inWin) {            // only accept if we’re actually expecting
+    acceptNow(text, why || 'expecting');
+    return;
+  }
+  // otherwise, buffer briefly and do NOT emit speech:final
+  __pendingUtter = String(text || '');
+  __pendingUntil = now + 1000;          // small grace in case a window opens
+  setMicStatus('🎤 Listening');
+  transcribing = false;
+  ensureLoop();
 }
 window.addEventListener('coach:utterance', (e) => {
   lastCoachText = (e?.detail || '').toString();
@@ -350,6 +359,21 @@ window.addEventListener('expecting:start', async (e) => {
 window.addEventListener('expecting:stop', () => {
   expectUntil = 0;
   if (AUTO_MIC) setTimeout(() => { if (!recording) stop(); }, 1200);
+});
+let __lastQuickSig = '', __lastQuickAt = 0;
+
+window.addEventListener('ctrl:turn:begin', (e) => {
+  __lastQuickSig = '';
+  __lastQuickAt  = 0;
+  // so onRecordingStop can drop utterances that started before the *current* turn
+  lastTurnBeginAt = Number(e?.detail?.ts || Date.now());
+});
+
+window.addEventListener('sr:hold', (e) => {
+  const ms = Math.max(0, Number(e?.detail?.ms || 600));
+  hardMuteUntil = Math.max(hardMuteUntil, Date.now() + ms);
+  // If we were mid-recording, stop and drop that snippet.
+  if (recording) { try { mediaRec?.stop(); } catch {} }
 });
 
 /* public API */
@@ -475,7 +499,7 @@ function loop(){
         (now < expectUntil) ||
         ((now - lastTtsEndedAt) <= CFG.QUICK_AFTER_TTS_MS);
 
-      const minFrames = inHotExpect ? 1 : CFG.MIN_SPEECH_FRAMES;
+      const minFrames = inHotExpect ? 2 : CFG.MIN_SPEECH_FRAMES;
 
       // End of utterance if we've had > VAD_RECENT_MS below threshold
       if (now - lastVoiceTs > CFG.VAD_RECENT_MS) {
@@ -497,6 +521,7 @@ function openGate() {
   if (recording || !stream) return;
   if (Date.now() < hardMuteUntil) return;
   try {
+    __emitted = false; 
     chunks = [];
     const mt = pickMime();
     mediaRec = mt ? new MediaRecorder(stream, { mimeType: mt }) : new MediaRecorder(stream);
@@ -556,9 +581,22 @@ function ensureLoop() {
     loop();
   }
 }
+
+// … after we set: const text = (data?.text || '').trim(); const clean = stripEdgePunct(text); …
+let __emitted = false;
+let lastTurnBeginAt = 0;
+function emitOnce(t, why='normal') {
+  if (__emitted) return;
+  __emitted = true;
+  if (window.DEBUG_SR) console.debug('[sr] accept:', why);
+  emitFinalSafely(t);         // single canonical emit to controller
+}
+
 async function onRecordingStop(){
   // PRE-ASK RACE GUARD — if this utterance STARTED before the coach's latest prompt, ignore it
-if (recordStartedAt && lastCoachAt && recordStartedAt < lastCoachAt) {
+  // Drop anything that started before the *current* turn (even if the coach hasn't spoken yet)
+if (recordStartedAt && (lastCoachAt || lastTurnBeginAt) &&
+    recordStartedAt < (lastCoachAt || lastTurnBeginAt)) {
   chunks = [];
   setStatus('🎤 Listening');
   transcribing = false;
@@ -604,7 +642,7 @@ if (recordStartedAt && lastCoachAt && recordStartedAt < lastCoachAt) {
     const data      = await res.json().catch(()=>({}));
     const text      = (data?.text || '').trim();
     const clean     = stripEdgePunct(text);
-    const usedShort = (data?.used_lang || '').toLowerCase();
+    const usedShort = (data?.used_lang || data?.usedShort || data?.lang || '').toLowerCase();
     const usedTag   = usedShort ? TAG_FROM_SHORT(usedShort) : sendTag;
     if (window.DEBUG_SR) console.debug('[sr] ← /transcribe', { text, usedShort, usedTag });
 
@@ -658,24 +696,36 @@ if (clean && !langScriptOK(clean, L)) {
   maybeAcceptOrBuffer(clean, 'lang-mismatch-soft'); return;
 }
 
-    // QUICK path
-    // Consider a 1–4 letter Latin token “quick” when we’re expecting (for phonics, “dog”, etc.)
-const quickish = isQuickAnswer(clean, L) || (inExpect && /^[a-z]{1,4}\.?$/i.test(clean));
-if (clean && quickish && (inExpect || quickAfterAsk)) {  
-      const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
-      const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
-      setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
-      window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
-      //window.dispatchEvent(new CustomEvent('expecting:stop')); // 🔒 prevents echo cascades
-      setTimeout(() => window.dispatchEvent(new CustomEvent('expecting:stop')), 300);
-      // Adapt next turn
-      if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
-      else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
-      transcribing=false; return;
-    }
+// QUICK path
+const quickish = isQuickAnswer(clean, L);
+if (clean && quickish && (inExpect || quickAfterAsk)) {
+  const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
+  const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
+  setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
+  // --- new: drop duplicate quick blips within ~1.2s ---
+const qsig = clean.toLowerCase();
+if (qsig && qsig === __lastQuickSig && (Date.now() - __lastQuickAt) < 1200) {
+  if (window.DEBUG_SR) console.debug('[sr] drop dup quick emit:', qsig);
+} else {
+  emitFinalSafely(text);
+  __lastQuickSig = qsig; __lastQuickAt = Date.now();
+}
+  // tiny cool-down so we don't capture an extra blip before TTS starts
+  hardMuteUntil = Math.max(hardMuteUntil, Date.now() + CFG.COOLDOWN_AFTER_ACCEPT_MS);
+  vadFreezeUntil = Date.now() + 350;
+// Adapt next turn language only if NOT hard-locked
+if (!HARD_LOCK_LANG) {
+  if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
+  else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
+} else {
+  // Keep SR pinned to profile language
+  if (listenLangOverride) listenLangOverride = null;
+}
+  transcribing=false; return;
+}
 
 // Hard min for non-quick answers (so tiny blips don’t pass)
-const tooShort = utterMs < (inExpect ? 180 : 300);
+const tooShort = utterMs < (inExpect ? 320 : 420);
 if (tooShort && !isQuickAnswer(clean, L)) {
   if (window.DEBUG_SR) console.debug('[sr] reject: too-short non-quick', { utterMs, clean, inExpect });
   setMicStatus('🎤 Listening'); transcribing=false; return;
@@ -694,15 +744,6 @@ if (
   transcribing = false;
   return;
 }
-// otherwise, never drop short tokens — pass them to the controller
-// Only fast-accept ultra-short tokens if we’re in/near an answer window
-// Only fast-accept ultra-short tokens when we’re in/near an answer window
-const ultraShort = clean.length <= 8 || /^\d{1,6}$/.test(clean);
-if (ultraShort && (inExpect || quickAfterAsk || quickAfterTTS)) {
-  maybeAcceptOrBuffer(clean, 'short-token');
-  return;
-}
-// else fall through to normal guards
 
     // Standard guards
     if (!clean || looksLikeNoiseText(clean)) { setMicStatus('🎤 Listening'); if (window.DEBUG_SR) console.debug('[sr] reject: noise/empty'); transcribing=false; return; }
@@ -713,21 +754,24 @@ if (ultraShort && (inExpect || quickAfterAsk || quickAfterTTS)) {
         const sample = text.length > 40 ? (text.slice(0,37)+'…') : text;
         setMicStatus(`🛡️ Ignored (not expecting): “${sample}”`);
         maybeAcceptOrBuffer(clean, 'not-expecting-allowed'); return;
-        transcribing=false; return;
       }
     }
-
 // NORMAL accept
 const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
 const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
 setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
 if (window.DEBUG_SR) console.debug('[sr] accept: normal', { inExpect, quickAfterAsk, quickAfterTTS });
-window.dispatchEvent(new CustomEvent('speech:final', { detail: text }));
-setTimeout(() => window.dispatchEvent(new CustomEvent('expecting:stop')), 300);
+emitOnce(text, 'normal');
 updateVoiceProfile(centroidNow); // learn your voice from accepted speech
-// Adapt next turn
-if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
-else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
+
+// Adapt next turn language only if NOT hard-locked
+if (!HARD_LOCK_LANG) {
+  if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
+  else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
+} else if (listenLangOverride) {
+  // keep SR pinned to profile language
+  listenLangOverride = null;
+}
 
 return; // <-- add this
   }catch(err){

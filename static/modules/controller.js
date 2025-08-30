@@ -1,4 +1,4 @@
-// /static/modules/controller.js  (v84 — idempotent wiring + duplicate in-flight guard)
+// /static/modules/controller.js  (v105 — idempotent wiring + duplicate in-flight guard)
 import { getState, set, pushHistory, getFirstName } from 'state';
 import * as API from 'api';
 import * as TTS from 'tts';
@@ -23,19 +23,74 @@ const DEDUPE_MS = 5000;
 let pendingQ = null;      // { kind:'add'|'sub'|'phonics', a,b, letter, answer }
 let hintTimer = 0;
 
+
 /* single speech:final listener + dedupe identical queued turns */
 let __speechAbort;  // AbortController for the listener
 // --- number-word support (en-US 0..20) ---
 
+// --- Board-first render switch ---
+const PRERENDER_BOARD = true; // flip to false to revert to old behavior
 
+function shouldPrerenderBoard(replyText, boardJson) {
+  // Keep it simple for now: if a board payload exists, pre-render it.
+  return PRERENDER_BOARD && !!boardJson;
+}
 function parseQuestion(txt){
   const s = String(txt||'').toLowerCase();
-  let m = s.match(/what\s+is\s+(\d+)\s*(?:\+|plus)\s*(\d+)/);
-  if (m) return { kind:'add', a: Number(m[1]), b: Number(m[2]), answer: Number(m[1])+Number(m[2]) };
-  m = s.match(/what\s+is\s+(\d+)\s*(?:-|minus)\s*(\d+)/);
-  if (m) return { kind:'sub', a: Number(m[1]), b: Number(m[2]), answer: Number(m[1])-Number(m[2]) };
-  m = s.match(/what\s+sound\s+does\s+the\s+letter\s+["']?([a-z])["']?\s+make/);
+
+  // math (plus/minus) — handle "... equals" too
+  let m = s.match(/what\s+is\s+(\d+)\s*(?:\+|plus)\s*(\d+)(?:\s*(?:=|equals))?/);
+  if (m) return { kind:'add', a:Number(m[1]), b:Number(m[2]), answer:Number(m[1])+Number(m[2]) };
+
+  m = s.match(/what\s+is\s+(\d+)\s*(?:-|minus)\s*(\d+)(?:\s*(?:=|equals))?/);
+  if (m) return { kind:'sub', a:Number(m[1]), b:Number(m[2]), answer:Number(m[1])-Number(m[2]) };
+
+  // phonics (“what sound (does)? the letter b (make|makes|say)”)
+  m = s.match(/what\s+sound(?:\s+does)?\s+(?:the\s+)?letter\s+["']?([a-z])["']?(?:\s+make|\s+makes|\s+say)\b/);
   if (m) return { kind:'phonics', letter: m[1].toUpperCase() };
+
+  // number after N
+  m = s.match(/what\s+(?:number\s+)?comes\s+after\s+(\d+)/);
+  if (m) return { kind:'afterNum', n:Number(m[1]), answer:Number(m[1])+1 };
+
+  // next letter
+  m = s.match(/what\s+letter\s+comes\s+after\s+["']?([a-z])["']?/);
+  if (m) {
+    const L = m[1].toLowerCase();
+    const next = String.fromCharCode(((L.charCodeAt(0)-97+1)%26)+97);
+    return { kind:'afterLetter', letter:L.toUpperCase(), answer: next.toUpperCase() };
+  }
+
+  // opposite of "big"
+  m = s.match(/opposite\s+of\s+["']?([a-z]+)["']?/);
+  if (m) return { kind:'opposite', word:m[1].toLowerCase() };
+
+  // color mix: mix red and blue
+  m = s.match(/what\s+color\s+do\s+you\s+get\s+when\s+you\s+mix\s+([a-z]+)\s+and\s+([a-z]+)/);
+  if (m) return { kind:'mixColor', a:m[1].toLowerCase(), b:m[2].toLowerCase() };
+
+  // how many fingers on one hand
+  if (/how\s+many\s+fingers?.*one\s+hand/.test(s)) return { kind:'fingers', answer:5 };
+
+  // man's best friend
+  if (/man'?s\s+best\s+friend/.test(s)) return { kind:'bestFriend', answer:'dog' };
+
+  // simple alternating pattern: “what comes next in this pattern: circle, square, circle, square, ...?”
+  m = s.match(/what\s+comes\s+next.*?:\s*([a-z\s,]+)\??/);
+  if (m) {
+    const toks = m[1].split(',').map(t=>normalizeEdgePunct(t)).filter(Boolean);
+    if (toks.length >= 3) {
+      const n=toks.length;
+      // Detect ABAB… (or ABA…)
+      if (n>=4 && toks[n-4]===toks[n-2] && toks[n-3]===toks[n-1] && toks[n-2]!==toks[n-1]) {
+        return { kind:'pattern', next:toks[n-2] }; // A,B,A,B → next A
+      }
+      if (toks[n-3]===toks[n-1] && toks[n-2]!==toks[n-1]) {
+        return { kind:'pattern', next:toks[n-2] }; // A,B,A → next B
+      }
+    }
+  }
+
   return null;
 }
 
@@ -78,6 +133,80 @@ function makeHintBoard(meta){
         { type:'text', md:`${L} usually says **/b/** like in **ball**, **bat**, **bug**.` },
         { type:'quiz', id:'phon:1', question:`Which word starts with ${L}?`,
           options:[`${L}all`, 'cat', 'sun'], tip:`Listen for the first sound.` }
+      ]
+    };
+  }
+    if (meta.kind==='afterNum') {
+    return {
+      title: 'Counting on',
+      blocks: [
+        { type:'steps', items:[`Start at ${meta.n}.`,`Count one more.`,`That makes **${meta.answer}**.`]},
+        { type:'quiz', id:'after:1', question:`What number comes after ${meta.n}?`,
+          options:[meta.n, meta.answer, meta.answer+1], tip:'Add 1.' }
+      ]
+    };
+  }
+
+  if (meta.kind==='afterLetter') {
+    return {
+      title: `Alphabet order`,
+      blocks: [
+        { type:'text', md:`After **${meta.letter}** comes **${meta.answer}**.` },
+        { type:'quiz', id:'alpha:1', question:`What letter comes after ${meta.letter}?`,
+          options:[meta.answer, meta.letter, 'Z'] }
+      ]
+    };
+  }
+
+  if (meta.kind==='opposite') {
+    return {
+      title: 'Opposites',
+      blocks: [
+        { type:'text', md:`The opposite of **${meta.word}** is a word with the opposite meaning.` },
+        { type:'quiz', id:'opp:1', question:`What is the opposite of "${meta.word}"?`,
+          options:[...(OPPOSITES[meta.word]||[]).slice(0,1),'—','—'], tip:'Think of reverse meaning.' }
+      ]
+    };
+  }
+
+  if (meta.kind==='mixColor') {
+    const ans = mixColor(meta.a, meta.b) || '—';
+    return {
+      title: 'Mixing colors',
+      blocks: [
+        { type:'steps', items:[`Mix **${meta.a}** + **${meta.b}**.`,`You get **${ans}**.`]},
+        { type:'quiz', id:'mix:1', question:`What color is ${meta.a} + ${meta.b}?`,
+          options:[ans, meta.a, meta.b] }
+      ]
+    };
+  }
+
+  if (meta.kind==='fingers') {
+    return {
+      title: 'Counting fingers',
+      blocks: [
+        { type:'text', md:`Most people have **5** fingers on one hand.` },
+        { type:'quiz', id:'f:1', question:`How many fingers on one hand?`, options:[4,5,6] }
+      ]
+    };
+  }
+
+  if (meta.kind==='bestFriend') {
+    return {
+      title: 'Fun fact',
+      blocks: [
+        { type:'text', md:`"Man's best friend" usually means a **dog**.` },
+        { type:'quiz', id:'bf:1', question:`"Man's best friend" is a…`, options:['dog','cat','fish'] }
+      ]
+    };
+  }
+
+  if (meta.kind==='pattern' && meta.next) {
+    return {
+      title: 'Find the pattern',
+      blocks: [
+        { type:'text', md:`Look for repeating order. In an **A, B, A, B** pattern, after **B** comes **A**.` },
+        { type:'quiz', id:'pat:1', question:`What comes next?`, options:[meta.next,'—','—'] }
       ]
     };
   }
@@ -291,43 +420,161 @@ window.addEventListener('speech:final', clearHintTimer);
     ten:10, eleven:11, twelve:12, thirteen:13, fourteen:14, fifteen:15,
     sixteen:16, seventeen:17, eighteen:18, nineteen:19, twenty:20
   };
-  function parseNumberLike(s){
-    const asDigits = parseInt(String(s).replace(/[^\d-]/g,''), 10);
-    if (Number.isFinite(asDigits)) return asDigits;
-    const w = String(s||'').toLowerCase().trim();
-    return (w in EN_NUM_WORDS) ? EN_NUM_WORDS[w] : NaN;
-  }
-  function judgeAnswer(meta, rawText){
-    const s = normalizeEdgePunct(rawText);
-    if (!meta) return { verdict: 'ambiguous', user: s };
 
-    if (meta.kind === 'phonics'){
-      // "/m/", "m", "mmm", "ma", short words starting with the letter
-      if (/^\/?[a-z]\/?$/i.test(s)) {
-        const letter = s.replace(/\//g,'').toLowerCase();
-        return { verdict: letter === String(meta.letter||'').toLowerCase() ? 'correct' : 'incorrect', user: s };
-      }
-      if (new RegExp(`^${String(meta.letter||'').toLowerCase()}[a-z]{0,4}$`).test(s)) {
-        return { verdict: 'correct', user: s };
-      }
-      if (/^(buh|mmm+|shh+|uhh+|bah|mah)$/i.test(s)) {
-        // conservative accept for common kid phonics
-        const L = String(meta.letter||'').toLowerCase();
-        if ((s.startsWith('m') || s==='mmm' || s==='mah') && L==='m') return { verdict:'correct', user:s };
-        if (s==='buh' && L==='b') return { verdict:'correct', user:s };
-      }
-      return { verdict: 'ambiguous', user: s };
+const OPPOSITES = {
+  big:['small','little','tiny'],
+  small:['big','large'],
+  up:['down'], down:['up'],
+  hot:['cold'], cold:['hot'],
+  day:['night'], night:['day'],
+  left:['right'], right:['left'],
+  open:['closed','shut'], closed:['open'],
+  yes:['no'], no:['yes'],
+  fast:['slow'], slow:['fast'],
+  happy:['sad'], sad:['happy'],
+};
+
+function isOpposite(word, ans){
+  const w = String(word||'').toLowerCase();
+  const a = normalizeEdgePunct(ans);
+  const list = OPPOSITES[w] || [];
+  return list.includes(a);
+}
+
+const MIX = {
+  'red+blue':'purple','blue+red':'purple',
+  'red+yellow':'orange','yellow+red':'orange',
+  'blue+yellow':'green','yellow+blue':'green',
+  'white+black':'gray','black+white':'gray','black+grey':'gray','white+grey':'gray'
+};
+
+function mixColor(a,b){
+  return MIX[`${a}+${b}`] || MIX[`${b}+${a}`] || '';
+}
+function _lettersOnly(s){ return String(s||'').replace(/[^a-z]/gi,''); }
+
+function _tokenLen(s){
+  const str = String(s||'');
+  const letters = (str.match(/[a-z]/gi)||[]).length;
+  const digits  = (str.match(/\d/g)||[]).length;
+  return letters + digits;
+}
+// Non-empty but extremely short, and NOT a pure number (so “5” still ok)
+function _isVeryShortNonNumeric(s){
+  const t = String(s||'').trim();
+  if (!t) return true;
+  if (/^\d+$/.test(t)) return false;       // allow 1–2 digit numbers
+  return _tokenLen(t) <= 2;                // block things like “Ba”, “Sa”, “Na”
+}
+
+function parseNumberLike(s){
+  const asDigits = parseInt(String(s).replace(/[^\d-]/g,''), 10);
+  if (Number.isFinite(asDigits)) return asDigits;
+  const w = String(s||'').toLowerCase().trim();
+  return (w in EN_NUM_WORDS) ? EN_NUM_WORDS[w] : NaN;
+}
+
+function judgeAnswer(meta, rawText){
+  const s0 = String(rawText ?? '').trim();
+  const s  = normalizeEdgePunct(s0);
+  if (!meta) return { verdict: 'ambiguous', user: s };
+
+  // ——— helpers (scoped) ———
+  const lettersOnly = (x) => String(x||'').replace(/[^a-z]/gi,'');
+  const isVeryShortNonNumeric = (x) => {
+    const t = String(x||'').trim();
+    if (!t) return true;
+    if (/^\d+$/.test(t)) return false; // keep "5", "12" valid
+    const len = (t.match(/[a-z0-9]/gi)||[]).length;
+    return len <= 2; // "Ba", "Sa", "Na" → ambiguous
+  };
+
+  // ——— specific judges ———
+  if (meta.kind === 'afterNum') {
+    const n = parseNumberLike(s);
+    if (!Number.isFinite(n)) return { verdict:'ambiguous', user:s };
+    return { verdict: n === meta.answer ? 'correct' : 'incorrect', user:s, numeric:n };
+  }
+
+  if (meta.kind === 'afterLetter') {
+    const first = (s.replace(/[^a-z]/gi,'').charAt(0) || '').toUpperCase();
+    if (!first) return { verdict:'ambiguous', user:s };
+    return { verdict: first === meta.answer ? 'correct' : 'incorrect', user:s };
+  }
+
+  if (meta.kind === 'opposite') {
+    if (!s) return { verdict:'ambiguous', user:s };
+    return { verdict: isOpposite(meta.word, s) ? 'correct' : 'incorrect', user:s };
+  }
+
+  if (meta.kind === 'mixColor') {
+    const ans = mixColor(meta.a, meta.b);
+    const norm = (w)=> String(w||'').replace(/\W+/g,'').toLowerCase();
+    const syn  = { purple:['violet'], gray:['grey','gray'], green:[], orange:[], blue:[], red:[], yellow:[] };
+    const ok = ans ? (norm(s)===norm(ans) || (syn[ans]||[]).some(x=>norm(s)===norm(x))) : false;
+    return { verdict: ok ? 'correct' : 'incorrect', user:s };
+  }
+
+  if (meta.kind === 'fingers') {
+    const n = parseNumberLike(s);
+    return { verdict: n===5 ? 'correct' : (!Number.isFinite(n) ? 'ambiguous' : 'incorrect'), user:s, numeric:n };
+  }
+
+  if (meta.kind === 'bestFriend') {
+    const ok = /\bdog(s)?\b/i.test(s);
+    return { verdict: ok ? 'correct' : 'incorrect', user:s };
+  }
+
+  if (meta.kind === 'pattern' && meta.next) {
+    return { verdict: normalizeEdgePunct(s) === normalizeEdgePunct(meta.next) ? 'correct' : 'incorrect', user:s };
+  }
+
+  if (meta.kind === 'add' || meta.kind === 'sub'){
+    const n = parseNumberLike(s);
+    if (!Number.isFinite(n)) return { verdict: 'ambiguous', user: s };
+    return { verdict: n === meta.answer ? 'correct' : 'incorrect', user: s, numeric: n };
+  }
+
+  // —— PHONICS (letter sound) ——
+  if (meta.kind === 'phonics') {
+    const L = String(meta.letter || '').toLowerCase();
+    const singleToken = !/\s/.test(s0);
+    const sl = lettersOnly(s).toLowerCase();
+
+    // Guard: short non-numeric blips ("Ba","Sa") → clarify
+    if (isVeryShortNonNumeric(s)) {
+      return { verdict: 'ambiguous', user: s, reason: 'short-non-numeric' };
     }
 
-    if (meta.kind === 'add' || meta.kind === 'sub'){
-      const n = parseNumberLike(s);
-      if (!Number.isFinite(n)) return { verdict: 'ambiguous', user: s };
-      return { verdict: n === meta.answer ? 'correct' : 'incorrect', user: s, numeric: n };
+    // If they literally gave just the letter, ask to confirm
+    if (singleToken && sl === L) {
+      return { verdict: 'ambiguous', user: s, reason: 'single-letter' };
     }
 
-    // Default: let the model decide, but via clarify path
-    return { verdict: 'ambiguous', user: s };
+    // Accept "sound-like" spellings that match the target letter:
+    // - repeated consonant hiss/hum: sss, mmm, zzz, fff, rrr, lll, nnn
+    // - consonant + schwa-ish: buh, duh, tuh, guh, kuh, puh, vuh, fuh, zuh
+    // - simple digraph+hiss forms when first char matches letter: shhh, chhh, thhh
+    const soundy = new RegExp(
+      `^(?:` +
+        `${L}{2,}|` +                         // sss, mmm, zzz, etc.
+        `${L}(?:uh|ah|eh|ih|oh)$|` +          // buh, tuh, guh, ...
+        `${L}(?:hh+)$` +                      // shhh, chhh, thhh (first char must match)
+      `)$`, 'i'
+    );
+
+    if (singleToken && soundy.test(sl)) {
+      return { verdict: 'correct', user: s };
+    }
+
+    // Do not mark arbitrary words starting with the letter as correct (e.g., "books")
+    return { verdict: 'ambiguous', user: s, reason: 'needs-phoneme' };
   }
+
+  // Default: delegate to clarify/model
+  return { verdict: 'ambiguous', user: s };
+}
+
 function __intent(text){
   const s = normalizeEdgePunct(text).toLowerCase();
   if (!s) return null;
@@ -338,7 +585,8 @@ function __intent(text){
   return null;
 }
   // ───────────────────────────────────────────────────────────────────────────
-
+let __lastClarifySig = '';
+let __lastClarifyAt  = 0;
 /* =========================
    Core turn handler (queues while busy)
    ========================= */
@@ -347,7 +595,24 @@ export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
   const st = getState();
   if (!st.uid) { setStatus('Please sign in to use Sunny.'); return; }
 
-// If this is the clarify UI coming back, resolve it first.
+// Voice-only confirm for clarify UI (Yes/No)
+if (text && getState()?._clarifyText) {
+  const t = String(text).trim().toLowerCase();
+  if (/^(yes|yep|yeah|y)$/i.test(t)) {
+    const last = getState()?._clarifyText || '';
+    set({ _clarifyText: '' });
+    return handleUserTurn(last, null, opts); // submit the buffered answer
+  }
+  if (/^(no|nope|nah|n)$/i.test(t)) {
+    try { await TTS.speak('No problem — say it one more time!'); } catch {}
+    startExpecting(10_000); awaitingUser = true; setStatus('Listening…');
+    return;
+  }
+  // Clarify is active, but user said something else → drop it politely
+  if (DEBUG) console.debug('[ctrl] clarify guard dropped:', text);
+  return;
+}
+
 // If user gave a meta-intent while a question is pending, handle locally
 if (text && pendingQ) {
   const intent = __intent(text);
@@ -390,7 +655,12 @@ if (boardEvent?.kind === 'choice' && boardEvent?.id === 'confirmHeard') {
     if (DEBUG) console.debug('[ctrl] blocked: awaiting user input');
     return;
   }
-
+// Tell SR a new turn has started (so it can ignore any pre-ask blips)
+try {
+  window.dispatchEvent(new CustomEvent('ctrl:turn:begin', { detail: { ts: Date.now(), text } }));
+  // Small SR hold while we wait for the model reply
+  window.dispatchEvent(new CustomEvent('sr:hold', { detail: { ms: 900 } }));
+} catch {}
   // If a turn is in flight and this "text" is identical to the one we’re already processing, ignore.
   if (busy && text && sig(text) === sig(inflightUserText)) {
     if (DEBUG) console.debug('[ctrl] ignored duplicate in-flight text');
@@ -400,7 +670,14 @@ if (boardEvent?.kind === 'choice' && boardEvent?.id === 'confirmHeard') {
   // ── ALWAYS-DECIDE: If we have a structured question pending and got user text, classify it
   if (text && pendingQ) {
     const J = judgeAnswer(pendingQ, text);
-    if (J.verdict === 'ambiguous') {
+  if (J.verdict === 'ambiguous') {
+  const now = Date.now();
+  const h = sig(text);
+  if (h && h === __lastClarifySig && (now - __lastClarifyAt) < 1500) {
+    if (DEBUG) console.debug('[ctrl] suppressed duplicate clarify');
+    return;
+  }
+  __lastClarifySig = h; __lastClarifyAt = now;
       if (DEBUG) console.debug('[ctrl] ambiguous → clarify UI', { text, pendingQ });
       set({ _clarifyText: text }); // stash for confirm
       clarifyHeardUI(text);
@@ -526,7 +803,7 @@ if (boardEvent?.kind === 'choice' && boardEvent?.id === 'confirmHeard') {
 
       // (Keep legacy math-hint, but it won't trigger if we already judged earlier.)
       if (text && pendingQ && (pendingQ.kind==='add' || pendingQ.kind==='sub')) {
-        let guess = __parseNumberLike(text);
+        let guess = parseNumberLike(text);
         if (Number.isFinite(guess) && guess !== pendingQ.answer) {
           const hint = makeHintBoard(pendingQ);
           if (hint) Board.render(hint);
@@ -565,6 +842,13 @@ if (boardEvent?.kind === 'choice' && boardEvent?.id === 'confirmHeard') {
       try { startExpecting(expectMs + 4000); } catch {}
     }
 
+    // PRE-RENDER: show any board before TTS so UI matches the prompt
+    const allowBoard = getState().studyEnabled || !!boardEvent;
+    if (out?.board && allowBoard) {
+      try { Board.render(out.board); } catch (e) { console.warn('[ctrl] board render failed (pre-render)', e); }
+    } else if (!allowBoard) {
+      Board.clear();
+    }
     // Pre-block SR to avoid the tiny gap before the audio element fires 'play'
     try {
       if (coachText && getState().voiceEnabled) {
@@ -578,12 +862,7 @@ if (boardEvent?.kind === 'choice' && boardEvent?.id === 'confirmHeard') {
       else          stopExpecting();
     }
 
-    const allowBoard = getState().studyEnabled || !!boardEvent;
-    if (out?.board && allowBoard) {
-      Board.render(out.board);
-    } else if (!allowBoard) {
-      Board.clear();
-    }
+
 
     setStatus('Ready');
   } finally {
