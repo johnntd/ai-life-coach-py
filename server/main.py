@@ -1,12 +1,12 @@
 # server/main.py — Sunny app with detailed logging & diagnostics
-import os, io, re, json, random, base64, time, logging
+import os, io, re, json, random, base64, time, logging, hashlib, unicodedata
 from typing import Any, Dict, List, Optional, Tuple, DefaultDict
 from collections import defaultdict
 from pathlib import Path
 from string import Template
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, UploadFile, File, Request
+from fastapi import FastAPI, UploadFile, File, Request, Form
 from fastapi.responses import FileResponse, Response, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
@@ -477,8 +477,226 @@ def scratch_board(prompt: Optional[str] = None) -> Dict[str, Any]:
             {"type": "drawpad", "id": "kidpad:scratch:0"},
         ],
     }
-# ---------- /chat ----------
 
+# --- Decode helpers ---
+def _lang_or_default(lang_hint: str | None) -> str:
+    return (lang_hint or "en-US")
+
+async def asr_transcribe_bytes(buf: io.BytesIO, lang_hint: str | None) -> tuple[str, str, float]:
+    """
+    Returns (text, used_lang, confidence). Reuse the exact backend you
+    already use in /transcribe so behavior matches.
+    """
+    used_lang = _lang_or_default(lang_hint)
+    text, conf = "", 0.0
+
+    # Prefer your existing OpenAI path (same as /transcribe)
+    try:
+        # reuse the global client initialized at startup
+        if client is None:
+            raise RuntimeError("OpenAI client not initialized")
+        buf.seek(0)
+        resp = client.audio.transcriptions.create(
+            model=TRANSCRIBE_MODEL,            # ← use your configured model
+            file=("speech.webm", buf),
+            language=used_lang,                   # BCP-47 hint
+        )
+        text = (getattr(resp, "text", "") or "").strip()
+        conf = 0.85 if text else 0.0
+        return text, used_lang, conf
+    except Exception:
+        pass
+
+    # Optional: Faster-Whisper fallback if you have it
+    try:
+        import numpy as np
+        from faster_whisper import WhisperModel
+        model = getattr(app.state, "whisper", None)
+        if model is None:
+            model = WhisperModel("large-v3", compute_type="int8_float16")
+            app.state.whisper = model
+        # NOTE: if this array path returns empty segments, ensure ffmpeg decode earlier
+        arr = np.frombuffer(buf.getbuffer(), dtype=np.int16).astype(np.float32) / 32768.0
+        segments, info = model.transcribe(arr, language=None, vad_filter=True)
+        text = " ".join(s.text.strip() for s in segments).strip()
+        used_lang = (getattr(info, "language", None) or used_lang)
+        conf = float(getattr(info, "language_probability", 0.0) or (0.85 if text else 0.0))
+        return text, used_lang, conf
+    except Exception:
+        pass
+
+    # Last resort
+    return "", used_lang, 0.0
+
+
+YES_SET = {
+    # Latin
+    "yes","y","yeah","yep","si","sí","oui","ja","sì","sim","da","tak","hai","hai.", "ok","okay",
+    # Vietnamese
+    "vang","vâng","co","có","ừ","uh","uhm",
+    # Russian / Slavic
+    "да",
+    # Chinese (simplified / trad)
+    "是","是的","对","對","好","好的","可以","行",
+    # Japanese / Korean
+    "はい","うん","네","예",
+}
+NO_SET = {
+    "no","nope","nah","non","nein","não","nao","nie","niet","khong","không",
+    "нет","ni","não.","nao.","non.","nein.",
+    "いいえ","いえ","아니요","아니",
+    "不是","不","沒","没有","不行","不可以",
+}
+
+def _yes_no(text: str) -> str | None:
+    s = _norm(text)
+    if not s: return None
+    # exact token or single character cases
+    if s in YES_SET: return "yes"
+    if s in NO_SET:  return "no"
+    # very short heuristic (“da.” → “да”, “si!” → “si”)
+    s_clean = re.sub(r"[.!?。！？」』…]+$", "", s)
+    if s_clean in YES_SET: return "yes"
+    if s_clean in NO_SET:  return "no"
+    return None
+
+NUM_WORDS_EN = {
+    "zero":0,"one":1,"two":2,"three":3,"four":4,"five":5,"six":6,"seven":7,"eight":8,"nine":9,
+    "ten":10,"eleven":11,"twelve":12,"thirteen":13,"fourteen":14,"fifteen":15,"sixteen":16,
+    "seventeen":17,"eighteen":18,"nineteen":19,"twenty":20
+}
+def _numerize(text: str, lang: str|None) -> int | None:
+    t = _norm(text)
+    if not t: return None
+    m = re.search(r"-?\d+", t)
+    if m: 
+        try: return int(m.group(0))
+        except: pass
+    # very light English word support (others can be added as needed)
+    if t in NUM_WORDS_EN: return NUM_WORDS_EN[t]
+    return None
+
+def _infer_letter(text: str, expect_type: str|None) -> str | None:
+    """Return a SINGLE ASCII letter if the user clearly said a letter (e.g., b or /b/). 
+       Do NOT pull a letter out of words like 'да'."""
+    if (expect_type or "").lower() != "letter": 
+        return None
+    raw = (text or "").strip()
+    # accept /b/ → b
+    m = re.fullmatch(r"\s*/\s*([A-Za-z])\s*/\s*", raw)
+    if m: return m.group(1).lower()
+    # accept a single ASCII letter (optionally with whitespace)
+    m = re.fullmatch(r"\s*([A-Za-z])\s*", raw)
+    if m: return m.group(1).lower()
+    return None
+
+# If you already have a helper for ASR, use it here
+async def _stt(buf: io.BytesIO, fallback_lang: str) -> tuple[str, str]:
+    """
+    Return (text, lang_tag). 
+    Reuse your /transcribe code path if you have one.
+    """
+    # Example: reuse your existing /transcribe implementation inline
+    # text, detected_lang = await asr_transcribe(buf)
+    # For now, assume your existing code fills these:
+    text, detected_lang = "", fallback_lang
+    # TODO: plug your actual STT here (same as /transcribe)
+    return text, detected_lang
+
+def _norm(s: str) -> str:
+    """Lowercase, strip diacritics, collapse spaces, trim common edge punctuation (Unicode-safe)."""
+    s = unicodedata.normalize("NFD", s or "")
+    s = "".join(ch for ch in s if unicodedata.category(ch) != "Mn")
+    s = s.lower().strip()
+    s = re.sub(r"\s+", " ", s)
+    # remove common edge punctuation without using \p classes
+    return s.strip(" .,!?:;“”’'\"`()[]{}<>¡¿。！？、…·•-—–")
+# ---------- /decode ----------
+@app.post("/decode")
+async def decode(
+    expectType: str = Form("word"),
+    lastCoachHash: str = Form(""),
+    profileLang: str = Form("en-US"),
+    lang: str = Form(None),                 # short or full BCP-47 hint
+    audio: UploadFile = File(None),
+    file: UploadFile = File(None),          # compatibility with /transcribe form
+    audio_b64: str = Form(None),
+):
+    """
+    Multilingual decode: ASR + light NLU → structured result.
+    Accepts 'audio' | 'file' (blob) or 'audio_b64' (base64).
+    Never raises 500 — returns a benign 'noise' payload on errors.
+    """
+    try:
+        # ---- 1) Load audio bytes ----
+        up = audio or file
+        if up is not None:
+            data = await up.read()
+            name = getattr(up, "filename", "speech.webm")
+        elif audio_b64:
+            data = base64.b64decode(audio_b64)
+            name = "speech.webm"
+        else:
+            # No audio provided → benign noise result
+            return {
+                "text": "", "romanized": "", "lang": profileLang, "script": "auto",
+                "confidence": 0.0, "n_best": [], "intent": "noise",
+                "expectTypeGuess": (expectType or "word"),
+                "yes_no": None, "numeric": None, "letter": None,
+                "isEcho": False, "speaker": {"distance": 0.0, "accepted": False},
+                "flags": {"veryShort": True, "nonSpeechy": True, "silence": True}
+            }
+
+        buf = io.BytesIO(data)
+        try:
+            buf.name = name
+        except Exception:
+            pass
+
+        # ---- 2) ASR (same backend as /transcribe) ----
+        text, used_lang, confidence = await asr_transcribe_bytes(buf, lang or profileLang)
+        text = (text or "").strip()
+
+        # ---- 3) Light NLU (order matters: yes/no → number → letter) ----
+        tnorm  = _norm(text)
+        yesno  = _yes_no(text)                         # multilingual yes/no
+        number = _numerize(text, used_lang)            # basic numerizer (+ digits)
+        letter = _infer_letter(text, expectType)       # only single ASCII when expected
+
+        return {
+            "text": text,
+            "romanized": text,                         # (plug transliteration later if desired)
+            "lang": used_lang or (lang or profileLang or "en-US"),
+            "script": "auto",
+            "confidence": confidence,
+            "n_best": [],
+            "intent": ("answer" if text else "noise"),
+            "expectTypeGuess": ("number" if number is not None else ("letter" if letter else "word")),
+            "yes_no": yesno,
+            "numeric": number,
+            "letter": letter,
+            "isEcho": False,                           # add hash check if you implement it
+            "speaker": {"distance": 0.0, "accepted": bool(text)},
+            "flags": {
+                "veryShort": len(text) <= 1,
+                "nonSpeechy": not bool(text),
+                "silence": not bool(text),
+            },
+        }
+
+    except Exception as e:
+        log.exception("/decode failed: %s", e)
+        # Never 500 — return a benign noise payload so the client can fall back/clarify
+        return {
+            "text": "", "romanized": "", "lang": (lang or profileLang or "en-US"), "script": "auto",
+            "confidence": 0.0, "n_best": [], "intent": "noise",
+            "expectTypeGuess": (expectType or "word"),
+            "yes_no": None, "numeric": None, "letter": None,
+            "isEcho": False, "speaker": {"distance": 0.0, "accepted": False},
+            "flags": {"veryShort": True, "nonSpeechy": True, "silence": True, "serverError": True}
+        }
+
+# ---------- /chat ----------
 @app.post("/chat")
 async def chat(body: ChatIn):
     # -------- Language policy --------

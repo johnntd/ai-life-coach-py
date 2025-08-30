@@ -2,14 +2,16 @@
 import { getState } from 'state';
 import { toast, setStatus } from 'ui';
 
+const USE_DECODE_AGENT = true; // flip to false to fall back instantly
+
 const CFG = {
   VAD_MIN_RMS       : 0.0032,
   VAD_MARGIN        : 1.28,
   VAD_RECENT_MS     : 420,
   ECHO_WINDOW_MS    : 16000,
   COOLDOWN_TTS      : 650,
-  OPEN_HOT_FRAMES   : 2,   // was 1 → require 2 hot frames to open
-  MIN_SPEECH_FRAMES : 3,   // was 2 → require a touch more speech
+  OPEN_HOT_FRAMES   : 3,   // was 1 → require 2 hot frames to open
+  MIN_SPEECH_FRAMES : 4,   // was 2 → require a touch more speech
   MAX_UTTER_MS      : 6000,
   QUICK_AFTER_TTS_MS: 1500,
   COOLDOWN_AFTER_ACCEPT_MS: 900,  // new: brief hard mute after accept
@@ -46,6 +48,19 @@ let userCentroidN = parseInt(localStorage.getItem('sunny:userCentroidN') || '0',
 let srExpecting = false;
 window.addEventListener('expecting:start', () => { srExpecting = true; });
 window.addEventListener('expecting:stop',  () => { srExpecting = false; });
+
+async function sendDecode(blob, ctx) {
+  const fd = new FormData();
+  fd.append('expectType', ctx.expectType || 'word');
+  fd.append('lastCoachHash', ctx.lastCoachHash || '');
+  fd.append('profileLang', ctx.profileLang || 'en-US');
+  fd.append('audio', blob, 'speech.webm');
+
+  const r = await fetch('/decode', { method: 'POST', body: fd });
+  if (!r.ok) throw new Error('decode failed');
+  return await r.json();
+}
+
 function spectralCentroid() {
   if (!analyser) return 0;
   if (!freqBuf || freqBuf.length !== analyser.frequencyBinCount)
@@ -243,6 +258,11 @@ function passesLangGuard(text){
   const s = String(text||'').trim();
   if (/^\d{1,6}$/.test(s)) return true; // digits ok
   return /\p{L}/u.test(s);
+}
+function hashText(s){
+  let h = 2166136261 >>> 0;
+  for (let i=0;i<s.length;i++){ h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0).toString(16);
 }
 
 /* expecting window and tts coordination */
@@ -595,14 +615,14 @@ function emitOnce(t, why='normal') {
 async function onRecordingStop(){
   // PRE-ASK RACE GUARD — if this utterance STARTED before the coach's latest prompt, ignore it
   // Drop anything that started before the *current* turn (even if the coach hasn't spoken yet)
-if (recordStartedAt && (lastCoachAt || lastTurnBeginAt) &&
-    recordStartedAt < (lastCoachAt || lastTurnBeginAt)) {
-  chunks = [];
-  setStatus('🎤 Listening');
-  transcribing = false;
-  ensureLoop();
-  return;
-}
+  if (recordStartedAt && (lastCoachAt || lastTurnBeginAt) &&
+      recordStartedAt < (lastCoachAt || lastTurnBeginAt)) {
+    chunks = [];
+    setStatus('🎤 Listening');
+    transcribing = false;
+    ensureLoop();
+    return;
+  }
   if (Date.now() < hardMuteUntil) { chunks = []; setStatus('🎤 Listening'); return; }
   if (!chunks.length || !lastTakeSpeechy) { chunks = []; lastTakeSpeechy = true; setStatus('🎤 Listening'); return; }
 
@@ -622,39 +642,156 @@ if (recordStartedAt && (lastCoachAt || lastTurnBeginAt) &&
   chunks = [];
   transcribing = true;
 
-  try{
+  try {
     // What we intend to listen in right now
     const sendTag   = listenLangOverride || activeLangTag();
     const sendShort = SHORT_FROM_TAG(sendTag);
 
-    // Build request
-    const fd = new FormData();
-    fd.append('file', blob, 'speech.webm');
-    fd.append('lang', sendShort);
+    // Decide path
+    const useDecode = (typeof USE_DECODE_AGENT !== 'undefined') ? !!USE_DECODE_AGENT : true;
 
-    if (window.DEBUG_SR) console.debug('[sr] → /transcribe', { size: blob.size, sendTag, sendShort });
-    const res  = await fetch(`/transcribe?lang=${encodeURIComponent(sendShort)}`, {
-      method: 'POST',
-      headers: { 'Accept-Language': sendTag },
-      body: fd
-    });
+    // ---- Call /decode (preferred) OR /transcribe (fallback) ----
+    let data;
+    if (useDecode) {
+      const fd = new FormData();
+      fd.append('audio', blob, 'speech.webm');
+      //fd.append('expectType', (getState?.()?.pendingQ?.expectType) || 'word');
+      const pq = (getState?.() || {}).pendingQ || {};
+      fd.append('expectType', pq.expectType || 'word');
+      if (pq.expectType === 'letter' && pq.letter) {
+        fd.append('expectedLetter', String(pq.letter).toLowerCase());
+    }
+      const lastCoach = (getState?.()?.lastCoach || '').toString();
+      fd.append('lastCoachHash', lastCoach ? hashText(lastCoach) : '');
+      fd.append('profileLang', (getState?.()?.profileLang || sendTag));
+      fd.append('lang', sendShort); // short hint for the decoder
+      if (window.DEBUG_SR) console.debug('[sr] → /decode', { size: blob.size, sendTag });
+      const res = await fetch(`/decode`, { method: 'POST', body: fd });
+      if (!res.ok) throw new Error('decode failed');
+      const rj = await res.json();
 
-    const data      = await res.json().catch(()=>({}));
-    const text      = (data?.text || '').trim();
-    const clean     = stripEdgePunct(text);
-    const usedShort = (data?.used_lang || data?.usedShort || data?.lang || '').toLowerCase();
-    const usedTag   = usedShort ? TAG_FROM_SHORT(usedShort) : sendTag;
-    if (window.DEBUG_SR) console.debug('[sr] ← /transcribe', { text, usedShort, usedTag });
+      // Normalize into the shape the rest of this function expects
+      const text = (rj?.text || '').trim();
+      const usedShort = (rj?.lang || '').toLowerCase().split('-')[0] || sendShort;
+      data = {
+        text,
+        usedShort,
+        _decode: rj  // keep the full decode payload for fast-tracks below
+      };
+      if (window.DEBUG_SR) console.debug('[sr] ← /decode', { text, usedShort, rj });
+    } else {
+      // Original /transcribe path
+      const fd = new FormData();
+      fd.append('file', blob, 'speech.webm');
+      fd.append('lang', sendShort);
+
+      if (window.DEBUG_SR) console.debug('[sr] → /transcribe', { size: blob.size, sendTag, sendShort });
+      const res  = await fetch(`/transcribe?lang=${encodeURIComponent(sendShort)}`, {
+        method: 'POST',
+        headers: { 'Accept-Language': sendTag },
+        body: fd
+      });
+      const rj = await res.json().catch(()=>({}));
+      data = {
+        text: (rj?.text || '').trim(),
+        usedShort: (rj?.used_lang || rj?.usedShort || rj?.lang || '').toLowerCase()
+      };
+      if (window.DEBUG_SR) console.debug('[sr] ← /transcribe', data);
+    }
+
+    let text      = (data?.text || '').trim();
+    let clean     = stripEdgePunct(text);
+    let usedShort = data?.usedShort || sendShort;
+    let usedTag   = usedShort ? TAG_FROM_SHORT(usedShort) : sendTag;
+
+    // 🔁 Fallback: if /decode succeeded but returned an empty transcript, try /transcribe once.
+    if (USE_DECODE_AGENT && !text) {
+      const dec = data?._decode || {};
+      // If decoder explicitly says "silence/non-speech", just ignore quietly
+      const nonSpeech = !!(dec.flags?.silence || dec.flags?.nonSpeechy);
+      if (!nonSpeech) {
+        try {
+          const fd2 = new FormData();
+          fd2.append('file', blob, 'speech.webm');
+          fd2.append('lang', sendShort);
+          const res2 = await fetch(`/transcribe?lang=${encodeURIComponent(sendShort)}`, {
+            method: 'POST',
+            headers: { 'Accept-Language': sendTag },
+            body: fd2
+          });
+          const tj = await res2.json().catch(()=>({}));
+          const t2 = (tj?.text || '').trim();
+          if (t2) {
+            text = t2;
+            clean = stripEdgePunct(text);
+            usedShort = (tj?.used_lang || tj?.usedShort || tj?.lang || '').toLowerCase() || sendShort;
+            usedTag   = usedShort ? TAG_FROM_SHORT(usedShort) : sendTag;
+            if (window.DEBUG_SR) console.debug('[sr] decode empty → used /transcribe fallback:', text);
+          } else {
+            if (window.DEBUG_SR) console.debug('[sr] decode empty and transcribe empty → ignore');
+          }
+        } catch (e) {
+          if (window.DEBUG_SR) console.debug('[sr] transcribe fallback errored', e);
+        }
+      }
+    }
 
     // Effective language for this utterance
     const L = usedTag;
 
-    const inExpect      = expectUntil && (Date.now() < expectUntil);
+    const inExpect      = !!(expectUntil && (Date.now() < expectUntil));
     const sinceAsk      = Date.now() - (lastCoachAt || 0);
     const quickAfterAsk = (sinceAsk > 250 && sinceAsk < 12000);
     const quickAfterTTS = (Date.now() - lastTtsEndedAt) <= CFG.QUICK_AFTER_TTS_MS;
 
-    // Echo guard
+    // Decode-agent specific fast tracks / filters
+    if (useDecode && data._decode) {
+      const dec = data._decode;
+
+      // Drop obvious echo/non-speech
+      if (dec.isEcho || dec.flags?.nonSpeechy) {
+        if (window.DEBUG_SR) console.debug('[sr] drop echo/nonSpeechy via decode', dec);
+        setMicStatus('🛡️ Ignored');
+        transcribing = false; ensureLoop(); return;
+      }
+
+      // Yes/No quick confirm (language-aware)
+      if (dec.yes_no) {
+        emitFinalSafely(dec.yes_no);
+        // tiny cool-down
+        hardMuteUntil = Math.max(hardMuteUntil, Date.now() + CFG.COOLDOWN_AFTER_ACCEPT_MS);
+        vadFreezeUntil = Date.now() + 350;
+        transcribing=false; return;
+      }
+
+      // Expect-type fast tracks
+      const expType = (getState?.()?.pendingQ?.expectType) || 'word';
+      if (expType === 'number' && (dec.numeric !== null && dec.numeric !== undefined)) {
+        emitFinalSafely(String(dec.numeric));
+        hardMuteUntil = Math.max(hardMuteUntil, Date.now() + CFG.COOLDOWN_AFTER_ACCEPT_MS);
+        vadFreezeUntil = Date.now() + 350;
+        transcribing=false; return;
+      }
+    if (expType === 'letter' && dec.letter) {
+   const lit = String(dec.letter).trim();
+   const Lshort = shortFromTag(activeLangTag()); // e.g., 'en'
+   // Only accept ASCII letters when we expect Latin
+   if (['en','es','vi'].includes(Lshort) && /^[A-Za-z]$/.test(lit)) {
+     emitFinalSafely(lit.toLowerCase());
+     hardMuteUntil = Math.max(hardMuteUntil, Date.now() + CFG.COOLDOWN_AFTER_ACCEPT_MS);
+     vadFreezeUntil = Date.now() + 350;
+     transcribing=false; return;
+   }
+   // Non-Latin single letters: let controller handle/clarify instead of forcing a letter
+ }
+      // If confidence is low and text is extremely short, let controller clarify
+      if ((dec.confidence ?? 1) < 0.55 && clean.length < 3) {
+        emitFinalSafely(text || '');
+        transcribing=false; ensureLoop(); return;
+      }
+    }
+
+    // Echo guard (text-based) — protects right after coach speaks
     if (Date.now() - lastCoachAt < CFG.ECHO_WINDOW_MS) {
       const coach = (lastCoachText || getState()?.lastCoach || '').toString().trim();
       if (coach && looksLikeEcho(text, coach)) {
@@ -665,88 +802,107 @@ if (recordStartedAt && (lastCoachAt || lastTurnBeginAt) &&
     }
 
     const utterMs = recordStartedAt ? (Date.now() - recordStartedAt) : 0;
-const centroidNow = spectralCentroid();
-// Post-TTS: allow long answers; only block super-short junk
-const sinceTTS = Date.now() - lastTtsEndedAt;
-if (sinceTTS >= 0 && sinceTTS <= CFG.COOLDOWN_TTS + 600) {
-  const isQuick = isQuickAnswer(clean, L);
-  const longEnough = utterMs >= 480;
-  if (!isQuick && !longEnough) {
-    if (window.DEBUG_SR) console.debug('[sr] reject: post-TTS short fragment', { utterMs });
-    setMicStatus('🎤 Listening');
-    transcribing = false;
-    ensureLoop();
-    return;                 // ✅ just ignore — no speech:final here
+    const centroidNow = spectralCentroid();
+
+    // Post-TTS: allow long answers; only block super-short junk
+    const sinceTTS = Date.now() - lastTtsEndedAt;
+    if (sinceTTS >= 0 && sinceTTS <= CFG.COOLDOWN_TTS + 600) {
+      const isQuick = isQuickAnswer(clean, L);
+      const longEnough = utterMs >= 600;
+      if (!isQuick && !longEnough) {
+        if (window.DEBUG_SR) console.debug('[sr] reject: post-TTS short fragment', { utterMs });
+        setMicStatus('🎤 Listening');
+        transcribing = false;
+        ensureLoop();
+        return;                 // ✅ just ignore — no speech:final here
+      }
+    }
+
+    // Prefer the signed-in user's voice for short clips (drop background talk) — not during expect
+    if (userCentroid && userCentroidN >= 8 && centroidNow && !inExpect) {
+      const delta = Math.abs(centroidNow - userCentroid) / Math.max(1, userCentroid);
+      const likelyMismatch = delta > 0.6; // a little looser
+      if (likelyMismatch && utterMs < 1400 && !isQuickAnswer(clean, L)) {
+        if (window.DEBUG_SR) console.debug('[sr] reject: voice mismatch', { centroidNow, userCentroid });
+        setMicStatus('🛡️ Ignored (voice mismatch)');
+        transcribing = false; ensureLoop(); return;
+      }
+    }
+
+    if (clean && !langScriptOK(clean, L)) {
+      // Never drop — kids mix languages; controller will clarify if needed.
+      maybeAcceptOrBuffer(clean, 'lang-mismatch-soft'); return;
+    }
+
+const expectedLetter = (getState?.()?.pendingQ?.letter || '').toLowerCase();
+if (expType === 'letter' && expectedLetter && clean) {
+  const lower = clean.toLowerCase();
+  // single letter or /x/ always ok
+  if (/^\/?[a-z]\/?$/.test(lower)) {
+    // let the usual quick path proceed
+  } else if (/^[a-z][aeiou]$/.test(lower)) {
+    // CV like "ba", "ma"
+    if (lower[0] !== expectedLetter) {
+      // not the letter we’re asking for → treat as non-quick (don’t reject; just avoid quick-accept)
+      __lastQuickSig = ''; // ensure we don't lock a quick path on this
+    }
   }
 }
 
-    // Hard language-script gate (before any acceptance)
-    // Prefer the signed-in user's voice for short clips (drop background talk)
-if (userCentroid && userCentroidN >= 8 && centroidNow && !inExpect) {
-  const delta = Math.abs(centroidNow - userCentroid) / Math.max(1, userCentroid);
-  const likelyMismatch = delta > 0.6; // a little looser
-  if (likelyMismatch && utterMs < 1400 && !isQuickAnswer(clean, L)) {
-    if (window.DEBUG_SR) console.debug('[sr] reject: voice mismatch', { centroidNow, userCentroid });
-    setMicStatus('🛡️ Ignored (voice mismatch)');
-    transcribing = false; ensureLoop(); return;
-  }
-}
-if (clean && !langScriptOK(clean, L)) {
-  // Never drop — kids mix languages; controller will clarify if needed.
-  maybeAcceptOrBuffer(clean, 'lang-mismatch-soft'); return;
-}
+    // QUICK path
+    const quickish = isQuickAnswer(clean, L);
+    if (clean && quickish && (inExpect || quickAfterAsk)) {
+      const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
+      const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
+      setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
+      // drop duplicate quick blips within ~1.2s
+      const qsig = clean.toLowerCase();
+      if (qsig && qsig === __lastQuickSig && (Date.now() - __lastQuickAt) < 1200) {
+        if (window.DEBUG_SR) console.debug('[sr] drop dup quick emit:', qsig);
+      } else {
+        emitFinalSafely(text);
+        __lastQuickSig = qsig; __lastQuickAt = Date.now();
+      }
+      // tiny cool-down so we don't capture an extra blip before TTS starts
+      hardMuteUntil = Math.max(hardMuteUntil, Date.now() + CFG.COOLDOWN_AFTER_ACCEPT_MS);
+      vadFreezeUntil = Date.now() + 350;
 
-// QUICK path
-const quickish = isQuickAnswer(clean, L);
-if (clean && quickish && (inExpect || quickAfterAsk)) {
-  const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
-  const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
-  setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
-  // --- new: drop duplicate quick blips within ~1.2s ---
-const qsig = clean.toLowerCase();
-if (qsig && qsig === __lastQuickSig && (Date.now() - __lastQuickAt) < 1200) {
-  if (window.DEBUG_SR) console.debug('[sr] drop dup quick emit:', qsig);
-} else {
-  emitFinalSafely(text);
-  __lastQuickSig = qsig; __lastQuickAt = Date.now();
-}
-  // tiny cool-down so we don't capture an extra blip before TTS starts
-  hardMuteUntil = Math.max(hardMuteUntil, Date.now() + CFG.COOLDOWN_AFTER_ACCEPT_MS);
-  vadFreezeUntil = Date.now() + 350;
-// Adapt next turn language only if NOT hard-locked
-if (!HARD_LOCK_LANG) {
-  if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
-  else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
-} else {
-  // Keep SR pinned to profile language
-  if (listenLangOverride) listenLangOverride = null;
-}
-  transcribing=false; return;
-}
+      // Adapt next turn language only if NOT hard-locked
+      if (!HARD_LOCK_LANG) {
+        if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
+        else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
+      } else {
+        if (listenLangOverride) listenLangOverride = null;
+      }
+      transcribing=false; return;
+    }
 
-// Hard min for non-quick answers (so tiny blips don’t pass)
-const tooShort = utterMs < (inExpect ? 320 : 420);
-if (tooShort && !isQuickAnswer(clean, L)) {
-  if (window.DEBUG_SR) console.debug('[sr] reject: too-short non-quick', { utterMs, clean, inExpect });
-  setMicStatus('🎤 Listening'); transcribing=false; return;
-}
+    // Hard min for non-quick answers (so tiny blips don’t pass)
+    const tooShort = utterMs < (inExpect ? 380 : 480);
+    if (tooShort && !isQuickAnswer(clean, L)) {
+      if (window.DEBUG_SR) console.debug('[sr] reject: too-short non-quick', { utterMs, clean, inExpect });
+      setMicStatus('🎤 Listening'); transcribing=false; return;
+    }
 
-    // Right before the standard guards, add:
-// still keep echo guard when we *know* it’s our own recent TTS
-const st = getState?.() || {};
-const lastCoach = (st.lastCoach || '').toLowerCase();
-if (
-  lastCoach &&
-  lastCoach.includes(clean.toLowerCase()) &&
-  (Date.now() - (st._lastCoachAt || 0) < 8000)
-) {
-  setMicStatus('🛡️ Ignored echo');
-  transcribing = false;
-  return;
-}
+    // still keep echo guard when we *know* it’s our own recent TTS
+    const st = getState?.() || {};
+    const lastCoach = (st.lastCoach || '').toLowerCase();
+    if (
+      lastCoach &&
+      lastCoach.includes(clean.toLowerCase()) &&
+      (Date.now() - (st._lastCoachAt || 0) < 8000)
+    ) {
+      setMicStatus('🛡️ Ignored echo');
+      transcribing = false;
+      return;
+    }
 
     // Standard guards
-    if (!clean || looksLikeNoiseText(clean)) { setMicStatus('🎤 Listening'); if (window.DEBUG_SR) console.debug('[sr] reject: noise/empty'); transcribing=false; return; }
+    if (!clean || looksLikeNoiseText(clean)) {
+      setMicStatus('🎤 Listening');
+      if (window.DEBUG_SR) console.debug('[sr] reject: noise/empty');
+      transcribing=false; return;
+    }
 
     // Expecting gate for longer utterances
     if (!inExpect) {
@@ -756,29 +912,51 @@ if (
         maybeAcceptOrBuffer(clean, 'not-expecting-allowed'); return;
       }
     }
-// NORMAL accept
-const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
-const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
-setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
-if (window.DEBUG_SR) console.debug('[sr] accept: normal', { inExpect, quickAfterAsk, quickAfterTTS });
-emitOnce(text, 'normal');
-updateVoiceProfile(centroidNow); // learn your voice from accepted speech
 
-// Adapt next turn language only if NOT hard-locked
-if (!HARD_LOCK_LANG) {
-  if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
-  else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
-} else if (listenLangOverride) {
-  // keep SR pinned to profile language
-  listenLangOverride = null;
-}
+    // NORMAL accept
+    const preview = text.length > 60 ? (text.slice(0,57)+'…') : text;
+    const badge   = `${sendTag}${usedTag!==sendTag?`→${usedTag}`:''}`;
+    setMicStatus(`👂 Heard [${badge}]: “${preview}”`);
+    if (window.DEBUG_SR) console.debug('[sr] accept: normal', { inExpect, quickAfterAsk, quickAfterTTS });
+    emitOnce(text, 'normal');
+    updateVoiceProfile(centroidNow); // learn your voice from accepted speech
 
-return; // <-- add this
-  }catch(err){
-    console.warn('[sr] transcribe error', err);
-    setStatus('⚠️ Speech-to-text offline — check server');
-  }finally{
+    // Adapt next turn language only if NOT hard-locked
+    if (!HARD_LOCK_LANG) {
+      if (usedTag !== sendTag && clean.length >= 2) listenLangOverride = usedTag;
+      else if (usedTag === sendTag && listenLangOverride) listenLangOverride = null;
+    } else if (listenLangOverride) {
+      // keep SR pinned to profile language
+      listenLangOverride = null;
+    }
+
+    return;
+
+  } catch(err){
+    console.warn('[sr] decode/transcribe error', err);
+
+    // Fallback: try /transcribe if decode failed and we haven't tried it
+    try {
+      const fd = new FormData();
+      fd.append('file', blob, 'speech.webm');
+      const sendTag   = listenLangOverride || activeLangTag();
+      const sendShort = SHORT_FROM_TAG(sendTag);
+      fd.append('lang', sendShort);
+      const res  = await fetch(`/transcribe?lang=${encodeURIComponent(sendShort)}`, {
+        method: 'POST',
+        headers: { 'Accept-Language': sendTag },
+        body: fd
+      });
+      const rj   = await res.json().catch(()=>({}));
+      const text = (rj?.text || '').trim();
+      if (text) emitFinalSafely(text);
+    } catch (e2) {
+      console.error('[sr] /transcribe fallback failed', e2);
+      setStatus('⚠️ Speech-to-text offline — check server');
+    }
+  } finally {
     transcribing = false;
+    ensureLoop();
   }
 }
 
