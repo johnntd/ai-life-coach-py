@@ -9,10 +9,11 @@ body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,
 .hidden{display:none !important}
 .sr-only{position:absolute !important; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0}
 
-/* ===== App grid: Status → Board → Options → Chat → Input → Auth ===== */
+/* ===== App grid: Hero → Status → Board → Options → Chat → Input → Auth ===== */
 #app{
   display:grid;
   grid-template-rows:
+    auto   /* hero */
     auto   /* status */
     auto   /* board */
     auto   /* options */
@@ -23,6 +24,8 @@ body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,
   min-height:100svh; height:100svh;
   padding:12px;
 }
+
+/* Row 0: Hero (structural row; visuals at bottom of file) */
 
 /* Row 1: Status Bar */
 #statusBar{
@@ -137,7 +140,7 @@ a{color:var(--accent); text-decoration:none}
 /* Keep rows stacked and ensure the footer is on top & clickable */
 #app {
   display: grid;
-  grid-template-rows: auto auto auto 1fr auto auto; /* status, board, options, chat, input, auth */
+  grid-template-rows: auto auto auto auto 1fr auto auto; /* hero, status, board, options, chat, input, auth */
   height: 100vh;
 }
 
@@ -167,3 +170,58 @@ dialog.modal {
   pointer-events: none;
 }
 a:hover{text-decoration:underline}
+
+/* ===== Hero ===== */
+#hero{
+  position: relative;
+  border-radius: 16px;
+  overflow: hidden;
+  min-height: 46vh;        /* immersive header */
+  display: grid;
+  place-items: center;
+  isolation: isolate;      /* for overlay blend */
+  /* Background image + soft glow (place 01_intro.png in /static) */
+  background:
+    radial-gradient(1200px 600px at 20% -10%, rgba(255,255,255,.55), transparent 60%),
+    radial-gradient(1000px 500px at 90% 10%, rgba(205,220,255,.45), transparent 60%),
+    url("/static/01_intro.png") center / cover no-repeat;
+  box-shadow: 0 10px 30px rgba(0,0,0,.25);
+}
+
+/* Frosted veil so text stays readable */
+#hero::after{
+  content:"";
+  position:absolute; inset:0;
+  background: linear-gradient(180deg, rgba(255,255,255,.15), rgba(10,20,35,.10) 60%, rgba(10,20,35,.20));
+  backdrop-filter: blur(2px);
+  z-index: 0;
+}
+
+#hero .hero-inner{
+  position: relative; z-index: 1;
+  text-align: center;
+  padding: 36px 20px;
+}
+
+#hero h1{
+  margin: 0 0 8px 0;
+  font-size: clamp(36px, 6vw, 80px);
+  line-height: 1.02;
+  letter-spacing: .02em;
+  color: #cfd6ff;                  /* soft lavender */
+  text-shadow: 0 2px 18px rgba(62,84,180,.35);
+}
+
+#hero .tag{
+  margin: 0;
+  font-size: clamp(16px, 2.2vw, 28px);
+  font-style: italic;
+  color: rgba(230,240,255,.95);
+  text-shadow: 0 1px 8px rgba(0,0,0,.25);
+}
+
+/* Mobile tweaks */
+@media (max-width: 640px){
+  #hero{ min-height: 40vh; }
+  #hero .tag{ font-size: clamp(14px, 3.8vw, 20px); }
+}

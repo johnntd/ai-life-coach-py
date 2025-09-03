@@ -37,7 +37,7 @@ function primeAudioEl(){
     audio.crossOrigin = 'anonymous';
   } catch {}
 }
-
+/*
 export async function unlock(){
   if (unlocked || !audio) return;
   primeAudioEl();
@@ -65,11 +65,44 @@ export async function unlock(){
     unlocked = true;
   }
 }
+*/
+
+export async function unlock(){
+  if (unlocked || !audio) return;
+  primeAudioEl();
+  let ok = false;
+  try {
+    let res = await fetch('/tts', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ unlock: true }) });
+    if (!res.ok) {
+      res = await fetch('/tts', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ text:' ', voice:'alloy' }) });
+    }
+    const blob = await res.blob();
+    const url  = URL.createObjectURL(blob);
+    audio = audioGetter(); if (!audio) return;
+    audio.src = url;
+    try { await audio.play(); ok = true; } catch {}
+    try { URL.revokeObjectURL(url); } catch {}
+  } finally {
+    unlocked = ok; // mark unlocked only if play didn't throw
+  }
+}
 
 /* Cancel everything */
+/*
 export function cancel(){
   try { audio = audioGetter(); audio?.pause(); } catch {}
   try { if (audio) audio.currentTime = 0; } catch {}
+  if (currentItem?.resolve) { try { currentItem.resolve(); } catch {} }
+  currentItem = null;
+  revoke(currentUrl); currentUrl = null;
+  playing = false; queue.length = 0;
+  if (wdTimer) { clearTimeout(wdTimer); wdTimer = null; }
+  fireEnded('cancel');
+}
+*/
+
+export function cancel(){
+  try { audio = audioGetter(); if (audio) { audio.onended = null; audio.onerror = null; audio.pause(); audio.currentTime = 0; } } catch {}
   if (currentItem?.resolve) { try { currentItem.resolve(); } catch {} }
   currentItem = null;
   revoke(currentUrl); currentUrl = null;

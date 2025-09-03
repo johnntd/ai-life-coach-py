@@ -1,4 +1,4 @@
-// /static/modules/controller.js  (v107 — idempotent wiring + duplicate in-flight guard)
+// /static/modules/controller.js  (v121 — idempotent wiring + duplicate in-flight guard)
 import { getState, set, pushHistory, getFirstName } from 'state';
 import * as API from 'api';
 import * as TTS from 'tts';
@@ -17,6 +17,36 @@ let awaitingUser = false; // prevent self-advance while waiting for answer
 const WIRE_KEY = '__SUNNY_CTRL_WIRED_V35';
 const TTS_KEY  = '__SUNNY_CTRL_TTS_WIRED_V35';
 let inflightUserText = ''; // current text being processed (for busy-duplicate guard)
+let lastSpeechSig = '', lastSpeechAt = 0;
+const SPEECH_DEDUPE_MS = 1500;
+const sig = s => String(s || '')
+  .toLowerCase().replace(/\s+/g,' ')
+  .replace(/[^\p{L}\p{N}\s]/gu,'').trim()
+  .slice(0,200);
+// ---- Ambiguity manager state ----
+let __lastHintSig = '', __lastHintAt = 0;
+const _sig = sig; // alias
+// Parse a candidate detail (works with string fallback too)
+function parseCandidate(detail) {
+  if (typeof detail === 'string') {
+    return { text: detail, route:'stt', type:'open', value:null, conf:1.0 };
+  }
+  const d = detail || {};
+  return {
+    text : (typeof d.text === 'string' ? d.text : ''),
+    route: d.route || 'stt',
+    type : d.type  || 'open',
+    value: (d.value != null ? String(d.value) : null),
+    conf : typeof d.conf === 'number' ? d.conf : 1.0
+  };
+}
+
+function ynNormalize(s) {
+  const w = String(s||'').trim().toLowerCase();
+  if (['y','yes','yeah','yep','ok','okay','true','sure'].includes(w)) return 'yes';
+  if (['n','no','nope','false'].includes(w)) return 'no';
+  return null;
+}
 
 // --- de-dupe helpers (5s window) ---
 let lastUserSig = '',  lastUserAt  = 0;
@@ -24,13 +54,8 @@ let lastCoachSig = '', lastCoachAt = 0;
 const DEDUPE_MS = 5000;
 let pendingQ = null;      // { kind:'add'|'sub'|'phonics', a,b, letter, answer }
 let hintTimer = 0;
-// --- hint / retry control ---
-let __lastHintSig = '';
-let __lastHintAt  = 0;
-function _sig(s='') {
-  return String(s).toLowerCase().trim().replace(/[.,!?。！?…]/g,'');
-}
-
+let timeoutAdvanceTimer = 0;
+const NO_STALL_TIMEOUT_PAD = 1200; // ms after expect window to auto-advance
 function defaultHintFor(pq) {
   const id = String(pq?.id || '').toLowerCase();
   const et = String(pq?.expectType || '').toLowerCase();
@@ -248,10 +273,12 @@ function isPlausibleAnswer(meta, text){
   return true; // default: let it through
 }
 
+function clearHintTimer(){
+  if (hintTimer){ clearTimeout(hintTimer); hintTimer = 0; }
+  // NEW: also clear the no-stall watchdog
+  if (timeoutAdvanceTimer){ clearTimeout(timeoutAdvanceTimer); timeoutAdvanceTimer = 0; }
+}
 
-
-
-function clearHintTimer(){ if (hintTimer){ clearTimeout(hintTimer); hintTimer=0; } }
 function clarifyHeardUI(heardText){
   Board.render({
     title: 'Did I hear you right?',
@@ -264,34 +291,6 @@ function clarifyHeardUI(heardText){
     ]
   });
 }
-function ensureSingleSpeechListener() {
-  // Remove any previous listener
-  if (__speechAbort) __speechAbort.abort();
-  __speechAbort = new AbortController();
-
-  window.addEventListener('speech:final', (e) => {
-    const d = e?.detail;
-    const txt = (typeof d === 'string' ? d : (d?.text ?? '')).toString().trim();
-    if (DEBUG) console.debug('[ctrl] speech:final received:', txt);
-    if (!txt) return;
-
-    // If we’re busy and an identical item is already queued, drop the duplicate
-    if (busy && _queuedTurn && sig(_queuedTurn.text) === sig(txt)) {
-      if (DEBUG) console.debug('[ctrl] dropped duplicate queued turn');
-      return;
-    }
-
-    handleUserTurn(txt);
-  }, { signal: __speechAbort.signal });
-}
-
-const norm = s => String(s || '')
-  .toLowerCase()
-  .replace(/\s+/g, ' ')
-  .replace(/[^\p{L}\p{N}\s]/gu, '')
-  .trim();
-
-const sig = s => norm(s).slice(0, 200);
 
 function appendUserOnce(text) {
   const now = Date.now(), h = sig(text);
@@ -346,7 +345,6 @@ function stopExpecting(){
   try { window.dispatchEvent(new CustomEvent('expecting:stop')); } catch {}
 }
 
-
 function willExpectAnswer(coachText, board){
   // Be tolerant of emojis/punctuation after the question mark and different locales.
   const t = String(coachText || '').toLowerCase();
@@ -372,7 +370,7 @@ function queueTurn(text, boardEvent, opts) {
     if (DEBUG) console.debug('[ctrl] dropped duplicate queued turn (already queued)');
     return;
   }
-  _queuedTurn = { text: text||'', boardEvent: boardEvent||null, opts: opts||{} };
+  _queuedTurn = { text: _asUserText(text || ''), boardEvent: boardEvent || null, opts: opts || {} };
   setStatus('Heard you — one sec…');
   if (DEBUG) console.debug('[ctrl] queued turn:', _queuedTurn);
   // Safety fallback: if for any reason we miss tts:ended, try draining soon.
@@ -387,19 +385,44 @@ function drainQueue() {
   setTimeout(() => { handleUserTurn(next.text, next.boardEvent, next.opts); }, 0);
 }
 
+
 /* =========================
    Wiring (idempotent)
    ========================= */
-export function initController(){
+export function initController() {
   if (window[WIRE_KEY]) {
     if (DEBUG) console.debug('[ctrl] initController: already wired, skipping');
     return;
   }
   window[WIRE_KEY] = true;
 
-  // Primary bridge from SR → controller
-// Primary bridge from SR → controller (exactly one listener)
-ensureSingleSpeechListener();
+  // If you keep an AbortController at module scope, reuse it:
+  // let __speechAbort;
+  if (typeof __speechAbort !== 'undefined' && __speechAbort) __speechAbort.abort?.();
+  __speechAbort = new AbortController();
+
+  window.addEventListener('speech:final', async (e) => {
+    const cand = parseCandidate(e?.detail);
+    const txt  = String(cand.text || '').trim();
+    if (DEBUG) console.debug('[ctrl] speech:final received cand:', cand);
+    if (!txt && cand.value == null) return;
+
+   // Drop near-duplicate speech within a short window
+   const h = sig(txt);
+   if (h && h === lastSpeechSig && (Date.now() - lastSpeechAt) < SPEECH_DEDUPE_MS) {
+     if (DEBUG) console.debug('[ctrl] dropped near-duplicate speech');
+     return;
+   }
+   lastSpeechSig = h; lastSpeechAt = Date.now();
+
+    // Drop identical duplicate while busy (prevents triple-queue)
+    if (busy && _queuedTurn && sig(_queuedTurn.text) === sig(txt)) {
+      if (DEBUG) console.debug('[ctrl] dropped duplicate queued turn');
+      return;
+    }
+
+    if (txt) return handleUserTurn(txt);
+  }, { signal: __speechAbort.signal });
 
   // Board quick echo (don’t send to server)
   window.addEventListener('board:user-echo', (e) => {
@@ -412,7 +435,18 @@ ensureSingleSpeechListener();
     startExpecting(12_000);
     handleUserTurn('', e.detail);
   });
-window.addEventListener('speech:final', clearHintTimer);
+
+  // When SR asks for typing, show a small input
+  window.addEventListener('sr:wantTyping', () => {
+    Board.render({
+      title: 'Type your answer',
+      blocks: [{ type: 'input', id: 'sr:type', prompt: 'Please type your answer here.' }]
+    });
+    startExpecting(20000);
+    awaitingUser = true;
+    setStatus('Listening…');
+  });
+
   // Drain queued answers when TTS ends — attach ONCE
   if (!window[TTS_KEY]) {
     window.addEventListener('tts:ended', () => {
@@ -485,10 +519,31 @@ function _isVeryShortNonNumeric(s){
 }
 
 function parseNumberLike(s){
-  const asDigits = parseInt(String(s).replace(/[^\d-]/g,''), 10);
+  const str = String(s || '').toLowerCase().trim();
+  // Try digits first
+  const asDigits = parseInt(str.replace(/[^\d-]/g,''), 10);
   if (Number.isFinite(asDigits)) return asDigits;
-  const w = String(s||'').toLowerCase().trim();
-  return (w in EN_NUM_WORDS) ? EN_NUM_WORDS[w] : NaN;
+
+  // Words 0..20
+  const word = str.replace(/^[\s\p{P}]+|[\s\p{P}]+$/gu,'');
+  if (word in EN_NUM_WORDS) return EN_NUM_WORDS[word];
+
+  // Common homophones / near-miss spellings
+  const H = {
+    'oh':0,'o':0,'zero':0,
+    'one':1,'won':1,'juan':1,
+    'two':2,'to':2,'too':2,'tu':2,
+    'three':3,'tree':3,
+    'four':4,'for':4,'fore':4,
+    'five':5,'fiv':5,'fie':5,
+    'six':6,'sicks':6,
+    'seven':7,
+    'eight':8,'ate':8,
+    'nine':9,'nein':9
+  };
+  if (word in H) return H[word];
+
+  return NaN;
 }
 
 function judgeAnswer(meta, rawText){
@@ -598,7 +653,34 @@ function judgeAnswer(meta, rawText){
   }
 
   // 5) Fallback: if they literally said the letter name ("bee" for B), accept
-  const letterNames = { b: ['bee'], c: ['cee'], d: ['dee'], g: ['gee'], p: ['pee'], t: ['tee'] };
+  const letterNames = {
+  a:['ay'],
+  b:['bee','be','buh'],
+  c:['cee','see','sea','si'],
+  d:['dee'],
+  e:['ee'],
+  f:['eff'],
+  g:['gee'],
+  h:['aitch'],
+  i:['eye'],
+  j:['jay'],
+  k:['kay'],
+  l:['ell'],
+  m:['em'],
+  n:['en'],
+  o:['oh','owe'],
+  p:['pee'],
+  q:['queue','cue'],
+  r:['are','ar'],
+  s:['ess'],
+  t:['tee'],
+  u:['you'],
+  v:['vee'],
+  w:['double u','double-you'],
+  x:['ex'],
+  y:['why'],
+  z:['zee','zed']
+};
   if (singleToken && (letterNames[L]?.includes(sl))) {
     return { verdict: 'correct', user: s };
   }
@@ -646,7 +728,7 @@ async function handleIncorrect(text, pendingQ) {
   // Escalate: after 2 misses, show clarify/choices or move on
   if (pendingQ._tries >= 2) {
     // If you have a clarify UI, show it once:
-    if (!getState?._clarifyText) {
+    if (!getState()?._clarifyText) {
       // Voice-first clarify: “Say it again?”
       if (typeof set === 'function') set({ _clarifyText: (pendingQ?.prompt || '') });
       try { await TTS.speak("No worries — try once more with a short answer."); } catch {}
@@ -663,14 +745,21 @@ async function handleIncorrect(text, pendingQ) {
   // ───────────────────────────────────────────────────────────────────────────
 let __lastClarifySig = '';
 let __lastClarifyAt  = 0;
+// Always coerce any "text" into a string the server will accept
+function _asUserText(x) {
+  if (typeof x === 'string') return x;
+  if (x == null) return '';
+  // Some call sites might hand us { text: "..." } or numbers etc.
+  if (typeof x === 'object' && typeof x.text === 'string') return x.text;
+  return String(x);
+}
 /* =========================
    Core turn handler (queues while busy)
    ========================= */
 export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
-  
+  text = _asUserText(text);    
   const st = getState();
   if (!st.uid) { setStatus('Please sign in to use Sunny.'); return; }
-
 
 // Voice-only confirm for clarify UI (Yes/No or repeat same text)
 if (text && typeof getState === 'function' && getState()._clarifyText) {
@@ -704,45 +793,56 @@ if (text && typeof getState === 'function' && getState()._clarifyText) {
   return;
 }
 
-// If user gave a meta-intent while a question is pending, handle locally
-// If user gave a meta-intent while a question is pending, handle locally (non-blocking policy)
+// If user gave a meta-intent while a question is pending, handle — but NEVER stall
 if (text && pendingQ) {
   const intent = __intent(text);
+  // Allow “bored / something else / let's …” to pivot immediately
+const topicShift = /\b(let'?s|can we|i want to|i wanna|i would like to|i'm bored|this is boring|another|something else|different)\b/i;
+if (topicShift.test(String(text))) {
+  clearHintTimer();
+  set({ _clarifyText: '' });
+  pendingQ = null; set({ pendingQ: null, _expectType: 'word' });
+  // Fall through to /chat to let the coach adapt now
+  awaitingUser = false;
+}
 
   if (intent === 'repeat') {
     // Local re-ask; do NOT call /chat here
     clearHintTimer();
-    set({ _clarifyText: '' });              // ensure no stale clarify
+    set({ _clarifyText: '' });
     try { await TTS.speak('Sure — here it is again.'); } catch {}
     const again = getState()?.lastCoach || 'Can you say that once more?';
     try { await TTS.speak(again); } catch {}
     startExpecting(10_000);
     awaitingUser = true;
     setStatus('Listening…');
-    return;                                  // stay local, keep mic open
+    return; // repeat really is local
   }
 
-  if (intent === 'skip') {
-    // Advance immediately — let the model pick the next step
+  if (intent === 'skip' || intent === 'dontknow') {
+    // Encourage, clear any grading state, and MOVE ON now (fall through to /chat)
     clearHintTimer();
-    set({ _clarifyText: '' });               // drop any clarify state
-    pendingQ = null;
-    try { await TTS.speak('No worries — we can try a different one.'); } catch {}
-    awaitingUser = false;                    // allow normal flow
-    // NOTE: do NOT return — fall through to /chat so we move on now
-  }
-
-  if (intent === 'dontknow' || intent === 'hint') {
-    // Give a gentle hint and keep listening (no /chat call)
+    set({ _clarifyText: '' });
+    pendingQ = null; set({ pendingQ: null, _expectType: 'word' });
+    try {
+      await TTS.speak(
+        intent === 'skip'
+          ? 'No worries — let’s try a different one.'
+          : 'That’s okay — let’s try a different one.'
+      );
+    } catch {}
+    awaitingUser = false;               // unlock progression
+    // IMPORTANT: do NOT return — fall through to /chat to advance immediately
+  } else if (intent === 'hint') {
+    // Give a quick hint BUT still fall through to /chat so the coach can adapt
     clearHintTimer();
-    set({ _clarifyText: '' });               // avoid getting stuck in clarify
+    set({ _clarifyText: '' });
     const hint = makeHintBoard(pendingQ);
     if (hint) Board.render(hint);
     try { await TTS.speak('Here’s a little hint.'); } catch {}
-    startExpecting(10_000);
-    awaitingUser = true;
-    setStatus('Listening…');
-    return;                                  // stay local, keep mic open
+    pendingQ = null; set({ pendingQ: null, _expectType: 'word' }); // drop local grading so we don’t re-grade
+    awaitingUser = false;               // ensure we don’t “wait forever”
+    // do NOT return — fall through to /chat
   }
 }
 // NEW: confirmHeard coming back from board
@@ -778,7 +878,6 @@ try {
     return;
   }
 
-  // ── ALWAYS-DECIDE: If we have a structured question pending and got user text, classify it
 // ── ALWAYS-DECIDE: If we have a structured question pending and got user text, classify it
 if (text && pendingQ) {
   const J = judgeAnswer(pendingQ, text);
@@ -853,7 +952,7 @@ if (text && pendingQ) {
     const tutorOn = !!(st.tutorActive || age < 18 || st.mode === 'tutor');
 
  const payload = {
-      user_text: text,
+      user_text: _asUserText(text),
       include_seed: false,
       uid: st.uid,
       name: getFirstName(),
@@ -922,6 +1021,26 @@ if (text && pendingQ) {
     }
     setModelTag(out?.model_used || 'model');
 
+// 👇 INSERT HERE (applies to all ages, but only writes last_assessed_at for kids)
+try {
+  const stNow = getState() || {};
+  const isChild = (stNow.mode === 'child') || ((stNow.age ?? 18) < 13);
+  const looksInteractive = /[?？]/.test(coachText) || isInteractive(out?.board);
+
+  // 1) Child-only: mark the baseline assessment as "started" on the first Q/board
+  if (isChild && !stNow.last_assessed_at && looksInteractive) {
+    set({ last_assessed_at: Date.now() });
+  }
+
+  // 2) All ages: record that this session actually started with an interactive turn
+  // (harmless for child/teen/adult; can be used to avoid repeated intros after refresh)
+  if (!stNow.session_started_at && looksInteractive) {
+    set({ session_started_at: Date.now() });
+  }
+} catch {}
+// 👆 END INSERT
+
+    
     // Persist plan JSON if present
     try {
       const plan = extractPlanJSON(coachText);
@@ -943,18 +1062,51 @@ if (text && pendingQ) {
  }
  // expose for sr.js (/decode) fast paths
  set({ pendingQ: pendingQ ? { ...pendingQ, expectType } : null, _expectType: expectType });
-    clearHintTimer();
-    if (pendingQ && expectMs) {
-      hintTimer = setTimeout(() => {
-        const hint = makeHintBoard(pendingQ);
-        if (hint) Board.render(hint);
-      }, Math.max(1500, expectMs - 1000));
-    }
+// ---- hint + fail-safe auto-advance (no-stall) ----
+clearHintTimer();
 
-    // Pre-arm the window so SR is ready the instant TTS ends
-    if (expectMs) {
-      try { startExpecting(expectMs + 4000); } catch {}
-    }
+// kill any previous auto-advance from older turns
+if (window.__autoAdvanceTimer) {
+  clearTimeout(window.__autoAdvanceTimer);
+  window.__autoAdvanceTimer = null;
+}
+
+if (pendingQ && expectMs) {
+  hintTimer = setTimeout(() => {
+    const hint = makeHintBoard(pendingQ);
+    if (hint) Board.render(hint);
+  }, Math.max(1200, expectMs - 1500));
+}
+
+// Pre-arm SR so the mic is hot the instant TTS ends
+if (expectMs) {
+  try { startExpecting(expectMs + 4000); } catch {}
+
+  // ✨ Fail-safe: if no answer arrives by the end of the window, MOVE ON automatically.
+  const thisTurn  = token;                                 // snapshot current turn
+  const snapshotQ = pendingQ ? JSON.stringify(pendingQ) : '';
+
+  window.__autoAdvanceTimer = setTimeout(async () => {
+    // bail if a new turn started or the pending question changed
+    if (thisTurn !== turnToken) return;
+    const stNow = getState();
+    const stillSameQ = snapshotQ === JSON.stringify(stNow?.pendingQ || '');
+    if (!stillSameQ) return;
+
+    // unlock progression and clear local grading state
+    awaitingUser = false;
+    pendingQ = null;
+    set({ pendingQ: null, _expectType: 'word', _clarifyText: '' });
+
+    // optional: gentle nudge before advancing
+    try { if (getState().voiceEnabled) await TTS.speak("Let's try something different."); } catch {}
+
+    // advance the conversation immediately (empty user_text)
+    handleUserTurn('', null, { silent: true });
+    // If you prefer to tag it as an explicit skip instead, use:
+    // handleUserTurn('skip', null, { silent: true });
+  }, expectMs + 1200);
+}
 
     // PRE-RENDER: show any board before TTS so UI matches the prompt
     const allowBoard = (getState().studyEnabled !== false) || !!boardEvent;
@@ -1000,16 +1152,15 @@ try {
    Login bootstrap (unchanged)
    ========================= */
 export function afterLoginBootstrap({ isReturning = false } = {}) {
-  const st = getState();
+  const state = getState();
   const first = getFirstName() || 'friend';
-
   if (isReturning) {
     const msg =
       `Greet me by my first name (${first}). Resume exactly where we left off with the next small step.`;
     return handleUserTurn(msg, null, { silent: true });
   }
 
-  if ((st.age ?? 18) < 13) {
+  if ((state.age ?? 18) < 13) {
     const msg =
       `Greet me by my first name (${first}). Start a quick kid baseline assessment across reading/listening, ` +
       `phonics/letters, math (very easy first), science/general knowledge, and logic/executive function. ` +
