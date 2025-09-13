@@ -1,51 +1,108 @@
-/* ===== Colors & base ===== */
+/* ===============================
+   Sunny — UI Theme & Layout
+   =============================== */
+
+/* ---- Theme variables ---- */
 :root{
-  --bg:#0e1a26; --panel:#0f2235; --panel-2:#0b1b2a; --card:#0c2235;
-  --stroke:#24455f; --soft:#152b40; --text:#cfe7ff; --muted:#88a6c4; --accent:#4db0ff;
+  --bg:#0e1a26;
+  --panel:#0f2235;
+  --panel-2:#0b1b2a;
+  --card:#0c2235;
+  --stroke:#24455f;
+  --soft:#152b40;
+  --text:#cfe7ff;
+  --muted:#88a6c4;
+  --accent:#4db0ff;
 }
+
+/* ---- Base ---- */
 *{box-sizing:border-box}
 html,body{height:100%;background:var(--bg);color:var(--text);-webkit-font-smoothing:antialiased}
 body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
 .hidden{display:none !important}
-.sr-only{position:absolute !important; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0}
+.sr-only{position:absolute !important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 
-/* ===== App grid: Hero → Status → Board → Options → Chat → Input → Auth ===== */
+/* ===============================
+   App Grid
+   Hero → Status → Board → Options → Chat+Input → Auth
+   =============================== */
 #app{
   display:grid;
   grid-template-rows:
-    auto   /* hero */
+    auto   /* hero (0 height if #hero absent) */
     auto   /* status */
     auto   /* board */
     auto   /* options */
-    minmax(240px, 1fr) /* chat messages */
-    auto   /* input bar */
-    auto;  /* auth bar */
+    1fr    /* chat (fills remaining space) */
+    auto;  /* auth */
   gap:12px;
-  min-height:100svh; height:100svh;
+  min-height:100svh;
+  height:100svh;
   padding:12px;
 }
 
-/* Row 0: Hero (structural row; visuals at bottom of file) */
+/* ===============================
+   Row 0 — Hero (compact, image-only)
+   =============================== */
+#hero{
+  position: relative;
+  border-radius: 16px;
+  overflow: hidden;
 
-/* Row 1: Status Bar */
+  /* compact height ~ Study Board */
+  min-height: 240px;
+  height: clamp(220px, 26vh, 280px);
+
+  display: block;         /* no centering grid needed */
+  isolation: isolate;
+
+  /* your header image */
+  background:
+    radial-gradient(900px 400px at 20% -10%, rgba(255,255,255,.40), transparent 60%),
+    radial-gradient(800px 400px at 90% 10%, rgba(205,220,255,.35), transparent 60%),
+    url("/static/01_intro.png") center / cover no-repeat;
+
+  box-shadow: 0 10px 30px rgba(0,0,0,.25);
+}
+
+/* optional soft veil; keep or remove */
+#hero::after{
+  content:"";
+  position:absolute; inset:0;
+  background: linear-gradient(180deg, rgba(255,255,255,.10), rgba(10,20,35,.10) 60%, rgba(10,20,35,.18));
+  backdrop-filter: blur(1.5px);
+  z-index: 0;
+}
+
+/* Hide overlay words completely */
+#hero .hero-inner{ display:none; }
+
+@media (max-width: 640px){
+  #hero{ min-height:220px; height:220px; }
+}
+
+/* ===============================
+   Row 1 — Status Bar
+   =============================== */
 #statusBar{
-  display:flex; justify-content:space-between; align-items:center;
-  gap:10px; padding:8px 12px; border-radius:12px;
-  background:#103051; border:1px solid var(--stroke);
+  display:flex;justify-content:space-between;align-items:center;gap:10px;
+  padding:8px 12px;border-radius:12px;background:#103051;border:1px solid var(--stroke)
 }
 #authStatus{color:var(--muted)}
 #model{color:var(--accent);font-weight:700}
 
-/* Row 2: Study Board */
+/* ===============================
+   Row 2 — Study Board
+   =============================== */
 #studyBoard{
-  background:var(--panel); border:1px solid var(--stroke); border-radius:14px;
-  padding:12px 14px; min-height:220px;
+  background:var(--panel);
+  border:1px solid var(--stroke);
+  border-radius:14px;
+  padding:12px 14px;
+  min-height:220px;
   box-shadow:0 6px 24px rgba(0,0,0,.25) inset, 0 6px 16px rgba(0,0,0,.15);
-}
-/* neutralize any legacy overlay */
-#studyBoard.pane,.pane.board-pane,.pane.board-pane.open{
-  position:static !important; inset:auto !important; transform:none !important;
-  opacity:1 !important; pointer-events:auto !important; height:auto !important;
 }
 #studyBoard .board-title{font-weight:600;color:var(--muted);margin-bottom:10px;font-size:14px}
 #boardContent{min-height:160px}
@@ -54,30 +111,57 @@ body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,
 .quiz-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
 @media (max-width:640px){.quiz-options{grid-template-columns:repeat(2,minmax(0,1fr))}}
 
-/* Row 3: Options */
-.options{background:transparent; border:none; padding:0; margin:0}
+/* ensure any legacy overlay cannot block clicks */
+#studyBoard.pane,.pane.board-pane,.pane.board-pane.open{
+  position:static !important; inset:auto !important; transform:none !important;
+  opacity:1 !important; pointer-events:auto !important; height:auto !important;
+}
+
+/* ===============================
+   Row 3 — Options
+   =============================== */
+.options{background:transparent;border:none;padding:0;margin:0}
 .options[open] > summary{display:none}
 .action-row{
-  display:flex; flex-wrap:wrap; gap:10px; justify-content:center;
+  display:flex;flex-wrap:wrap;gap:10px;justify-content:center;
   padding:8px 0 4px;
 }
 .action-pill{
-  background:var(--panel); color:var(--text);
-  border:1px solid var(--stroke); border-radius:999px;
-  padding:10px 14px; font-size:13px; cursor:pointer
+  background:var(--panel);color:var(--text);
+  border:1px solid var(--stroke);border-radius:999px;
+  padding:10px 14px;font-size:13px;cursor:pointer
 }
 .action-pill.active{outline:2px solid var(--accent)}
 
-/* Row 4: Chat Box (messages only) */
+/* ===============================
+   Row 4 — Chat + Input (merged card)
+   =============================== */
+
+/* Chat container becomes the top half of a single card */
 #chatPane{
-  display:block;
-  background:var(--panel-2); border:1px solid var(--stroke);
-  border-radius:14px; overflow:hidden;
+  display:flex;flex-direction:column;
+  background:var(--panel-2);
+  border:1px solid var(--stroke);
+  border-radius:14px;
+  overflow:hidden;
+  /* visually attach to input row below */
+  border-bottom-left-radius:0;
+  border-bottom-right-radius:0;
+  border-bottom:none;
 }
+
+/* Messages list fills available height */
 #log{
-  height:100%; max-height:52vh; /* grows but won’t crush footer */
-  overflow:auto; padding:10px;
+  flex:1 1 auto;
+  min-height:320px;     /* comfortable floor on large screens */
+  height:auto;
+  max-height:none;      /* no artificial cap */
+  overflow:auto;
+  padding:12px;
+  -webkit-overflow-scrolling:touch;
 }
+
+/* Chat bubbles */
 .bubble{
   display:inline-block; max-width:92%;
   padding:10px 12px; margin:6px 8px; border-radius:12px;
@@ -86,142 +170,76 @@ body{margin:0;font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,
 .bubble.user{background:#0b314d;border-color:#0f4468}
 .bubble.coach{background:#0f263a;border-color:#183a55}
 
-/* Row 5: Input bar */
-.input-row{
-  display:flex; gap:8px; align-items:center;
-  padding:10px; background:var(--panel);
-  border:1px solid var(--stroke); border-radius:12px;
+/* Input row is the bottom half of the same card */
+#inputBar{
+  display:flex;gap:8px;align-items:center;
+  padding:10px;background:var(--panel-2);
+  border:1px solid var(--stroke);
+  border-top:1px solid var(--stroke);
+  border-top-left-radius:0;border-top-right-radius:0;
+  border-bottom-left-radius:14px;border-bottom-right-radius:14px;
+  margin-top:0;position:relative;z-index:1;
 }
 #text{
-  flex:1 1 auto; background:var(--panel-2); color:var(--text);
-  border:1px solid var(--stroke); border-radius:10px; padding:10px 12px;
+  flex:1 1 auto;background:var(--panel);color:var(--text);
+  border:1px solid var(--stroke);border-radius:10px;padding:10px 12px;
 }
-.btn{background:var(--panel); color:var(--text); border:1px solid var(--stroke); border-radius:10px; padding:8px 12px; cursor:pointer}
-.btn.primary{background:var(--accent); color:#0b1721; border:none; font-weight:700}
+.btn{
+  background:var(--panel);color:var(--text);
+  border:1px solid var(--stroke);border-radius:10px;padding:8px 12px;cursor:pointer
+}
+.btn.primary{background:var(--accent);color:#0b1721;border:none;font-weight:700}
 .btn.secondary{background:#0b314d}
 .btn.danger{background:#51202b}
-.btn:disabled{opacity:.6; cursor:not-allowed}
+.btn:disabled{opacity:.6;cursor:not-allowed}
 
-/* Row 6: Auth Bar */
+/* Mobile: ensure tall chat on short screens */
+@media (max-width:720px){
+  #log{min-height:46vh}
+}
+
+/* ===============================
+   Row 5 — Auth Bar (sticky footer)
+   =============================== */
 #authBar{
-  position:sticky; bottom:0; z-index:4;
+  position:sticky;bottom:0;z-index:50;
   background:linear-gradient(180deg, rgba(14,26,38,0) 0%, var(--bg) 38%);
   padding-top:6px;
 }
 .auth-row{
-  display:flex; align-items:center; justify-content:space-between;
-  border:1px solid var(--stroke); border-radius:12px; padding:8px 12px;
+  display:flex;align-items:center;justify-content:space-between;
+  border:1px solid var(--stroke);border-radius:12px;padding:8px 12px;
   background:#0b1b2a;
 }
-.brand{font-weight:700; letter-spacing:.3px}
-.auth-actions{display:flex; gap:8px}
+.brand{font-weight:700;letter-spacing:.3px}
+.auth-actions{display:flex;gap:8px}
 
-/* Dialogs */
-.modal{border:none; padding:0; background:transparent}
+/* ===============================
+   Dialogs / Forms / Media
+   =============================== */
+.modal{border:none;padding:0;background:transparent}
 .modal::backdrop{background:rgba(0,0,0,.55)}
 .modal-inner{
-  background:#0f2235; border:1px solid var(--stroke); border-radius:14px;
-  padding:16px; width:min(640px, 92vw); color:var(--text)
+  background:#0f2235;border:1px solid var(--stroke);border-radius:14px;
+  padding:16px;width:min(640px,92vw);color:var(--text)
 }
 .modal h3{margin:0 0 12px 0}
-.modal-row{display:flex; gap:10px; margin-top:10px; justify-content:flex-end}
-.form-grid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px}
-.form-grid label{display:flex; flex-direction:column; gap:4px; font-size:13px; color:var(--muted)}
+.modal-row{display:flex;gap:10px;margin-top:10px;justify-content:flex-end}
+
+.form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.form-grid label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--muted)}
 .form-grid input,.form-grid select{
-  background:#0b1b2a; color:var(--text); border:1px solid var(--stroke); border-radius:8px; padding:8px 10px
+  background:#0b1b2a;color:var(--text);border:1px solid var(--stroke);border-radius:8px;padding:8px 10px
 }
-.form-grid .row{grid-column:1 / -1; display:flex; gap:10px; justify-content:flex-end}
+.form-grid .row{grid-column:1 / -1;display:flex;gap:10px;justify-content:flex-end}
 
 /* Camera dialog media */
-#cameraVideo{width:100%; max-height:60vh; background:#000; border-radius:10px; margin-bottom:10px}
+#cameraVideo{width:100%;max-height:60vh;background:#000;border-radius:10px;margin-bottom:10px}
 
-/* Links */
-a{color:var(--accent); text-decoration:none}
-/* Keep rows stacked and ensure the footer is on top & clickable */
-#app {
-  display: grid;
-  grid-template-rows: auto auto auto auto 1fr auto auto; /* hero, status, board, options, chat, input, auth */
-  height: 100vh;
-}
-
-/* Normal stacking for content rows */
-#statusBar, #studyBoard, .options, #chatPane, #inputBar {
-  position: relative;
-  z-index: 1;
-}
-
-/* Footer auth bar sits above everything so it receives clicks */
-#authBar {
-  position: sticky;          /* stays visible */
-  bottom: 0;
-  z-index: 50;               /* higher than the options/chat panes */
-  background: rgba(6, 26, 48, 0.95);
-  backdrop-filter: blur(4px);
-  pointer-events: auto;      /* explicitly allow clicks */
-}
-
-/* Make sure the modal sits on the very top when opened */
-dialog.modal {
-  z-index: 1000;
-}
-/* Ensure decorative overlays never eat clicks */
-#boardPreviewWrap,
-.board-overlay {
-  pointer-events: none;
-}
-a:hover{text-decoration:underline}
-
-/* ===== Hero ===== */
-#hero{
-  position: relative;
-  border-radius: 16px;
-  overflow: hidden;
-  min-height: 46vh;        /* immersive header */
-  display: grid;
-  place-items: center;
-  isolation: isolate;      /* for overlay blend */
-  /* Background image + soft glow (place 01_intro.png in /static) */
-  background:
-    radial-gradient(1200px 600px at 20% -10%, rgba(255,255,255,.55), transparent 60%),
-    radial-gradient(1000px 500px at 90% 10%, rgba(205,220,255,.45), transparent 60%),
-    url("/static/01_intro.png") center / cover no-repeat;
-  box-shadow: 0 10px 30px rgba(0,0,0,.25);
-}
-
-/* Frosted veil so text stays readable */
-#hero::after{
-  content:"";
-  position:absolute; inset:0;
-  background: linear-gradient(180deg, rgba(255,255,255,.15), rgba(10,20,35,.10) 60%, rgba(10,20,35,.20));
-  backdrop-filter: blur(2px);
-  z-index: 0;
-}
-
-#hero .hero-inner{
-  position: relative; z-index: 1;
-  text-align: center;
-  padding: 36px 20px;
-}
-
-#hero h1{
-  margin: 0 0 8px 0;
-  font-size: clamp(36px, 6vw, 80px);
-  line-height: 1.02;
-  letter-spacing: .02em;
-  color: #cfd6ff;                  /* soft lavender */
-  text-shadow: 0 2px 18px rgba(62,84,180,.35);
-}
-
-#hero .tag{
-  margin: 0;
-  font-size: clamp(16px, 2.2vw, 28px);
-  font-style: italic;
-  color: rgba(230,240,255,.95);
-  text-shadow: 0 1px 8px rgba(0,0,0,.25);
-}
-
-/* Mobile tweaks */
-@media (max-width: 640px){
-  #hero{ min-height: 40vh; }
-  #hero .tag{ font-size: clamp(14px, 3.8vw, 20px); }
-}
+/* ===============================
+   Safety: layers & clicks
+   =============================== */
+dialog.modal{z-index:1000}
+#statusBar,#studyBoard,.options,#chatPane,#inputBar{position:relative;z-index:1}
+#authBar{pointer-events:auto}
+#boardPreviewWrap,.board-overlay{pointer-events:none}

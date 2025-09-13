@@ -1,5 +1,8 @@
 // /static/modules/state.js  (v9) — single source of truth + persistence
-
+// Add once (e.g., state.js top‑level)
+window.__SUNNY_DEBUG = true; // flip to false for prod
+window.__SUNNY_SESSION = 's' + Math.random().toString(36).slice(2, 7);
+const D = (...a) => window.__SUNNY_DEBUG && console.debug('[Sunny]', window.__SUNNY_SESSION, ...a);
 export const CONFIG = {
   SILENCE_HOLD : 350,
   MAX_UTT      : 5000,
@@ -20,6 +23,7 @@ const DEFAULT_VOICE_BY_LANG = {
   'zh-CN': 'alloy'
 };
 
+/* ---------- In-memory state ---------- */
 /* ---------- In-memory state ---------- */
 const _state = {
   talking: false,
@@ -42,8 +46,16 @@ const _state = {
 
   // Conversation
   lastCoach: '',
-  _lastCoachAt: 0,
+  _lastCoachAt: 0,                  // (legacy) keep for compatibility
+  lastCoachAt: 0,                   // NEW: canonical timestamp in ms
   history: [],                      // [{role, content, t}]
+
+  // Expect/wait window (NEW)
+  awaitingUser: false,
+  expectUntil: 0,
+
+  // Turn ordering (NEW)
+  turnToken: 0,
 
   // Memory
   lastLoginAt: 0,
@@ -70,6 +82,17 @@ function sanitizeUser(u){
   return !u ? null : { uid: u.uid, displayName: u.displayName || '', email: u.email || '' };
 }
 
+// Canonical runtime flags used across SR/TTS/Controller
+const CANON = {
+  talking: false,       // TTS is currently speaking
+  cooldown: false,      // short post-TTS window where SR may be gated
+  awaitingUser: false,  // UI/Board is waiting for user input
+  expectUntil: 0,       // timestamp (ms) until which we accept user input
+  lastCoach: '',        // last coach utterance text (clean)
+  lastCoachAt: 0,       // when the coach last spoke (ms)
+  turnToken: 0,         // monotonically increasing per-turn token
+};
+
 export function getState(){
   return { ..._state, user: sanitizeUser(_state.user) };
 }
@@ -82,6 +105,56 @@ export function set(partial){
     if(_state.profile) saveProfile(_state.uid, _state.profile);
   }
 }
+
+// Time helper
+export function now() { return Date.now(); }
+
+// Mark the last coach utterance (for SR echo guard)
+export function markCoach(text) {
+  const clean = String(text || '').trim();
+  const ts = Date.now();
+
+  // 1) Use set() for the canonical fields (so persistence hooks still run)
+  set({ lastCoach: clean, lastCoachAt: ts });
+
+  // 2) Also update the legacy underscore key directly (bypass any filters)
+  _state._lastCoachAt = ts;
+
+  // 3) Optionally emit a slim change for listeners that track the legacy key specifically
+  try { emit('state:change', { _lastCoachAt: ts }); } catch {}
+}
+
+// TTS talking flag + short cooldown window after speech
+export function setTalking(v) { set({ talking: !!v }); }
+export function startCooldown(ms = 650) {
+  set({ cooldown: true });
+  setTimeout(() => set({ cooldown: false }), ms);
+}
+
+// Expect-window helpers: controller uses these when a quiz/input appears
+export function startExpecting(ms = 10000) {
+  const until = now() + ms;
+  set({ awaitingUser: true, expectUntil: until });
+
+  // Tell SR to temporarily boost sensitivity for this expect window
+  window.dispatchEvent(new CustomEvent('sr:expectBoost'));
+}
+export function stopExpecting() { set({ awaitingUser: false, expectUntil: 0 }); }
+export function isExpecting() {
+  const s = getState();
+  return !!(s.awaitingUser && now() < s.expectUntil);
+}
+
+// Per-turn token: controller increments once per user turn and drops stale replies
+export function nextTurnToken() {
+  const n = (getState().turnToken || 0) + 1;
+  set({ turnToken: n });
+  return n;
+}
+
+// (Optional but handy) Simple event bus passthrough if you already have on/emit:
+// export { on, emit } from './wherever-your-event-bus-lives.js';
+
 
 export function on(evt, cb){
   if(!listeners.has(evt)) listeners.set(evt, new Set());

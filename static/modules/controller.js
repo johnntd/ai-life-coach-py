@@ -4,6 +4,17 @@ import * as API from 'api';
 import * as TTS from 'tts';
 import * as Board from 'board';
 import { appendBubble, setModelTag, setStatus } from 'ui';
+import { rtcConnect } from 'sr';
+import { rtcSpeak, rtcIsActive } from 'sr'; // ⬅ add this import
+import { beginAssistantStream, appendAssistantStream, finalizeAssistantStream } from 'ui';
+window.ONE_ENGINE = true;   // the only flag we use going forward
+window.__rtcGreeted = false;
+
+if (window.__rtcDC && !window.__rtcDC.__logWrap) {
+  const orig = window.__rtcDC.send.bind(window.__rtcDC);
+  window.__rtcDC.send = (msg)=>{ console.debug('[DC SEND]', msg); return orig(msg); };
+  window.__rtcDC.__logWrap = true;
+}
 
 const DEBUG = !!window.DEBUG_CTRL;
 // Never block a turn because of local grading.
@@ -27,6 +38,76 @@ const sig = s => String(s || '')
 let __lastHintSig = '', __lastHintAt = 0;
 const _sig = sig; // alias
 // Parse a candidate detail (works with string fallback too)
+function enableOneEngineRealtime() {
+  if (window.ONE_ENGINE) return;
+  window.ONE_ENGINE = true;
+
+  // 1) One-engine flag
+  window.ONE_ENGINE = true;
+
+  // 2) Suppress REST /chat globally (without touching API module)
+  try {
+    if (!window.__origFetch) {
+      window.__origFetch = window.fetch.bind(window);
+      window.fetch = async function(input, init) {
+        try {
+          const url = (typeof input === 'string') ? input : (input?.url || '');
+          if (url && url.includes('/chat')) {
+            if (window.DEBUG) console.debug('[ONE_ENGINE] /chat suppressed via fetch shim', { url });
+            const body = JSON.stringify({ reply: null, board: null, model_used: 'gpt-4o-realtime' });
+            return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } });
+          }
+        } catch (err) {
+          // fall through to real fetch
+        }
+        return window.__origFetch(input, init);
+      };
+    }
+  } catch (e) {
+    console.warn('[ONE_ENGINE] fetch shim install failed; continuing', e);
+  }
+
+  // 3) Stream Realtime assistant text into chat bubbles
+  let currentRid = null;
+
+  window.addEventListener('rtc:assistant-text', (e) => {
+    window.__streamingCoach = true;
+    const { id, delta } = (e && e.detail) || {};
+    if (!id) return;
+    if (currentRid !== id) {
+      currentRid = id;
+      try { beginAssistantStream(id, ""); } catch {}
+    }
+    if (delta) {
+      try { appendAssistantStream(id, delta); } catch {}
+    }
+  });
+
+window.addEventListener('rtc:assistant-final', (e) => {
+  const detail = (e && e.detail) || {};
+  const id    = detail.id;
+  const text  = (detail.text || "").trim();
+
+  if (!text) return;
+
+  if (id) {
+    // Normal streaming case: ensure a stream exists, then finalize it
+    if (typeof currentRid === 'undefined' || currentRid !== id) {
+      try { beginAssistantStream && beginAssistantStream(id, ""); } catch {}
+    }
+    try { finalizeAssistantStream && finalizeAssistantStream(id, text); } catch {}
+    try { currentRid = null; } catch {}
+  } else {
+    // Non-streaming final (no deltas, no id): append once directly
+    try { appendCoachOnce && appendCoachOnce(text); } catch {}
+  }
+
+  try { setModelTag && setModelTag('gpt-4o-realtime'); } catch {}
+});
+
+  console.debug('[ctrl] ONE_ENGINE wiring active');
+}
+
 function parseCandidate(detail) {
   if (typeof detail === 'string') {
     return { text: detail, route:'stt', type:'open', value:null, conf:1.0 };
@@ -301,15 +382,7 @@ function appendUserOnce(text) {
   lastUserSig = h; lastUserAt = now;
 }
 
-function appendCoachOnce(text) {
-  const now = Date.now(), h = sig(text);
-  if (!h) return;
-  if (h === lastCoachSig && (now - lastCoachAt) < DEDUPE_MS) return;
-  appendBubble('coach', text);
-  pushHistory('assistant', text);
-  lastCoachSig = h; lastCoachAt = now;
-  try { window.__lastCoachText = text; } catch {}
-}
+
 
 /* =========================
    Plan JSON (lightweight)
@@ -384,7 +457,55 @@ function drainQueue() {
   // Defer 1 tick so busy=false fully settles
   setTimeout(() => { handleUserTurn(next.text, next.boardEvent, next.opts); }, 0);
 }
+// --- STT normalization + heuristics ---
 
+const __SR_LAST = { sig: "", at: 0 };
+
+const LETTER_SOUND_SYLLABLES = {
+  b: ["b","ba","buh","beh","bee","be","bi","bo","bu"],
+  // add more letters later if you want (keep it small/safe)
+};
+
+function normalizeSttForExpect(raw, expectType) {
+  let s = String(raw || "").trim();
+  s = s.replace(/^[“”"']+|[“”"']+$/g, "");   // strip quotes
+  s = s.replace(/[.!?]+$/g, "");             // strip trailing punctuation
+  s = s.replace(/\s+/g, " ").trim();         // collapse spaces
+  if (!s) return "";
+
+  const low = s.toLowerCase();
+  // ignore fillers
+  if (/^(mhm|hmm+|uh|um|erm|mmm)$/.test(low)) return "";
+
+  if (expectType === "letter" || expectType === "phoneme" || expectType === "sound") {
+    if (/^[a-z]$/i.test(s)) return s.toUpperCase(); // already a single letter
+
+    // very short alpha → map to a letter if it looks like a letter-sound syllable
+    if (/^[a-z]{1,4}$/i.test(low)) {
+      const lead = low.charAt(0);
+      if (LETTER_SOUND_SYLLABLES[lead]?.includes(low)) return lead.toUpperCase();
+      if (/^[bcdfghjklmnpqrstvwxyz][aeiou]$/i.test(low)) return lead.toUpperCase(); // e.g. "ba" → "B"
+    }
+  }
+  return s;
+}
+
+function looksSentenceLikeAfterNormalize(s) {
+  const t = String(s || "").trim();
+  if (!t) return false;
+  if (/\s/.test(t)) return true;   // has a space → likely a sentence/phrase
+  if (t.length > 12) return true;  // long single token
+  return false;
+}
+
+function isDuplicateStt(s, windowMs = 1500) {
+  const now = Date.now();
+  const sig = (s || "").toLowerCase();
+  if (__SR_LAST.sig === sig && now - __SR_LAST.at < windowMs) return true;
+  __SR_LAST.sig = sig;
+  __SR_LAST.at = now;
+  return false;
+}
 
 /* =========================
    Wiring (idempotent)
@@ -395,35 +516,232 @@ export function initController() {
     return;
   }
   window[WIRE_KEY] = true;
+// One-engine: single source of truth + simple log
+window.ONE_ENGINE = true;
+console.debug('[ctrl] ONE_ENGINE active');
+
+// Hook assistant text coming from Realtime → chat UI (once)
+if (!window.__ctrlRtcAssistantHooked) {
+  window.addEventListener("rtc:assistant-final", (e) => {
+    const text = (e.detail?.text || "").trim();
+    if (!text) return;
+
+    // One-engine render path: prefer UI.appendBubble directly
+    if (window.UI && typeof UI.appendBubble === "function") {
+      UI.appendBubble("coach", text);
+    } else {
+      // minimal fallback—does not change layout IDs/classes
+      const host =
+        document.querySelector("[data-chat-list]") ||
+        document.getElementById("chat-list") ||
+        document.getElementById("chat") ||
+        document.body;
+      const li = document.createElement("div");
+      li.className = "bubble coach";
+      li.textContent = text;
+      host.appendChild(li);
+    }
+
+    try { set({ _lastCoachAt: Date.now() }); } catch {}
+  });
+
+  // Optional: keep the streaming hook if you already had it
+  window.addEventListener("rtc:assistant-text", () => { /* no-op */ });
+
+  window.__ctrlRtcAssistantHooked = true;
+}
+
+// --- BEGIN: one-engine first-gesture greet fallback ---
+if (!window.__ctrlOneEngineHelloGuard) {
+  window.addEventListener('speech:final', (e) => {
+    // Only in one-engine mode; ignore if already greeted
+    if (!window.ONE_ENGINE || window.__rtcGreeted) return;
+
+    const txt = String(e?.detail?.text || '').trim().toLowerCase();
+    // Only treat very short “hello-like” gestures as the unlock signal
+    if (!txt || /\b(hi|hey|hello|yo|sup|bonjour|hola|alors)\b/.test(txt)) {
+      // Resolve a first name from state (robust but non-invasive)
+      let name = "";
+      try {
+        const st = (typeof getState === 'function' ? (getState() || {}) : (window.__APP_STATE__ || {}));
+        name =
+          st?.user?.firstName || st?.user?.firstname ||
+          st?.profile?.firstName || st?.profile?.firstname ||
+          st?.firstName || st?.firstname || "";
+
+        if (!name && typeof st?.user?.name === 'string') name = st.user.name.split(' ')[0];
+        if (!name && typeof st?.profile?.name === 'string') name = st.profile.name.split(' ')[0];
+        if (typeof name !== 'string') name = "";
+        name = name.trim();
+      } catch {}
+
+      const instr = name
+        ? `Please greet ${name} by name and ask one welcoming starter question.`
+        : `Please greet the learner and ask one welcoming starter question.`;
+
+      try {
+        window.__rtcDC?.send(JSON.stringify({
+          type: 'response.create',
+          response: { instructions: instr, modalities: ['audio'] }
+        }));
+        window.__rtcGreeted = true;
+      } catch {}
+      // Swallow this "hello" so it isn't treated as an answer
+      return;
+    }
+  });
+  window.__ctrlOneEngineHelloGuard = true;
+}
+// --- END: one-engine first-gesture greet fallback ---
+// Optional: tag the model in the status bar once
+try { UI.setModelTag('realtime'); } catch {}
+
+// --- ONE-ENGINE wiring + connect ---
+try {
+  // Single source of truth flag; I won't introduce new ones
+
+  // Wire UI/stream handlers exactly once
+  if (!window.__ONE_ENGINE_WIRED) {
+    enableOneEngineRealtime?.();          // sets up rtc:assistant-* listeners, disables /chat path
+    window.__ONE_ENGINE_WIRED = true;
+  }
+} catch (e) {
+  console.warn('[ctrl] enableOneEngineRealtime failed; continuing', e);
+}
+
+// Bring up OpenAI Realtime (WebRTC) once. Do not auto-connect anywhere else.
+setTimeout(() => {
+  try {
+    if (!window.__RTC_CONNECTING && typeof rtcConnect === 'function') {
+      window.__RTC_CONNECTING = true;     // prevents accidental double calls
+      console.log('[rtc] calling rtcConnect() from controller');
+      rtcConnect({ kickoff: true }).catch(err => {
+        console.error('[rtc] connect failed', err);
+        window.__RTC_CONNECTING = false;  // allow retry if it failed
+      });
+    } else if (typeof rtcConnect !== 'function') {
+      console.warn('[rtc] rtcConnect not found (sr.js export missing?)');
+    }
+  } catch (e) {
+    console.error('[rtc] init error', e);
+    window.__RTC_CONNECTING = false;
+  }
+}, 50);
 
   // If you keep an AbortController at module scope, reuse it:
   // let __speechAbort;
   if (typeof __speechAbort !== 'undefined' && __speechAbort) __speechAbort.abort?.();
   __speechAbort = new AbortController();
 
-  window.addEventListener('speech:final', async (e) => {
-    const cand = parseCandidate(e?.detail);
-    const txt  = String(cand.text || '').trim();
-    if (DEBUG) console.debug('[ctrl] speech:final received cand:', cand);
-    if (!txt && cand.value == null) return;
+// === ONE-ENGINE: wire assistant text → chat bubbles ===
+if (!window.__rtcCoachWired) {
+  window.__rtcCoachWired = true;
 
-   // Drop near-duplicate speech within a short window
-   const h = sig(txt);
-   if (h && h === lastSpeechSig && (Date.now() - lastSpeechAt) < SPEECH_DEDUPE_MS) {
-     if (DEBUG) console.debug('[ctrl] dropped near-duplicate speech');
-     return;
-   }
-   lastSpeechSig = h; lastSpeechAt = Date.now();
+  // Minimal helper to render Sunny's line no matter which UI function exists
+  const renderCoachLine = (txt) => {
+    const line = (txt || "").trim();
+    if (!line) return;
+    try {
+      if (typeof appendCoachOnce === "function") return appendCoachOnce(line);
+      if (window.UI && typeof window.UI.appendCoachOnce === "function") return window.UI.appendCoachOnce(line);
+      if (typeof addChat === "function") return addChat("coach", line);
+      // Fallback: console (won't crash)
+      console.log("[coach]", line);
+    } catch {}
+  };
 
-    // Drop identical duplicate while busy (prevents triple-queue)
-    if (busy && _queuedTurn && sig(_queuedTurn.text) === sig(txt)) {
-      if (DEBUG) console.debug('[ctrl] dropped duplicate queued turn');
+  // Stream deltas (optional typing preview)
+  window.addEventListener("rtc:assistant-text", (e) => {
+    // If you have a typing indicator API, you could update it here with e.detail.full
+    // Example: UI.setCoachTyping(e.detail.full)
+  });
+
+// Final assembled assistant text → commit bubble (legacy path)
+window.addEventListener("rtc:assistant-final", (e) => {
+  if (window.__streamingCoach) return;
+  if (window.ONE_ENGINE) return;   // One-Engine uses the streaming finalizer above
+
+  console.debug('[final-legacy] fired');  // ← add this line here
+
+  const final = (e?.detail?.text || "").trim();
+  if (!final) return;
+  renderCoachLine(final);
+  try {
+    const st = (typeof getState === 'function') ? (getState() || {}) : {};
+    set({ _lastCoachAt: Date.now(), awaitingUser: true, _expectType: (st._expectType || 'word') });
+    setStatus('Listening…');
+  } catch {}
+});
+}
+
+window.addEventListener('speech:final', async (e) => {
+  const cand = parseCandidate(e?.detail);
+  const txt  = String(cand.text || '').trim();
+  if (DEBUG) console.debug('[ctrl] speech:final received cand:', cand);
+  if (!txt && cand.value == null) return;
+
+  // 1) Post-TTS freeze guard (unchanged)
+  try {
+    const st = getState() || {};
+    const lastCoachAt = st._lastCoachAt || 0;
+    if (Date.now() - lastCoachAt < 700) {
+      if (DEBUG) console.debug('[ctrl] drop: within post-TTS freeze');
       return;
     }
+  } catch {}
 
-    if (txt) return handleUserTurn(txt);
-  }, { signal: __speechAbort.signal });
+  // 2) Echo guard (unchanged)
+  if (looksLikeEchoOfCoach(txt)) {
+    if (DEBUG) console.debug('[ctrl] drop: looks like coach echo');
+    return;
+  }
 
+  // 3) De-dupe while busy (unchanged)
+  if (busy && _queuedTurn && sig(_queuedTurn.text) === sig(txt)) {
+    if (DEBUG) console.debug('[ctrl] dropped duplicate queued turn');
+    return;
+  }
+
+  // 4) Expect-type aware gating (UPDATED: normalize first, then gate)
+  let exp = 'word';
+  try { exp = String((getState()?._expectType) || 'word').toLowerCase(); } catch {}
+
+  // Normalize first so short tokens like "Ba." become "B" before checks
+  const norm = normalizeSttForExpect(txt, exp);
+  if (!norm) {
+    if (DEBUG) console.debug('[ctrl] drop: empty/filler after normalize', { raw: txt });
+    return;
+  }
+
+  const SHORT_EXPECTS = new Set(['phoneme','letter','sound','yn','yesno','number','choice']);
+  if (SHORT_EXPECTS.has(exp)) {
+    // only drop if it STILL looks sentence-like AFTER normalization
+    if (looksSentenceLikeAfterNormalize(norm) || norm.length > 24) {
+      if (DEBUG) console.debug('[ctrl] drop: sentence-like after normalize while expecting', exp, { norm });
+      try { startExpecting(8000); } catch {}
+      try { set({ awaitingUser: true }); } catch {}
+      setStatus('Listening…');
+      return;
+    }
+  } else {
+    // exp === 'word' → keep your existing ultra-short junk filter
+    if (_isVeryShortNonNumeric && _isVeryShortNonNumeric(norm)) {
+      if (DEBUG) console.debug('[ctrl] drop: very short non-numeric noise');
+      return;
+    }
+  }
+
+  // 5) Near-duplicate speech de-dupe (use normalized text)
+  const h = sig(norm);
+  if (h && h === lastSpeechSig && (Date.now() - lastSpeechAt) < SPEECH_DEDUPE_MS) {
+    if (DEBUG) console.debug('[ctrl] dropped near-duplicate speech');
+    return;
+  }
+  lastSpeechSig = h; lastSpeechAt = Date.now();
+
+  // 6) Forward normalized text to the core handler
+  handleUserTurn(norm);
+}, { signal: __speechAbort.signal });
   // Board quick echo (don’t send to server)
   window.addEventListener('board:user-echo', (e) => {
     const txt = (e.detail ?? '').toString().trim();
@@ -447,15 +765,59 @@ export function initController() {
     setStatus('Listening…');
   });
 
-  // Drain queued answers when TTS ends — attach ONCE
-  if (!window[TTS_KEY]) {
-    window.addEventListener('tts:ended', () => {
-      if (DEBUG) console.debug('[ctrl] tts:ended → drainQueue');
-      if (!busy) drainQueue();
-      setTimeout(() => { if (!busy) drainQueue(); }, 120);
-    });
-    window[TTS_KEY] = true;
-  }
+// React when SR actually starts listening (not on TTS timing)
+
+// --- SR ambiguity/router probes (log-only; safe to remove later) ---
+if (!window.__srAmbigProbe) {
+  window.addEventListener('sr:prompt', (e) => {
+    console.log('[probe] sr:prompt', e?.detail); // {kind:'repeat'|'type', text:...}
+  });
+  window.addEventListener('sr:confirm-guess', (e) => {
+    console.log('[probe] sr:confirm-guess', e?.detail); // {token, guess, type}
+  });
+  // Already have speech:final logs elsewhere, but keep one here for correlation
+  window.addEventListener('speech:final', (e) => {
+    console.log('[probe] speech:final', e?.detail);
+  });
+  window.__srAmbigProbe = true;
+}
+
+if (!window.__ctrlSRListening) {
+  window.addEventListener('sr:listening', () => {
+    const st  = (typeof getState === 'function') ? (getState() || {}) : {};
+    const exp = st._expectType || st?.pendingQ?.expectType || 'word';
+    // One-Engine: greet + kickoff exactly once when SR is truly listening
+    if (window.ONE_ENGINE && !window.__rtcGreeted) {
+      setTimeout(() => {
+        try { __greetAndKickoffByState(); } catch (e) { console.warn('[ctrl] kickoff failed', e); }
+      }, 60);
+    }
+
+    // Build minimal meta payload per expect type
+    let meta = {};
+    if (exp === 'letter') {
+      const letter =
+        (st.pendingQ && (st.pendingQ.letter || st.pendingQ.target)) ||
+        st._targetLetter || '';
+      if (letter) meta.letter = String(letter).toLowerCase();
+      meta.mode = 'sound'; // default phonics mode
+    } else if (exp === 'choice') {
+      meta.options = Array.isArray(st.pendingQ?.options) ? st.pendingQ.options : [];
+    } // number/yn/word need no extra meta
+
+    // Tell SR what shape of answer we expect RIGHT NOW
+    try {
+      window.dispatchEvent(new CustomEvent('sr:setExpect', { detail: { type: exp, meta } }));
+      if (window.DEBUG_SR) console.debug('[ctrl→sr] setExpect via event', { type: exp, meta });
+    } catch {}
+
+    // Probe + drain queued turns after SR is truly listening
+    try { console.log('[probe] sr:listening expectType =', exp); } catch {}
+    if (!busy) drainQueue();
+    setTimeout(() => { if (!busy) drainQueue(); }, 120);
+  });
+  window.__ctrlSRListening = true;
+}
 
   if (DEBUG) console.debug('[ctrl] initController: wired');
 }
@@ -753,389 +1115,219 @@ function _asUserText(x) {
   if (typeof x === 'object' && typeof x.text === 'string') return x.text;
   return String(x);
 }
+
+
+// Detects prompts that expect a numeric answer (sequence blanks, "what comes next", "how many", etc.)
+function _extractNumberIntentFromText(t) {
+  const s = String(t || '');
+
+  // e.g., "2, 4, 6, __, 10" or any ", __" / ", ___" / ", ?"/"blank"
+  const hasBlankSeq =
+    /(?:^|[^\d])\d+\s*,\s*\d+(?:\s*,\s*\d+)*\s*,\s*(?:__|_+|\?|blank\b)/i.test(s);
+
+  // e.g., "what number comes next", "comes next", "fill in the blank"
+  const nextLike =
+    /\b(what\s+number\s+comes\s+next|comes\s+next|fill\s+in\s+the\s+blank)\b/i.test(s);
+
+  // e.g., "how many", "sum up", "add up", "total"
+  const explicitNum =
+    /\b(how\s+many|sum\s+up|add\s+up|total|count)\b/i.test(s);
+
+  return (hasBlankSeq || nextLike || explicitNum) ? { kind: 'number' } : null;
+}
+
+// --- Echo & sentence-like guards ---
+function looksLikeEchoOfCoach(txt) {
+  const st = (typeof getState === 'function') ? (getState() || {}) : {};
+  const coach = (st.lastCoach || (typeof window !== 'undefined' ? window.__lastCoachText : '') || '').trim();
+  if (!coach) return false;
+
+  const now = Date.now();
+  const lastAt = st._lastCoachAt || (typeof lastCoachAt !== 'undefined' ? lastCoachAt : 0);
+  // Only treat as echo if it's very soon after we spoke
+  if ((now - lastAt) > 4000) return false;
+
+  const a = sig(txt), b = sig(coach);
+  if (!a || !b) return false;
+
+  // Easy substring match for multi-word echoes
+  if (a.length >= 12 && (b.includes(a) || a.includes(b))) return true;
+
+  // Token overlap (simple Jaccard-ish)
+  const ta = new Set(a.split(' ').filter(Boolean));
+  const tb = new Set(b.split(' ').filter(Boolean));
+  if (ta.size >= 3) {
+    const inter = [...ta].filter(t => tb.has(t)).length;
+    const ratio = inter / Math.max(ta.size, 1);
+    if (ratio >= 0.6) return true;
+  }
+  return false;
+}
+
+function _isSentenceLike(s) {
+  const clean = String(s || '').trim();
+  if (!clean) return false;
+  const words = clean.split(/\s+/).filter(Boolean);
+  return words.length >= 3 || /[.?!,;:]/.test(clean);
+}
+
+// Detects prompts that expect a letter/phonics answer, e.g.:
+// "What sound does the letter "C" make?" or "Say the sound of 'b'".
+function _extractLetterIntentFromText(t) {
+  const s = String(t || '');
+
+  // Common phrasings
+  // what sound does the letter "C" make?
+  let m = s.match(/\bwhat\s+sound\s+does\s+the\s+letter\s*["'“”]?([A-Za-z])["'“”]?\s*make\b/i);
+  if (m) return { letter: m[1], mode: 'sound' };
+
+  // what sound does "c" make?
+  m = s.match(/\bwhat\s+sound\s+does\s*["'“”]?([A-Za-z])["'“”]?\s*make\b/i);
+  if (m) return { letter: m[1], mode: 'sound' };
+
+  // say the sound of the letter "B"
+  m = s.match(/\bsay\s+the\s+sound\s+of\s+(?:the\s+letter\s+)?["'“”]?([A-Za-z])["'“”]?\b/i);
+  if (m) return { letter: m[1], mode: 'sound' };
+
+  // the letter "b" — what sound?
+  m = s.match(/\bthe\s+letter\s*["'“”]?([A-Za-z])["'“”]?\b.*\b(sound|make|says?)\b/i);
+  if (m) return { letter: m[1], mode: 'sound' };
+
+  // fallback: generic “letter <x>” combined with “sound”
+  m = s.match(/\bletter\s*["'“”]?([A-Za-z])["'“”]?\b/i);
+  if (m && /\bsound|phonics?\b/i.test(s)) return { letter: m[1], mode: 'sound' };
+
+  return null;
+}
+
+// SR routing compat: update global state and notify sr.js
+function _setExpect(type, meta = {}) {
+  try { set({ _expectType: type }); } catch {}
+  try { window.dispatchEvent(new CustomEvent('sr:setExpect', { detail: { type, meta } })); } catch {}
+}
+
+// Strong, cross-module dedupe for assistant bubbles
+
+
+function appendCoachOnce(text) {
+  const raw = (text ?? "").toString();
+  // Normalize to collapse whitespace & invisible chars so near-identical lines dedupe
+  const norm = raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, "") // zero-widths
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!norm) return;
+
+  const now = Date.now();
+  const DEDUPE_MS = window.COACH_DEDUPE_MS || 4000;
+
+  // Prefer your existing sig() if available; otherwise use normalized text
+  const h = (typeof sig === "function") ? sig(norm) : norm;
+
+  const lastH   = window.__lastCoachSig || null;
+  const lastN   = window.__lastCoachNorm || null;
+  const lastAt  = window.__lastCoachAt || 0;
+
+  // If either hash OR normalized text matches within the window, skip
+  if ((h === lastH || norm === lastN) && (now - lastAt) < DEDUPE_MS) return;
+
+  // Append once
+  appendBubble('coach', raw);
+  pushHistory('assistant', raw);
+
+  // Share dedupe state globally so multiple modules can see it
+  window.__lastCoachSig  = h;
+  window.__lastCoachNorm = norm;
+  window.__lastCoachAt   = now;
+}
+
 /* =========================
    Core turn handler (queues while busy)
    ========================= */
-export async function handleUserTurn(text = '', boardEvent = null, opts = {}) {
-  text = _asUserText(text);    
-  const st = getState();
-  if (!st.uid) { setStatus('Please sign in to use Sunny.'); return; }
+// === DROP-IN: One-engine aware user turn handler ===
+async function handleUserTurn(userText = "", boardEvent = null) {
+  const txt = (userText || "").toString().trim();
+  const st  = (typeof getState === 'function') ? (getState() || {}) : {};
+  if (typeof setStatus === "function") setStatus("Thinking…");
 
-// Voice-only confirm for clarify UI (Yes/No or repeat same text)
-if (text && typeof getState === 'function' && getState()._clarifyText) {
-  const last = getState()._clarifyText || '';
-  const t = String(text).trim().toLowerCase();
-
-  // If they repeat the same thing, auto-confirm YES
-  if (sig(text) === sig(last)) {
-    if (typeof __clarifyActive !== 'undefined') __clarifyActive = false;
-    set({ _clarifyText: '' });
-    return handleUserTurn(last, null, opts); // submit as confirmed
-  }
-
-  // Explicit YES (add more languages if you like)
-  if (/^(yes|yep|yeah|y)$/i.test(t)) {
-    if (typeof __clarifyActive !== 'undefined') __clarifyActive = false;
-    set({ _clarifyText: '' });
-    return handleUserTurn(last, null, opts);
-  }
-
-  // Explicit NO
-  if (/^(no|nope|nah|n)$/i.test(t)) {
-    if (typeof __clarifyActive !== 'undefined') __clarifyActive = false; // re-ask cleanly
-    try { await TTS.speak('No problem — say it one more time!'); } catch {}
-    startExpecting(10_000); awaitingUser = true; setStatus('Listening…');
-    return;
-  }
-
-  // Clarify is active, but user said something else → drop it politely
-  if (DEBUG) console.debug('[ctrl] clarify guard dropped:', text);
-  return;
-}
-
-// If user gave a meta-intent while a question is pending, handle — but NEVER stall
-if (text && pendingQ) {
-  const intent = __intent(text);
-  // Allow “bored / something else / let's …” to pivot immediately
-const topicShift = /\b(let'?s|can we|i want to|i wanna|i would like to|i'm bored|this is boring|another|something else|different)\b/i;
-if (topicShift.test(String(text))) {
-  clearHintTimer();
-  set({ _clarifyText: '' });
-  pendingQ = null; set({ pendingQ: null, _expectType: 'word' });
-  // Fall through to /chat to let the coach adapt now
-  awaitingUser = false;
-}
-
-  if (intent === 'repeat') {
-    // Local re-ask; do NOT call /chat here
-    clearHintTimer();
-    set({ _clarifyText: '' });
-    try { await TTS.speak('Sure — here it is again.'); } catch {}
-    const again = getState()?.lastCoach || 'Can you say that once more?';
-    try { await TTS.speak(again); } catch {}
-    startExpecting(10_000);
-    awaitingUser = true;
-    setStatus('Listening…');
-    return; // repeat really is local
-  }
-
-  if (intent === 'skip' || intent === 'dontknow') {
-    // Encourage, clear any grading state, and MOVE ON now (fall through to /chat)
-    clearHintTimer();
-    set({ _clarifyText: '' });
-    pendingQ = null; set({ pendingQ: null, _expectType: 'word' });
-    try {
-      await TTS.speak(
-        intent === 'skip'
-          ? 'No worries — let’s try a different one.'
-          : 'That’s okay — let’s try a different one.'
-      );
-    } catch {}
-    awaitingUser = false;               // unlock progression
-    // IMPORTANT: do NOT return — fall through to /chat to advance immediately
-  } else if (intent === 'hint') {
-    // Give a quick hint BUT still fall through to /chat so the coach can adapt
-    clearHintTimer();
-    set({ _clarifyText: '' });
-    const hint = makeHintBoard(pendingQ);
-    if (hint) Board.render(hint);
-    try { await TTS.speak('Here’s a little hint.'); } catch {}
-    pendingQ = null; set({ pendingQ: null, _expectType: 'word' }); // drop local grading so we don’t re-grade
-    awaitingUser = false;               // ensure we don’t “wait forever”
-    // do NOT return — fall through to /chat
-  }
-}
-// NEW: confirmHeard coming back from board
-if (boardEvent?.kind === 'choice' && boardEvent?.id === 'confirmHeard') {
-  const saidYes = /yes/i.test(String(boardEvent.choice || ''));
-  if (saidYes) {
-    const last = (getState()?._clarifyText) || '';
-    set({ _clarifyText: '' });
-    return handleUserTurn(last, null, opts); // submit buffered text
-  } else {
-    try { await TTS.speak('No problem — say it one more time!'); } catch {}
-    startExpecting(10_000);
-    awaitingUser = true;
-    setStatus('Listening…');
-    return;
-  }
-}
-
-  // Do not auto-advance with empty input while awaiting a user answer
-  if (awaitingUser && !text && !boardEvent) {
-    if (DEBUG) console.debug('[ctrl] blocked: awaiting user input');
-    return;
-  }
-// Tell SR a new turn has started (so it can ignore any pre-ask blips)
-try {
-  window.dispatchEvent(new CustomEvent('ctrl:turn:begin', { detail: { ts: Date.now(), text } }));
-  // Small SR hold while we wait for the model reply
-  window.dispatchEvent(new CustomEvent('sr:hold', { detail: { ms: 900 } }));
-} catch {}
-  // If a turn is in flight and this "text" is identical to the one we’re already processing, ignore.
-  if (busy && text && sig(text) === sig(inflightUserText)) {
-    if (DEBUG) console.debug('[ctrl] ignored duplicate in-flight text');
-    return;
-  }
-
-// ── ALWAYS-DECIDE: If we have a structured question pending and got user text, classify it
-if (text && pendingQ) {
-  const J = judgeAnswer(pendingQ, text);
-
-  if (J.verdict === 'correct') {
-    if (DEBUG) console.debug('[ctrl] correct → continue', { text, pendingQ });
-    pendingQ = null; set({ pendingQ: null, _expectType: 'word' });
-    // Fall through to /chat to keep the conversation flowing
-  }
-
-  else if (J.verdict === 'incorrect') {
-    if (NEVER_BLOCK_ANSWERS) {
-      // Optional: nudge, but DO NOT block
-      try { await TTS.speak(pendingQ?.hint || defaultHintFor(pendingQ)); } catch {}
-      // Clear pending so we don't re-grade on the next blip
-      pendingQ = null; set({ pendingQ: null, _expectType: 'word' });
-      // Fall through to /chat
-    } else {
-      console.debug('[ctrl] incorrect → hint + keep window', { text, pendingQ });
-      await handleIncorrect(text, pendingQ);
-      return; // (legacy blocking path if you ever flip the flag)
-    }
-  }
-
-  else if (J.verdict === 'ambiguous') {
-    if (NEVER_BLOCK_ANSWERS) {
-      // Do not launch clarify UI; just let /chat handle it
-      pendingQ = null; set({ pendingQ: null, _expectType: 'word', _clarifyText: '' });
-      // Fall through to /chat
-    } else {
-      const now = Date.now();
-      const h = sig(text);
-      if (h && h === __lastClarifySig && (now - __lastClarifyAt) < 1500) {
-        if (DEBUG) console.debug('[ctrl] suppressed duplicate clarify');
-        return;
-      }
-      __lastClarifySig = h; __lastClarifyAt = now;
-      if (DEBUG) console.debug('[ctrl] ambiguous → clarify UI', { text, pendingQ });
-      set({ _clarifyText: text }); // stash for confirm
-      __clarifyActive = true;
-      clarifyHeardUI(text);
-      startExpecting(12_000);
-      awaitingUser = true;
-      setStatus('Did I hear you right?');
-      return; // (legacy blocking path)
-    }
-  }
-}
-
-  if (busy) {
-    if (text || boardEvent) queueTurn(text, boardEvent, opts);
-    return;
-  }
-
-  let token;
+  // Always show user's bubble immediately
   try {
-    busy = true;
-    if (DEBUG) console.debug('[ctrl] handleUserTurn begin:', { text, boardEvent });
+    if (txt) {
+      if (typeof appendUserOnce === "function") appendUserOnce(txt);
+      else if (window.UI && typeof window.UI.appendUserOnce === "function") window.UI.appendUserOnce(txt);
+      else if (typeof addChat === "function") addChat("user", txt);
+    }
+  } catch {}
 
-    if (text && !opts.silent) appendUserOnce(text);
-    inflightUserText = text || ''; // track for duplicate suppression while busy
+  // ONE-ENGINE: let Realtime produce the assistant reply (audio + text) by itself.
+  // We do NOT call /chat for text when there is no board event.
+  const ONE_ENGINE = (typeof window.ONE_ENGINE !== 'undefined') ? !!window.ONE_ENGINE : true;
 
-    setStatus('Thinking…');
-    token = ++turnToken;
+    // GREET-ONLY: short hello with no auto-start in One-Engine mode
+  if (ONE_ENGINE && !boardEvent && /^\s*(hi|hello|hey)\b/i.test(txt)) {
+    try {
+      const first = (typeof getFirstName === 'function' ? (getFirstName() || '') : '') || 'there';
+      const dc = window.__rtcDC;
+      if (dc && typeof dc.send === 'function') {
+        dc.send(JSON.stringify({
+          type: 'response.create',
+          response: { instructions: `Hi ${first}!`, modalities: ['audio','text'] }
+        }));
+      }
+    } catch {}
+    try { startExpecting(8000); } catch {}
+    try { set({ awaitingUser: true }); } catch {}
+    if (typeof setStatus === "function") setStatus("Listening…");
+    return;
+  }
+  // If there is no board event, just arm the expect window and return.
+  if (ONE_ENGINE && !boardEvent) {
+    try { startExpecting(12000); } catch {}
+    try { set({ awaitingUser: true }); } catch {}
+    if (typeof setStatus === "function") setStatus("Listening…");
+    return;
+  }
 
-    const interpreterOn = (st.mode === 'interpreter');
-    const targetLang = interpreterOn
-      ? (st.currentLang || st.profileLang || 'en-US')
-      : (st.profileLang || st.currentLang || 'en-US');
-
-    const age = st.age ?? 18;
-    const tutorOn = !!(st.tutorActive || age < 18 || st.mode === 'tutor');
-
- const payload = {
-      user_text: _asUserText(text),
-      include_seed: false,
-      uid: st.uid,
-      name: getFirstName(),
-      age: st.age,
-      mode: st.mode,
-      lang: targetLang,
-      profile_lang: st.profileLang,
-      no_lang_guess: !interpreterOn,
-      interpreter: interpreterOn,
-      tutor: tutorOn,
-      study: !!st.studyEnabled,
-      history: st.history.slice(-12),
-      prefs: st.prefs,
-      memory: { plan_json: st.plan_json, last_assessed_at: st.last_assessed_at },
-      board_event: boardEvent
+  // If we DO have a board event, call /chat strictly for board updates.
+  // (Server should ignore length/tone clamps and return { board } when appropriate.)
+  try {
+    const payload = {
+      lang: st?.lang || "en-US",
+      profile_lang: st?.profile_lang || "en-US",
+      interpreter: false,
+      no_lang_guess: true,
+      study: true,
+      text: txt || undefined,
+      board_event: boardEvent || undefined
     };
 
-    let out;
-    try {
-      out = await API.chat(payload);
-    } catch (err) {
-      console.error('[controller] chat error', err);
-      setStatus('Network error');
-      return;
-    }
-    if (token !== turnToken) { return; }
+    const out = await API.chat(payload); // keep your existing API wrapper
 
-    const reply = (out?.reply || '').trim().replace(/^$begin:math:text$dev$end:math:text$\s*/i,'');
-    if (!reply && !out?.board) { setStatus('Ready'); return; }
-
-    // Prefer chat reply unless board snippet is distinct content
-    const snippet = boardSnippet(out?.board);
-    const rSig = sig(reply), sSig = sig(snippet);
-    let coachText = reply || snippet || '';
-    if (reply && snippet && (rSig === sSig || rSig.includes(sSig) || sSig.includes(rSig))) {
-      coachText = reply;
-    }
-    if (text && sig(coachText) === sig(text)) {
-      coachText = '';
-    }
-
-    if (coachText) {
-      // Suppress near-duplicate question while we’re already expecting an answer
-      if (awaitingUser && coachText) {
-        const st3 = getState();
-        const lastCoachText = (st3?.lastCoach || '').trim();
-        const lastCoachAt = st3?._lastCoachAt || 0;
-        if (lastCoachText && coachText.trim() === lastCoachText && (Date.now() - lastCoachAt) < 10000) {
-          coachText = ''; // don't repeat
-        }
-      }
-      appendCoachOnce(coachText);
-
-      // (Keep legacy math-hint, but it won't trigger if we already judged earlier.)
-      if (text && pendingQ && (pendingQ.kind==='add' || pendingQ.kind==='sub')) {
-        let guess = parseNumberLike(text);
-        if (Number.isFinite(guess) && guess !== pendingQ.answer) {
-          const hint = makeHintBoard(pendingQ);
-          if (hint) Board.render(hint);
-        }
-        if (Number.isFinite(guess)) pendingQ = null;
-      }
-
-      set({ lastCoach: coachText, _lastCoachAt: Date.now() });
-      try { window.dispatchEvent(new CustomEvent('coach:utterance', { detail: coachText })); } catch {}
-    }
-    setModelTag(out?.model_used || 'model');
-
-// 👇 INSERT HERE (applies to all ages, but only writes last_assessed_at for kids)
-try {
-  const stNow = getState() || {};
-  const isChild = (stNow.mode === 'child') || ((stNow.age ?? 18) < 13);
-  const looksInteractive = /[?？]/.test(coachText) || isInteractive(out?.board);
-
-  // 1) Child-only: mark the baseline assessment as "started" on the first Q/board
-  if (isChild && !stNow.last_assessed_at && looksInteractive) {
-    set({ last_assessed_at: Date.now() });
-  }
-
-  // 2) All ages: record that this session actually started with an interactive turn
-  // (harmless for child/teen/adult; can be used to avoid repeated intros after refresh)
-  if (!stNow.session_started_at && looksInteractive) {
-    set({ session_started_at: Date.now() });
-  }
-} catch {}
-// 👆 END INSERT
-
-    
-    // Persist plan JSON if present
-    try {
-      const plan = extractPlanJSON(coachText);
-      if (plan) set({ plan_json: plan, last_assessed_at: Date.now() });
-    } catch {}
-
-    // Decide whether to expect an answer
-    const expecting = willExpectAnswer(coachText, out?.board);
-    const expectMs  = expecting ? (isInteractive(out?.board) ? 20_000 : 10_000) : 0;
-    awaitingUser = !!expectMs;
-
-    // Track simple questions and schedule a helpful hint near timeout
-  pendingQ = coachText ? parseQuestion(coachText) : null;
- // Tell SR/decoder what shape of answer we expect
- let expectType = 'word';
- if (pendingQ) {
-   if (['add','sub','fingers','afterNum'].includes(pendingQ.kind)) expectType = 'number';
-   else if (['phonics','afterLetter'].includes(pendingQ.kind))       expectType = 'letter';
- }
- // expose for sr.js (/decode) fast paths
- set({ pendingQ: pendingQ ? { ...pendingQ, expectType } : null, _expectType: expectType });
-// ---- hint + fail-safe auto-advance (no-stall) ----
-clearHintTimer();
-
-// kill any previous auto-advance from older turns
-if (window.__autoAdvanceTimer) {
-  clearTimeout(window.__autoAdvanceTimer);
-  window.__autoAdvanceTimer = null;
-}
-
-if (pendingQ && expectMs) {
-  hintTimer = setTimeout(() => {
-    const hint = makeHintBoard(pendingQ);
-    if (hint) Board.render(hint);
-  }, Math.max(1200, expectMs - 1500));
-}
-
-// Pre-arm SR so the mic is hot the instant TTS ends
-if (expectMs) {
-  try { startExpecting(expectMs + 4000); } catch {}
-
-  // ✨ Fail-safe: if no answer arrives by the end of the window, MOVE ON automatically.
-  const thisTurn  = token;                                 // snapshot current turn
-  const snapshotQ = pendingQ ? JSON.stringify(pendingQ) : '';
-
-  window.__autoAdvanceTimer = setTimeout(async () => {
-    // bail if a new turn started or the pending question changed
-    if (thisTurn !== turnToken) return;
-    const stNow = getState();
-    const stillSameQ = snapshotQ === JSON.stringify(stNow?.pendingQ || '');
-    if (!stillSameQ) return;
-
-    // unlock progression and clear local grading state
-    awaitingUser = false;
-    pendingQ = null;
-    set({ pendingQ: null, _expectType: 'word', _clarifyText: '' });
-
-    // optional: gentle nudge before advancing
-    try { if (getState().voiceEnabled) await TTS.speak("Let's try something different."); } catch {}
-
-    // advance the conversation immediately (empty user_text)
-    handleUserTurn('', null, { silent: true });
-    // If you prefer to tag it as an explicit skip instead, use:
-    // handleUserTurn('skip', null, { silent: true });
-  }, expectMs + 1200);
-}
-
-    // PRE-RENDER: show any board before TTS so UI matches the prompt
-    const allowBoard = (getState().studyEnabled !== false) || !!boardEvent;
+    // ---- DO NOT TTS here in one-engine mode ----
+    // Render Study Board if present and allowed
+    const allowBoard = (st.studyEnabled !== false) || !!boardEvent;
     if (out?.board && allowBoard) {
-      try { Board.render(out.board); } catch (e) { console.warn('[ctrl] board render failed (pre-render)', e); }
+      try { Board.render(out.board); } catch (e) { console.warn('[ctrl] board render failed', e); }
     } else if (!allowBoard) {
-      Board.clear();
-    }
-    // Pre-block SR to avoid the tiny gap before the audio element fires 'play'
-    try {
-      if (coachText && getState().voiceEnabled) {
-        window.dispatchEvent(new CustomEvent('tts:started', { detail: { reason: 'prestart' } }));
-        await TTS.speak(coachText); // tts.js will also fire real started/ended
-      }
-    } catch (e) {
-      console.warn('[controller] TTS speak failed', e);
-    } finally {
-      if (expectMs) startExpecting(expectMs);  // refresh window “from now”
-      else          stopExpecting();
+      try { Board.clear(); } catch {}
     }
 
+    // If server also returned a textual reply, we **display** it but do not speak (RTC will speak its own lines).
+    const coachText = (out?.reply || "").trim();
+    if (coachText) {
+      try {
+        if (typeof appendCoachOnce === "function") appendCoachOnce(coachText);
+        else if (window.UI && typeof window.UI.appendCoachOnce === "function") window.UI.appendCoachOnce(coachText);
+        else if (typeof addChat === "function") addChat("coach", coachText);
+      } catch {}
+    }
 
-
-    setStatus('Ready');
+  } catch (err) {
+    console.warn("[ctrl] /chat for board event failed", err);
   } finally {
-    busy = false;
-    inflightUserText = ''; // clear after the turn truly ends
-    drainQueue();
-    if (text || boardEvent) awaitingUser = false; // unlock after a real user action
+    try { startExpecting(12000); } catch {}
+    try { set({ awaitingUser: true }); } catch {}
+    if (typeof setStatus === "function") setStatus("Listening…");
   }
 }
 /* =========================
@@ -1147,6 +1339,48 @@ try {
     handleUserTurn(String(txt || ''));
   };
 } catch {}
+
+/* =========================
+   Greet + kickoff by state (one-engine)
+   ========================= */
+function __greetAndKickoffByState() {
+  try {
+    if (!window.ONE_ENGINE) return;
+    if (window.__rtcGreeted) return; // already greeted by sr.js or earlier
+    const dc = window.__rtcDC;
+    if (!dc || typeof dc.send !== 'function') return;
+
+    const st = (typeof getState === 'function') ? (getState() || {}) : {};
+    const first = (typeof getFirstName === 'function' ? (getFirstName() || '') : '') || 'friend';
+
+    const assessed = (typeof planAssessed === 'function')
+      ? !!planAssessed()
+      : !!(st.last_assessed_at || st.plan?.assessed_v1 || st.assessed_v1);
+
+    const resumeId = (typeof planResumeSectionId === 'function')
+      ? (planResumeSectionId() || null)
+      : (st.plan?.resume_section_id || st.resume_section_id || st.next_section_id || null);
+
+
+    let instructions = "";
+    if (resumeId) {
+      instructions = `Please greet ${first} by name and resume exactly where you left off in the last section. Keep it short and get started.`;
+    } else if (!assessed) {
+      instructions = `Please greet ${first} by name and immediately start a quick baseline assessment across reading/listening, phonics/letters, math (very easy first), science/general knowledge, and logic/executive function. Ask ONE very short question at a time; keep it encouraging and age-appropriate.`;
+    } else {
+      instructions = `Please greet ${first} by name and ask how you can help today. Keep the greeting to one short sentence.`;
+    }
+
+    dc.send(JSON.stringify({
+      type: 'response.create',
+      response: { instructions, modalities: ['audio','text'] }
+    }));
+    window.__rtcGreeted = true; // prevent double kickoff
+  } catch (e) {
+    console.warn('[ctrl] __greetAndKickoffByState failed', e);
+  }
+}
+
 
 /* =========================
    Login bootstrap (unchanged)

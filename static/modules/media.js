@@ -16,11 +16,13 @@ export function closeCamera(){ try{ stream?.getTracks().forEach(t=>t.stop()); }c
 export function captureAndSend(){
   const c=els.cameraCanvas, v=els.cameraVideo; const ctx=c.getContext('2d');
   c.width=v.videoWidth; c.height=v.videoHeight; ctx.drawImage(v,0,0,c.width,c.height);
-  c.toBlob(async (blob)=>{ if(!blob) return; const fd=new FormData(); fd.append('file', blob, 'snapshot.png');
-    const res=await analyze(fd); if(res.text) appendBubble('coach', res.text); if(res.board) Board.render(res.board);
+  c.toBlob(async (blob)=>{ if(!blob) return;
+    const res=await analyze(blob, '(snapshot)');
+    if(res.text) appendBubble('coach', res.text); if(res.board) Board.render(res.board);
+
   }, 'image/png');
 }
 export async function handleFile(file){
-  const fd=new FormData(); fd.append('file', file);
-  const res=await analyze(fd); if(res.text) appendBubble('coach', res.text); if(res.board) Board.render(res.board);
-}
+  const res=await analyze(file);
+  if(res.text) appendBubble('coach', res.text); if(res.board) Board.render(res.board);
+ }

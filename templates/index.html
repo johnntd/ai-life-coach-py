@@ -23,17 +23,17 @@
 <script type="importmap">
 {
   "imports": {
-    "api": "/static/modules/api.js?v=100",
-    "state": "/static/modules/state.js?v=100",
-    "ui": "/static/modules/ui.js?v=100",
-    "auth": "/static/modules/auth.js?v=100",
-    "controller": "/static/modules/controller.js?v=125",
-    "sr": "/static/modules/sr.js?v=125",
-    "tts": "/static/modules/tts.js?v=125",
-    "board": "/static/modules/board.js?v=100",
-    "media": "/static/modules/media.js?v=100",
-    "/static/firebase-init.js": "/static/firebase-init.js?v=100",
-    "/static/app.js": "/static/app.js?v=100"
+    "api": "/static/modules/api.js?v=150",
+    "state": "/static/modules/state.js?v=151",
+    "ui": "/static/modules/ui.js?v=199",
+    "auth": "/static/modules/auth.js?v=150",
+    "controller": "/static/modules/controller.js?v=215",
+    "sr": "/static/modules/sr.js?v=221",
+    "tts": "/static/modules/tts.js?v=150",
+    "board": "/static/modules/board.js?v=150",
+    "media": "/static/modules/media.js?v=150",
+    "/static/firebase-init.js": "/static/firebase-init.js?v=150",
+    "/static/app.js": "/static/app.js?v=150"
   }
 }
 </script>
@@ -69,7 +69,7 @@
   <!-- Row 1: Status Bar -->
   <div id="statusBar">
     <span id="authStatus">Please sign in to use Sunny.</span>
-    <span id="model">Model: —</span>
+    <span id="model" data-model-tag>Model: —</span>
   </div>
 
   <!-- Row 2: Study Board -->
@@ -94,7 +94,7 @@
 
   <!-- Row 4: Chat Box (messages only) -->
   <section id="chatPane" aria-label="Conversation area">
-    <main id="log" aria-live="polite" aria-label="Conversation log"></main>
+    <main id="log" data-chat-list aria-live="polite" aria-label="Conversation log"></main>
   </section>
 
   <!-- Row 5: Type message + Send -->

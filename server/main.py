@@ -1,5 +1,6 @@
 # server/main.py — Sunny app with detailed logging & diagnostics
-import os, io, re, json, random, base64, time, logging, hashlib, unicodedata
+import os, io, re, json, random, base64, time, logging, hashlib, unicodedata, tempfile, subprocess, shutil
+import urllib.request, urllib.error
 from typing import Any, Dict, List, Optional, Tuple, DefaultDict
 from collections import defaultdict
 from pathlib import Path
@@ -11,7 +12,8 @@ from fastapi.responses import FileResponse, Response, JSONResponse, PlainTextRes
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-
+from fastapi import HTTPException
+import requests  # ← needed for /rt/ephemeral
 # ---------- Logging setup ----------
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
 logging.basicConfig(
@@ -33,6 +35,11 @@ TTS_MODEL         = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")    # set to "tts-1
 TRANSCRIBE_MODEL  = os.getenv("TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
 ALLOWED_ORIGINS   = os.getenv("ALLOWED_ORIGINS", "*")
 CHAT_TEMPERATURE  = float(os.getenv("CHAT_TEMPERATURE", "0.4"))  # stable default
+
+# NEW: Realtime config (model + default voice)
+REALTIME_MODEL    = os.getenv("REALTIME_MODEL", "gpt-4o-realtime-preview-2024-12-17")
+REALTIME_VOICE    = os.getenv("REALTIME_VOICE", "alloy")
+OPENAI_REALTIME_SESS_URL = "https://api.openai.com/v1/realtime/sessions"
 
 def _mask(s: Optional[str]) -> str:
     if not s: return ""
@@ -611,6 +618,23 @@ def _norm(s: str) -> str:
     s = re.sub(r"\s+", " ", s)
     # remove common edge punctuation without using \p classes
     return s.strip(" .,!?:;“”’'\"`()[]{}<>¡¿。！？、…·•-—–")
+
+def _post_openai_json(path: str, payload: dict) -> dict:
+    """Minimal POST helper for endpoints not (yet) in the SDK."""
+    url = f"https://api.openai.com{path}"
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {os.getenv('OPENAI_API_KEY','')}",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+    
 # ---------- /decode ----------
 @app.post("/decode")
 async def decode(
@@ -1076,67 +1100,306 @@ def _guess_short_lang(s: str) -> str:
     return ""
 
 # ---------- /transcribe ----------
-@app.post("/transcribe")
-async def transcribe(request: Request, file: UploadFile = File(...), lang: Optional[str] = None):
-    def _short(code: str) -> str:
-        return (code or "en").split("-")[0].lower()
 
+log = logging.getLogger("sunny")
+
+MAGIC_WEBM = b"\x1a\x45\xdf\xa3"  # EBML
+MAGIC_OGGS = b"OggS"
+
+
+def guess_lang(s: str, prefer_short: str) -> str:
+    if not s:
+        return prefer_short
+    # minimal heuristic; keep yours if you prefer
+    if any("\u3040" <= ch <= "\u30ff" for ch in s): return "ja"
+    if any("\u4e00" <= ch <= "\u9fff" for ch in s): return "zh"
+    if any("\uac00" <= ch <= "\ud7a3" for ch in s): return "ko"
+    if any(ch in "ñáéíóúü¡¿" for ch in s.lower()): return "es"
+    return "en" if any(ch.isascii() and ch.isalpha() for ch in s) else prefer_short
+
+def sniff_container(head: bytes) -> str:
+    if head.startswith(MAGIC_OGGS):
+        return "ogg"
+    if head.startswith(MAGIC_WEBM):
+        return "webm"
+    return "unknown"
+
+@app.post("/transcribe")
+async def transcribe(request: Request, file: UploadFile = File(...), lang: str | None = None):
+    import os, re, shutil, subprocess, tempfile, typing as t
+    from fastapi import Request, UploadFile, File
+
+    # ---- helpers (pure, deterministic) --------------------------------------
+    LETTER_ALIASES: dict[str, t.Set[str]] = {
+        "a": {"a","ay","ei"},
+        "b": {"b","bee","be"},
+        "c": {"c","cee","see"},
+        "d": {"d","dee"},
+        "e": {"e","ee"},
+        "f": {"f","ef","eff"},
+        "g": {"g","gee","jee"},
+        "h": {"h","aitch"},
+        "i": {"i","eye"},
+        "j": {"j","jay"},
+        "k": {"k","kay"},
+        "l": {"l","el","ell"},
+        "m": {"m","em","emm"},
+        "n": {"n","en","enn"},
+        "o": {"o","oh"},
+        "p": {"p","pee","pea"},
+        "q": {"q","cue","queue"},
+        "r": {"r","ar","arr"},
+        "s": {"s","ess"},
+        "t": {"t","tee"},
+        "u": {"u","you","yew"},
+        "v": {"v","vee"},
+        "w": {"w","double u","double-u","double you","doubleyou","doubleu"},
+        "x": {"x","ex"},
+        "y": {"y","why"},
+        "z": {"z","zee","zed"},
+    }
+
+    def _short(s: str) -> str:
+        s = (s or "").lower()
+        return "en" if s.startswith("en") else (s.split("-")[0] or "en")
+
+    def _clean_letters(s: str) -> str:
+        # keep letters / spaces / hyphens; drop other punctuation
+        return re.sub(r"[^A-Za-z\s\-]", " ", s or "").strip()
+
+    # Coerce STT text to a single A–Z where possible
+    def coerce_letter(txt: str, expected: str | None = None) -> str | None:
+        if not txt:
+            return None
+
+        # 1) single-character direct
+        t0 = txt.strip()
+        if len(t0) == 1 and t0.isalpha():
+            return t0.upper()
+
+        # 2) normalize tokens
+        s = _clean_letters(txt).lower()
+        s_norm = " ".join(s.split())
+
+        # special case "double u"
+        if "double u" in s_norm or "double-u" in s_norm:
+            return "W"
+
+        # 3) alias map: full-string match (e.g., "zee", "see")
+        for L, names in LETTER_ALIASES.items():
+            if s_norm in names:
+                return L.upper()
+
+        # 4) alias map: token-by-token match
+        for tok in s_norm.replace("-", " ").split():
+            for L, names in LETTER_ALIASES.items():
+                if tok in names or tok == L:
+                    return L.upper()
+
+        # 5) phonics relative to expected letter (e.g., "buh", "sss", "ba/be/bi/bo/bu")
+        if expected:
+            L = expected.strip().upper()[:1]
+            if L and L.isalpha():
+                lower = s_norm.replace(" ", "")
+                # repeated consonant, e.g., "ssss", "mmm"
+                if re.fullmatch(rf"{L.lower()}+", lower):
+                    return L
+                # L + vowel ("ba", "be", …) or L + "uh/ah/eh/ih/oh"
+                if re.fullmatch(rf"{L.lower()}(a|e|i|o|u|y)", lower) or \
+                   re.fullmatch(rf"{L.lower()}(uh|ah|eh|ih|oh)", lower):
+                    return L
+
+        # 6) last chance: first isolated ASCII letter token inside text
+        m = re.search(r"\b([A-Za-z])\b", s_norm)
+        if m:
+            return m.group(1).upper()
+
+        return None
+
+    # ---- request & query parsing --------------------------------------------
     prefer_short = _short(lang or request.query_params.get("lang") or request.headers.get("accept-language") or "en")
-    ctype  = (file.content_type or "audio/webm").lower()
-    name   = getattr(file, "filename", "audio.webm") or "audio.webm"
-    log.info("/transcribe prefer=%s ctype=%s name=%s", prefer_short, ctype, name)
+    exp_type = (request.query_params.get("expType") or "").lower().strip()  # e.g., "letter"
+    expected_letter = (request.query_params.get("expectedLetter") or "").strip()
+    ctype  = (file.content_type or "application/octet-stream").lower()
+    name   = getattr(file, "filename", "") or "speech.bin"
+
+    # Optional STT hints (Whisper ignores most; we still log for traceability)
+    prompt   = request.query_params.get("prompt") or ""
+    # NOTE: temperature/best_of/beam_size/max_len are *not* supported by the OpenAI
+    # transcription API; keeping them out of kwargs avoids 400s.
+    log.info("/transcribe prefer=%s ctype=%s name=%s expType=%s expected=%s prompt=%s",
+             prefer_short, ctype, name, exp_type, expected_letter or "-", (prompt[:60] + "…") if len(prompt) > 60 else prompt)
 
     if not client:
         return {"ok": True, "text": "", "lang": prefer_short, "used_lang": prefer_short, "model_used": "dev"}
 
     try:
         data = await file.read()
-        log.info("/transcribe bytes=%d", len(data or b""))
-        buf = io.BytesIO(data)
-        try: buf.name = name
-        except Exception: pass
+        nbytes = len(data or b"")
+        log.info("/transcribe bytes=%d", nbytes)
 
-        def guess_lang(s: str) -> str:
-            if not s: return ""
-            if re.search(r"[\uAC00-\uD7A3]", s): return "ko"                       # Hangul
-            if re.search(r"[\u3040-\u309F\u30A0-\u30FF]", s): return "ja"           # Hiragana/Katakana
-            if re.search(r"[\u4E00-\u9FFF]", s): return "zh"                        # CJK
-            if re.search(r"[đăâêôơưáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệóòỏõọốồổỗộúùủũụứừửữựíìỉĩịýỳỷỹỵ]", s, flags=re.I):
-                return "vi"                                                         # Vietnamese
-            if re.search(r"[ñáéíóúü¡¿]", s, flags=re.I): return "es"                # Spanish
-            if re.search(r"[A-Za-z]", s): return "en"                                # default Latin
-            return prefer_short
+        if not data:
+            return {"ok": True, "text": "", "lang": prefer_short, "used_lang": prefer_short, "model_used": TRANSCRIBE_MODEL}
 
-        def call_stt(force_lang: Optional[str]) -> tuple[str, str]:
-            """Return (text, language_from_api_or_empty). No verbose_json → no 400s."""
-            buf.seek(0)
-            kw = {"model": TRANSCRIBE_MODEL, "file": buf}
+        head = data[:8]
+        cont = sniff_container(head)
+        log.info("/transcribe sniff=%s head=%s", cont, head.hex(" "))
+
+        # write original payload to a temp file with matching extension
+        suf = ".ogg" if cont == "ogg" else ".webm" if cont == "webm" else ".bin"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suf) as tmpin:
+            tmp_path = tmpin.name
+            tmpin.write(data)
+
+        def call_stt_path(path: str, force_lang: str | None) -> tuple[str, str]:
+            kw = {"model": TRANSCRIBE_MODEL, "file": open(path, "rb")}
             if force_lang:
-                kw["language"] = force_lang  # 'en','vi','es','ja','ko','zh'
+                kw["language"] = force_lang
+            if prompt:
+                kw["prompt"] = prompt
             r = client.audio.transcriptions.create(**kw)
             txt = (getattr(r, "text", "") or "").strip()
-            # Some models may attach a .language, most don't. We'll guess if absent.
             lang_found = (getattr(r, "language", "") or "").lower()
             return txt, lang_found
 
-        # Pass 1: preferred language
-        txt, lang_found = call_stt(prefer_short)
-        used_short = (lang_found or guess_lang(txt) or prefer_short)
+        # Pass 1: prefer English when expType=letter
+        lang_forced = "en" if exp_type == "letter" else prefer_short
 
-        # Pass 2: auto-detect if empty
+        try:
+            txt, lang_found = call_stt_path(tmp_path, lang_forced)
+        except Exception as e1:
+            log.warning("Primary STT failed (%s), will try auto-lang", e1)
+            txt, lang_found = "", ""
+
         if not txt:
-            txt2, lang_found2 = call_stt(None)
-            if txt2:
-                txt = txt2
-                used_short = (lang_found2 or guess_lang(txt2) or prefer_short)
-                log.info("/transcribe fallback(auto) len=%d used=%s", len(txt), used_short)
+            try:
+                txt, lang_found = call_stt_path(tmp_path, None)
+            except Exception as e2:
+                log.warning("Auto-lang retry failed: %s", e2)
+                txt, lang_found = "", ""
 
+        # Optionally transcode to WAV and retry if still empty
+        if not txt and shutil.which("ffmpeg"):
+            with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmpw:
+                wav_path = tmpw.name
+            input_args = ["-f", "ogg"] if cont == "ogg" else []
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-nostdin", "-y", "-fflags", "+genpts",
+                *input_args, "-i", tmp_path,
+                "-ac", "1", "-ar", "16000", "-vn", "-f", "wav", wav_path,
+            ]
+            try:
+                subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                try:
+                    txt, lang_found = call_stt_path(wav_path, lang_forced)
+                    if not txt:
+                        txt, lang_found = call_stt_path(wav_path, None)
+                finally:
+                    try: os.remove(wav_path)
+                    except Exception: pass
+            except subprocess.CalledProcessError as e2:
+                err_txt = (e2.stderr or b"").decode("utf-8", "ignore").strip()
+                log.warning("WAV fallback failed: %s", err_txt)
+
+        # If we still have nothing → return empty (client falls back to /decode)
+        if not txt:
+            return {"ok": True, "text": "", "lang": prefer_short, "used_lang": prefer_short, "model_used": TRANSCRIBE_MODEL}
+
+        used_short = (lang_found or prefer_short)
+
+        # ---- POST-SHAPE for structured expectations -------------------------
+        if exp_type == "letter":
+            shaped = coerce_letter(txt, expected_letter or None)
+            log.info("/transcribe letter: raw=%r → shaped=%r (expected=%s)", txt, shaped, expected_letter or "-")
+            return {
+                "ok": True,
+                "text": txt,                 # always return what Whisper heard
+                "shaped": shaped or "",      # A–Z when we can coerce
+                "lang": prefer_short,
+                "used_lang": used_short,
+                "model_used": TRANSCRIBE_MODEL,
+            }
+
+        # default: pass raw STT text through
         return {"ok": True, "text": txt, "lang": prefer_short, "used_lang": used_short, "model_used": TRANSCRIBE_MODEL}
 
     except Exception as e:
         log.exception("/transcribe failed outer: %s", e)
         return {"ok": False, "text": "", "lang": prefer_short, "used_lang": prefer_short, "model_used": TRANSCRIBE_MODEL}
 
+def stt_fallback_transcode_path(src_path: str, prefer_short: str):
+    """
+    If ffmpeg exists, transcode to robust WAV (mono 16k) and retry.
+    If not, make one more API call on original file without language hint.
+    """
+    try:
+        have_ffmpeg = bool(shutil.which("ffmpeg"))
+    except Exception:
+        have_ffmpeg = False
+
+    if not have_ffmpeg:
+        # No ffmpeg → try one more shot without forcing language.
+        with open(src_path, "rb") as fh:
+            r = client.audio.transcriptions.create(model=TRANSCRIBE_MODEL, file=fh)
+            txt = (getattr(r, "text", "") or "").strip()
+            lang_found = (getattr(r, "language", "") or "").lower()
+            return txt, lang_found
+
+    with tempfile.TemporaryDirectory() as td:
+        out_path = os.path.join(td, "speech.wav")
+        cmd = ["ffmpeg", "-y", "-i", src_path, "-ac", "1", "-ar", "16000", out_path]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(out_path, "rb") as wav:
+            r = client.audio.transcriptions.create(model=TRANSCRIBE_MODEL, file=wav, language=prefer_short)
+            txt = (getattr(r, "text", "") or "").strip()
+            lang_found = (getattr(r, "language", "") or "").lower()
+            return txt, lang_found
+
+
+    # If ffmpeg is available, transcode to WAV 16k mono (most robust)
+    if not shutil.which("ffmpeg"):
+        # No ffmpeg → try calling the API again without language hint (sometimes helps)
+        with open(src_path, "rb") as fh:
+            fh.name = os.path.basename(src_path)
+            r = client.audio.transcriptions.create(model=TRANSCRIBE_MODEL, file=fh)
+            txt = (getattr(r, "text", "") or "").strip()
+            lang_found = (getattr(r, "language", "") or "").lower()
+            return txt, lang_found
+
+    import subprocess, shutil, tempfile, os
+    with tempfile.TemporaryDirectory() as td:
+        out_path = os.path.join(td, "speech.wav")
+        cmd = ["ffmpeg", "-y", "-i", src_path, "-ac", "1", "-ar", "16000", out_path]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        with open(out_path, "rb") as wav:
+            wav.name = "speech.wav"
+            r = client.audio.transcriptions.create(model=TRANSCRIBE_MODEL, file=wav, language=prefer_short)
+            txt = (getattr(r, "text", "") or "").strip()
+            lang_found = (getattr(r, "language", "") or "").lower()
+            return txt, lang_found
+# --- Optional WAV fallback ---
+def stt_fallback_transcode(data: bytes, prefer_short: str):
+    with tempfile.TemporaryDirectory() as td:
+        in_path  = os.path.join(td, "speech.webm")
+        out_path = os.path.join(td, "speech.wav")
+        with open(in_path, "wb") as f:
+            f.write(data)
+
+        # Convert to 16kHz mono PCM WAV
+        cmd = ["ffmpeg", "-y", "-i", in_path, "-ac", "1", "-ar", "16000", out_path]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        with open(out_path, "rb") as wav:
+            wav.name = "speech.wav"
+            r = client.audio.transcriptions.create(
+                model=TRANSCRIBE_MODEL,
+                file=wav,
+                language=prefer_short
+            )
+            txt = (getattr(r, "text", "") or "").strip()
+            lang_found = (getattr(r, "language", "") or "").lower()
+            return txt, lang_found
 # ---------- /health ----------
 @app.get("/health")
 async def health(net: Optional[int] = 0):
@@ -1144,6 +1407,92 @@ async def health(net: Optional[int] = 0):
             "models": {"primary": PRIMARY_MODEL, "fallback": FALLBACK_MODEL, "tts": TTS_MODEL, "stt": TRANSCRIBE_MODEL}}
     log.info("/health %s", info)
     return info
+
+
+
+@app.post("/rt/ephemeral")
+async def mint_realtime_ephemeral():
+    """
+    Mint a short-lived Realtime session for the browser (WebRTC).
+    Returns { client_secret: { value: <string> }, model: <string> }.
+    """
+
+    # --- Config
+    api_key = globals().get("OPENAI_API_KEY") or os.getenv("OPENAI_API_KEY", "")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="OPENAI_API_KEY missing")
+
+    # Prefer REALTIME_MODEL; fall back safely if PRIMARY_MODEL isn't realtime.
+    rt_env  = globals().get("REALTIME_MODEL") or os.getenv("REALTIME_MODEL")
+    pm_env  = globals().get("PRIMARY_MODEL") or os.getenv("PRIMARY_MODEL", "")
+    realtime_model = rt_env or (pm_env if ("realtime" in (pm_env or "")) else None) \
+        or "gpt-4o-realtime-preview-2024-12-17"
+
+    if pm_env and "realtime" not in pm_env and not rt_env:
+        # Helpful server-side breadcrumb to spot misconfig quickly
+        print(f"[sunny][warn] PRIMARY_MODEL='{pm_env}' is not a Realtime model; "
+              f"using '{realtime_model}' for /rt/ephemeral")
+
+    stt_model      = globals().get("TRANSCRIBE_MODEL") or os.getenv("TRANSCRIBE_MODEL", "gpt-4o-mini-transcribe")
+    realtime_voice = globals().get("TTS_VOICE") or os.getenv("TTS_VOICE", "alloy")
+
+    # --- Load Sunny prompt (preloaded or from file)
+    instructions = (globals().get("COACH_PROMPT_TEXT") or "").strip()
+    if not instructions:
+        try:
+            project_root = Path(__file__).resolve().parent.parent
+            prompt_path = project_root / "prompts" / "coach_system_prompt.md"
+            instructions = prompt_path.read_text(encoding="utf-8").strip()
+        except Exception:
+            instructions = ("You are Sunny, an age-appropriate AI life/study coach. "
+                            "Use tools to update the Study Board and recognizer. Keep turns short.")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    instructions += (
+        f"\n\n## Runtime Constraints ({now_iso})\n"
+        "- Respond in English (en-US) only unless the learner explicitly requests a supported language (ES/VI/JA/KO/ZH).\n"
+        "- Keep prompts ≤ 2 sentences and feedback ≤ 4 sentences.\n"
+    )
+
+    # --- Create Realtime session
+    payload = {
+        "model": realtime_model,
+        "voice": realtime_voice,
+        "modalities": ["text", "audio"],
+        "turn_detection": {"type": "server_vad"},
+        "input_audio_transcription": {"model": stt_model, "language": "en"},
+        "instructions": instructions,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "OpenAI-Beta": "realtime=v1",
+        "Accept": "application/json",
+    }
+    url = "https://api.openai.com/v1/realtime/sessions"
+
+    try:
+        r = requests.post(url, headers=headers, data=json.dumps(payload), timeout=15)
+    except requests.RequestException as e:
+        raise HTTPException(status_code=502, detail=f"OpenAI Realtime unreachable: {e}")
+
+    if r.status_code >= 400:
+        try:
+            err = r.json()
+        except Exception:
+            err = {"error": r.text}
+        raise HTTPException(status_code=r.status_code, detail=err)
+
+    data = r.json() or {}
+    token = (data.get("client_secret") or {}).get("value")
+    if not token or not isinstance(token, str):
+        raise HTTPException(status_code=502, detail="No client_secret.value returned from OpenAI")
+
+    # Return a minimal, unambiguous shape
+    return JSONResponse(
+        content={"client_secret": {"value": token}, "model": realtime_model},
+        status_code=200,
+    )
 
 # ---------- /debug endpoints ----------
 @app.get("/debug/info")

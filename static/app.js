@@ -164,11 +164,6 @@ function boot() {
     }
   });
 
-  // SR → controller
-  window.addEventListener('speech:final', (e) =>
-    import('controller').then(m => m.handleUserTurn(e.detail))
-  );
-
   // Auto resume after TTS
   window.addEventListener('tts:started', () => { try { SR.stop(); } catch {} });
   window.addEventListener('tts:ended',   () => { if (getState().voiceEnabled) { try { SR.start(); } catch {} } });

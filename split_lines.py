@@ -63,6 +63,11 @@ def split_file(src_path: Path, lines_per: int = 500, outdir: Path | None = None)
                 # rotate file
                 if (i - 1) % lines_per == 0:
                     if fout:
+                        # ensure header exists before closing
+                        if pending_header:
+                            fout.write(f"=== {filename} PART {part_idx}/{total_parts} ===\n")
+                            pending_header = False
+                        fout.write("\n" + f"=== END PART {part_idx}/{total_parts} ===\n")
                         fout.close()
                     part_idx += 1
                     _, fout = open_new_part(part_idx)
@@ -77,19 +82,21 @@ def split_file(src_path: Path, lines_per: int = 500, outdir: Path | None = None)
                     # drop any leading BEGIN banner line
                     if RX_BEGIN.match(line):
                         # swallow BEGIN, add header, continue
-                        if make_comment:
-                            fout.write(make_comment(f"{filename}: PART[{part_idx}/{total_parts}]"))
+                        fout.write(f"=== {filename} PART {part_idx}/{total_parts} ===\n")
                         pending_header = False
                         continue
 
                     # add header unless it's already there
-                    if make_comment and not RX_PART_HDR.match(line):
-                        fout.write(make_comment(f"{filename}: PART[{part_idx}/{total_parts}]"))
+                    fout.write(f"=== {filename} PART {part_idx}/{total_parts} ===\n")
                     pending_header = False
 
                 fout.write(line)
         finally:
             if fout:
+                if pending_header:
+                    fout.write(f"=== {filename} PART {part_idx}/{total_parts} ===\n")
+                    pending_header = False
+                fout.write("\n" + f"=== END PART {part_idx}/{total_parts} ===\n")
                 fout.close()
 
     return created

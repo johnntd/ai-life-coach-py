@@ -1,4 +1,4 @@
-// /static/modules/ui.js  (v35) — lazy DOM getters so listeners bind reliably
+// /static/modules/ui.js  (v40) — lazy DOM getters so listeners bind reliably
 
 // Map logical names → DOM ids
 const ID = {
@@ -68,6 +68,72 @@ export const els = new Proxy({}, {
 });
 
 // ----- UI helpers used around the app -----
+// --- DROP-IN: ui.js (add once) ---
+// --- BEGIN DROP-IN (ui.js shims) ---
+window.UI = window.UI || {};
+
+// Model badge updater shim
+if (typeof UI.setModelTag !== "function") {
+  UI.setModelTag = (tag) => {
+    const el =
+      document.querySelector("[data-model-badge]") ||
+      document.getElementById("model-badge");
+    if (el) el.textContent = String(tag || "").trim() || "realtime";
+  };
+}
+
+// Ensure controller can always call appendCoachOnce
+if (typeof window.appendCoachOnce !== "function") {
+  window.appendCoachOnce = (text) => {
+    if (window.UI && typeof UI.appendBubble === "function") {
+      UI.appendBubble("coach", text);
+      return;
+    }
+    // tiny fallback if appendBubble not available
+    const host =
+      document.querySelector("[data-chat-list]") ||
+      document.getElementById("chat-list") ||
+      document.getElementById("chat") ||
+      document.body;
+    const li = document.createElement("div");
+    li.className = "bubble coach";
+    li.textContent = (text || "").toString();
+    host.appendChild(li);
+  };
+}
+
+// If you *don't* have UI.appendBubble, provide a minimal one
+if (typeof UI.appendBubble !== "function") {
+  UI.appendBubble = (who, text) => {
+    const host =
+      document.querySelector("[data-chat-list]") ||
+      document.getElementById("chat-list") ||
+      document.getElementById("chat") ||
+      document.body;
+    const row = document.createElement("div");
+    row.className = `bubble ${who === "coach" ? "coach" : "user"}`;
+    row.textContent = (text || "").toString();
+    host.appendChild(row);
+  };
+}
+// --- END DROP-IN ---
+if (!window.__uiModelListener) {
+  window.addEventListener('ui:model', (e) => {
+    const tag = String(e.detail || '').trim() || 'realtime';
+    try { UI.setModelTag(tag); } catch {}
+  });
+  window.__uiModelListener = true;
+}
+// Helper if you don't already have one
+function setModelLabel(txt) {
+  const el = document.querySelector('[data-model-label]') || document.getElementById('modelLabel');
+  if (el) el.textContent = txt;
+}
+
+window.addEventListener('rtc:model', (e) => {
+  const label = (e?.detail?.model || 'realtime').toString();
+  setModelLabel(label);
+});
 
 export function setStatus(msg, { toast = false, kind = 'info' } = {}) {
   const a = els.authStatus;
@@ -75,9 +141,12 @@ export function setStatus(msg, { toast = false, kind = 'info' } = {}) {
   if (toast && msg) showToast(msg, kind);
 }
 
-export function setModelTag(text) {
-  const m = els.model;
-  if (m) m.textContent = `Model: ${text || '—'}`;
+// ui.js
+export function setModelTag(tag) {
+  try {
+    const el = document.querySelector('[data-model-badge]');
+    if (el) el.textContent = tag;
+  } catch {}
 }
 
 export function setActionActive(el, on = true) {
@@ -108,6 +177,40 @@ export function ensureBoardOpen() {
 }
 
 export function toast(msg) { showToast(msg, 'info'); }
+
+// --- Realtime assistant streaming (one-engine) ---
+export function beginAssistantStream(rid, initialText = "") {
+  const log = els.log; if (!log || !rid) return null;
+  let b = log.querySelector(`.bubble.coach[data-rid="${rid}"]`);
+  if (!b) {
+    b = document.createElement('div');
+    b.className = 'bubble coach';
+    b.dataset.rid = rid;
+    b.textContent = "";
+    log.appendChild(b);
+  }
+  if (initialText) b.textContent = initialText;
+  try { log.scrollTop = log.scrollHeight; } catch {}
+  return b;
+}
+
+export function appendAssistantStream(rid, delta = "") {
+  const log = els.log; if (!log || !rid || !delta) return;
+  let b = log.querySelector(`.bubble.coach[data-rid="${rid}"]`);
+  if (!b) b = beginAssistantStream(rid, "");
+  // Keep it simple: just append text; your CSS already styles .bubble.coach
+  b.textContent += delta;
+  try { log.scrollTop = log.scrollHeight; } catch {}
+}
+
+export function finalizeAssistantStream(rid, finalText = "") {
+  const log = els.log; if (!log || !rid) return;
+  const b = log.querySelector(`.bubble.coach[data-rid="${rid}"]`);
+  if (!b) return;
+  if (finalText) b.textContent = finalText; // ensure exact final text
+  b.dataset.final = "1";
+  try { log.scrollTop = log.scrollHeight; } catch {}
+}
 
 // --- tiny toast ---
 let toastTimer = 0;
