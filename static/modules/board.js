@@ -144,12 +144,30 @@ export function render(board){
     div.className = 'board-block';
 
     switch(blk.type){
-      case 'text': {
-        // 👉 skip prose that duplicates the coach chat bubble
-        if (looksChattyText(blk.md)) continue;
-        div.innerHTML = toMD(blk.md||'');
-        break;
-      }
+case 'text': {
+  const raw = String(blk.md || '');
+  const isHeading = /^\s*#\s+/.test(raw);
+  const force     = (blk.force === true) || isHeading || (blk.size === 'xl');
+
+  // 👉 only suppress if NOT forced and it looks like a duplicate
+  if (!force && looksChattyText(raw)) break;
+
+  if (isHeading || blk.size === 'xl') {
+    // Big “reading” text
+    const content = raw.replace(/^\s*#\s+/, '');
+    const big = document.createElement('div');
+    big.textContent = content;
+    big.style.fontSize   = '1.8rem';
+    big.style.lineHeight = '2.2rem';
+    big.style.fontWeight = '700';
+    big.style.letterSpacing = '0.2px';
+    big.style.margin = '6px 0';
+    div.appendChild(big);
+  } else {
+    div.innerHTML = toMD(raw);
+  }
+  break;
+}
       case 'steps': {
         div.innerHTML = `<ol>${(blk.items||[]).map(it=>`<li>${escapeHtml(it)}</li>`).join('')}</ol>`;
         break;

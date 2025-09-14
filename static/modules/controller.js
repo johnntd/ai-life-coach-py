@@ -39,22 +39,747 @@ let __lastHintSig = '', __lastHintAt = 0;
 const _sig = sig; // alias
 // Parse a candidate detail (works with string fallback too)
 
+/* ===== Response.create queue + DC hijack (single active response) ===== */
+// --- Board render shim (controller-local, robust paths) ---
+function safeRenderBoard(board) {
+  if (!board) return false;
+
+  // Path A: our universal renderer if present
+  try { if (window.__renderBoard) return !!window.__renderBoard(board); } catch (e) {}
+
+  // Path B: module method if app provides it
+  try { if (window.Board?.render) { window.Board.render(board); return true; } } catch (e) {}
+
+  // Path C: event buses some UIs listen to
+  try {
+    window.dispatchEvent(new CustomEvent('board:set', { detail: { board } }));
+    window.dispatchEvent(new CustomEvent('set_board', { detail: { board } }));
+    return true;
+  } catch (e) {}
+
+  return false;
+}
+
+(function initPendingTypedFlush(){
+  if (window.__pendingFlushInstalled) return;
+  window.__pendingFlushInstalled = true;
+
+  function flushPending() {
+    const t = (window.__pendingUserText || '').trim();
+    if (!t) return;
+    const dc = window.__rtcDC;
+    if (!dc || typeof dc.send !== 'function' || (dc.readyState && dc.readyState !== 'open')) return;
+
+    try {
+      dc.send(JSON.stringify({
+        type: 'conversation.item.create',
+        item: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: t }]
+        }
+      }));
+      if (window.DEBUG) console.debug('[ctrl] flushed pending typed text');
+      window.__pendingUserText = '';
+    } catch (e) {
+      console.warn('[ctrl] failed to flush pending typed text', e);
+    }
+  }
+
+  // Flush when DC opens, and also once after rtc:connected
+  window.addEventListener('rtc:datachannel_open', flushPending);
+  window.addEventListener('rtc:connected', () => setTimeout(flushPending, 50));
+})();
+
+(function initRespQueueShim(){
+  if (window.__respQueueShimInstalled) return;
+  window.__respQueueShimInstalled = true;
+
+  window.__respBusy = false;
+  window.__respQ = [];
+
+function pump() {
+  if (window.__respBusy) return;
+
+  const dc = window.__rtcDC;
+  // Wait until DC is actually open before consuming the queue
+  if (!dc || typeof dc.send !== 'function' || (dc.readyState && dc.readyState !== 'open')) {
+    setTimeout(pump, 80);
+    return;
+  }
+
+  const next = window.__respQ && window.__respQ[0];
+  if (!next) return;
+
+  window.__respBusy = true;
+  try {
+    dc.send(JSON.stringify({ type: 'response.create', response: next }));
+    // only consume AFTER a successful send
+    window.__respQ.shift();
+    if (window.DEBUG) console.debug('[respQ] sent', next);
+  } catch (e) {
+    console.warn('[respQ] send failed', e);
+    window.__respBusy = false;
+    // keep the item in the queue and retry shortly
+    setTimeout(pump, 120);
+  }
+}
+
+  // Public enqueue helper
+  window.sendResponseCreateSafe = function(responseObj){
+    if (!responseObj) return;
+    window.__respQ.push(responseObj);
+    if (window.DEBUG) console.debug('[respQ] enq', responseObj);
+    pump();
+  };
+
+  // Release queue lock on multiple end signals
+  function release(tag){
+    window.__respBusy = false;
+    if (window.DEBUG) console.debug('[respQ] release', tag);
+    setTimeout(pump, 40);
+  }
+  window.addEventListener('rtc:assistant-final',               () => release('assistant-final'));
+  window.addEventListener('rtc:response.done',                  () => release('response.done'));
+  window.addEventListener('rtc:output_audio_buffer.stopped',    () => release('audio.stopped'));
+  window.addEventListener('rtc:response.audio_transcript.done', () => release('transcript.done'));
+  window.addEventListener('rtc:error',                          () => release('error'));
+
+  // Hijack ANY stray dc.send(response.create) from anywhere
+  function installDCShim(){
+    const dc = window.__rtcDC;
+    if (!dc || dc.__respShimmed || typeof dc.send !== 'function') return;
+    const orig = dc.send.bind(dc);
+    dc.__respShimmed = true;
+    dc.send = function(msg){
+      try {
+        const obj = typeof msg === 'string' ? JSON.parse(msg) : msg;
+        if (obj && obj.type === 'response.create') {
+          if (window.DEBUG) console.debug('[respQ] hijack response.create', obj.response);
+          window.sendResponseCreateSafe(obj.response || {});
+          return;
+        }
+      } catch {}
+      return orig(msg);
+    };
+    if (window.DEBUG) console.debug('[respQ] DC shim installed');
+  }
+  installDCShim();
+  const dcTimer = setInterval(installDCShim, 3000);
+  window.addEventListener('rtc:datachannel_open', installDCShim);
+})();
+
+function extractSentenceToRead(text = "") {
+  const t = (text || "").trim();
+
+  // Prefer quoted content: “...”, "..."
+  const q = t.match(/[“"']([^“"']{3,200})[”"']/);
+  if (q && q[1]) return q[1].trim();
+
+  // Fallback: after "repeat after me:" or "read this sentence:"
+  const m = t.match(/(?:repeat\s+after\s+me|read\s+(?:this|the)\s+sentence)\s*:\s*([^.!?]{3,200})/i);
+  if (m && m[1]) return m[1].trim();
+
+  // Last resort: take the tail after a colon
+  const colon = t.split(":");
+  if (colon.length > 1) {
+    const tail = colon.slice(1).join(":").trim();
+    if (tail.length >= 3) return tail;
+  }
+  return "";
+}
+/* --- Dynamic extractors --- */
+function extractQuotedWord(t=""){ const m=(t||"").match(/["“”']([a-z]+)["“”']/i); return m?m[1]:null; }
+function extractLetter(t=""){ const m=(t||"").match(/\bletter\s+([a-z])\b/i); return m?m[1].toUpperCase():null; }
+function parseSeqFromText(t=""){
+  const nums=(t||"").match(/\b-?\d+\b/g); if(!nums||nums.length<3) return null;
+  const a=nums.map(n=>parseInt(n,10)); const d=a.slice(1).map((v,i)=>v-a[i]);
+  if(!d.every(x=>x===d[0])) return null; return { arr:a, step:d[0], next:a[a.length-1]+d[0] };
+}
+function parseTimeFromText(t=""){ // 3:30, 3 o'clock, half past 3, quarter past/to
+  t=(t||"").toLowerCase();
+  let m=t.match(/\b(\d{1,2}):(\d{2})\b/); if(m) return `${+m[1]}:${m[2]}`;
+  m=t.match(/\b(\d{1,2})\s*o'?clock\b/); if(m) return `${+m[1]}:00`;
+  m=t.match(/\bhalf\s+past\s+(\d{1,2})\b/); if(m) return `${+m[1]}:30`;
+  m=t.match(/\bquarter\s+past\s+(\d{1,2})\b/); if(m) return `${+m[1]}:15`;
+  m=t.match(/\bquarter\s+to\s+(\d{1,2})\b/); if(m){ let h=(+m[1]-1)||12; return `${h}:45`; }
+  return null;
+}
+function pickOptions(correct, pool=[]){ // simple 3-choice builder
+  const opts=new Set([String(correct)]);
+  for(const x of pool){ if(opts.size>=3) break; if(String(x)!==String(correct)) opts.add(String(x)); }
+  while(opts.size<3) opts.add(String(Math.floor(Math.random()*12)+1));
+  return Array.from(opts).sort(()=>Math.random()-0.5);
+}
+
+
+function expectTypeForTopic(topic){
+  if (topic === 'writing_sentence') return 'free';
+  if (topic === 'reading_sentence') return 'free';
+  if (topic === 'math_add' || topic === 'logic_seq') return 'number';
+  if (topic === 'time_read') return 'choice';
+  return 'choice';
+}
+
+function inferTopicFromAssistant(line = "") {
+  const t = (line || "").toLowerCase();
+
+  // Reading prompts
+  if (/\b(read|repeat)\b.*\b(sentence|after me)\b/i.test(t) || /\bcan you read\b/i.test(t)) return 'reading_sentence';
+
+  // Math – addition (symbol or worded)
+  if (/\b(\d+)\s*\+\s*(\d+)\b/.test(t)) return 'math_add';
+  if ((/\bhow many\b|\btotal\b|\baltogether\b|\bin all\b|\bsum\b/i.test(t)) && /\d/.test(t)) return 'math_add';
+  if ((/\bmore\b/.test(t) || /\bcount\b/.test(t)) && /\d/.test(t)) return 'math_add';
+  if (/\bapple(s)?\b/.test(t) && /\d/.test(t)) return 'math_add';
+
+  // Logic – sequences
+  if (/\bwhat comes (after|next)|sequence|pattern\b/.test(t)) return 'logic_seq';
+
+  // Phonics
+  if (/\brhyme(s)?\b/.test(t)) return 'phonics_rhyme';
+  if (/\bletter\b.*\b(sound|makes)\b/.test(t)) return 'phonics_sound';
+
+  // Science / Social
+  if (/\bplants\s+need\b|\bscience\b/.test(t)) return 'science_basics';
+  if (/\bgood\s+friend|friendship|sharing|kind\b/.test(t)) return 'social_skills';
+
+  // Writing
+  if (/\b(write|writing)\b.*\bsentence\b/.test(t)) return 'writing_sentence';
+  if (/\bspell\b|\bspelling\b/.test(t)) return 'writing_sentence';
+
+  // Time / Shapes (if you added 24B)
+  if (/\b(clock|what time|o\'?clock|minutes|hour hand|minute hand)\b/.test(t)) return 'time_read';
+  if (/\bshape(s)?\b|\btriangle|square|circle|rectangle|sides\b/.test(t)) return 'shapes';
+
+  return 'general';
+}
+
+
+/* ---------- Render board if assistant speaks JSON ---------- */
+/* ---------- Dynamic count visuals: parse nouns + pick emojis ---------- */
+function chooseEmojiForNoun(noun = "") {
+  const n = (noun || "").toLowerCase().replace(/[^a-z]/g, "").replace(/s$/, "");
+  const map = {
+    apple: "🍎", banana: "🍌", strawberry: "🍓", grape: "🍇", cherry: "🍒",
+    orange: "🍊", lemon: "🍋", watermelon: "🍉", blueberry: "🫐", pear: "🍐",
+    cookie: "🍪", donut: "🍩", pizza: "🍕", burger: "🍔", taco: "🌮",
+    fish: "🐟", bird: "🐦", cat: "🐱", dog: "🐶", rabbit: "🐰",
+    car: "🚗", bus: "🚌", truck: "🚚", rocket: "🚀", star: "⭐",
+    book: "📚", ball: "⚽", flower: "🌸", tree: "🌳", heart: "❤️", sun: "☀️"
+  };
+  if (map[n]) return map[n];
+  // fallback by rough category hints
+  if (/fruit|berry|apple|banana/.test(n)) return "🍎";
+  if (/animal|cat|dog|fish|bird|rabbit/.test(n)) return "🐾";
+  if (/car|bus|truck|bike|vehicle/.test(n)) return "🚗";
+  // generic fallback shapes (two different ones so rows differ when needed)
+  return "🔵";
+}
+
+function parseNumbersAndNouns(text = "") {
+  const t = (text || "").toLowerCase();
+  // capture pairs like "2 apples", "3 more strawberries", "5 blue cars"
+  const pairs = [];
+  const re = /(\d+)\s+(?:\w+\s+){0,2}?([a-z]+?)(?:\b|s\b)/g; // up to 2 adjectives before the noun
+  let m;
+  while ((m = re.exec(t)) && pairs.length < 3) {
+    const num = parseInt(m[1], 10);
+    const noun = (m[2] || "").replace(/[^a-z]/g, "");
+    if (num > 0 && noun) pairs.push({ num, noun });
+  }
+  // also catch "and 3 more apples" (without repeating the noun immediately after the number)
+  if (pairs.length === 1) {
+    const m2 = t.match(/\b(?:and|plus)\s+(\d+)\s+(?:more\s+)?([a-z]+)\b/);
+    if (m2) pairs.push({ num: parseInt(m2[1],10), noun: m2[2] });
+  }
+  const a = pairs[0]?.num || null;
+  const b = pairs[1]?.num || null;
+  const n1 = pairs[0]?.noun || null;
+  const n2 = pairs[1]?.noun || n1 || null; // if second noun omitted, reuse the first
+  return { a, b, n1, n2 };
+}
+
+function makeCountBoard({ a=0, b=0, n1=null, n2=null } = {}) {
+  // cap to avoid overflow
+  const A = Math.max(0, Math.min(+a || 0, 10));
+  const B = Math.max(0, Math.min(+b || 0, 10));
+  const e1 = chooseEmojiForNoun(n1 || "");
+  // ensure row2 isn’t visually identical if nouns are same and emoji equal
+  let e2 = chooseEmojiForNoun(n2 || n1 || "");
+  if (e2 === e1) e2 = "🟡"; // distinguish visually
+
+  const rowA = A ? e1.repeat(A) : "";
+  const rowB = B ? e2.repeat(B) : "";
+
+  return {
+    title: "Count Them All",
+    blocks: [
+      rowA ? { type: "text", md: rowA } : null,
+      rowB ? { type: "text", md: rowB } : null,
+      { type: "steps", items: ["Count each row.", "Add them together.", "Type the total number."] },
+      { type: "input", id: "sum1", prompt: "How many in all?" }
+    ].filter(Boolean)
+  };
+}
+/* ---------- Auto-Teach: render board when assistant asks to type/spell/write ---------- */
+// Render a Study Board when the assistant asks to use it (subject-agnostic).
+function maybeTeachFromAssistantLine(text = "") {
+  const raw = (text || "");
+  const t   = raw.toLowerCase();
+  const st  = (typeof getState === 'function') ? (getState() || {}) : {};
+
+  // If a board is already up, do nothing
+  if (window.DEBUG) console.debug('[board] maybeTeachFromAssistantLine trigger matched:', { t, topic });
+  // only bail if a rendered board root actually has content
+  const boardRoot = document.querySelector('#study-board, #board, [data-role="board"]');
+  const boardLooksVisible = !!(boardRoot && boardRoot.childElementCount > 0);
+  if (st._boardActive && boardLooksVisible) return false;
+
+  // Common “use the board” intents
+  const mentionsBoard = /\b(show|use|put|display)\b.*\b(study\s+)?board\b/i.test(t)
+                     || /\b(on|to|on\s+the)\s+(study\s+)?board\b/i.test(t);
+  const asksSpell  = /\b(spell|type)\b.*\bword\b/i.test(t);
+  const asksWrite  = /\bwrite\b.*\bsentence\b/i.test(t);
+  const asksRead   = /\b(read|repeat)\b.*\b(sentence|after me)\b/i.test(t);
+
+  if (!(mentionsBoard || asksSpell || asksWrite || asksRead)) return false;
+
+  // Pick topic: force explicit read/write when present; otherwise infer
+  let topic = null;
+  if (asksRead)                 topic = 'reading_sentence';
+  else if (asksSpell || asksWrite) topic = 'writing_sentence';
+  else                           topic = inferTopicFromAssistant(t) || 'general';
+
+  // Build the board dynamically from the last coach line (your boardForTopic does this)
+  let board = boardForTopic(topic);
+
+  // If for some reason the inferred board is missing, bail out
+  if (!board || !board.blocks) return false;
+
+  // Render + set the correct recognizer expectation
+  try { safeRenderBoard(board); } catch {}
+  try { set && set({ _boardActive: true, _expectType: expectTypeForTopic(topic), awaitingUser: true }); } catch {}
+
+  // Nudge the model to teach briefly while the board is visible
+  sendResponseCreateSafe({ instructions: 'Guide the learner using the Study Board just shown. One short hint, then let them answer.',
+                         modalities: ['audio','text'] });
+
+  return true;
+}
+
+/* ---------- UNIVERSAL STUDY BOARD SHIM (render + clear + log) ---------- */
+(function(){
+  function __clearBoard() {
+    try {
+      const root = document.querySelector('#study-board, #board, [data-role="board"]');
+      if (root) root.innerHTML = '';
+    } catch {}
+    try { window.dispatchEvent(new CustomEvent('board:clear')); } catch {}
+  }
+
+  function __renderBoard(board) {
+    if (!board || !board.blocks) return false;
+    let ok = false;
+
+    // Prefer app module if it works
+    try {
+      if (window.Board && typeof window.Board.render === 'function') {
+        window.Board.render(board);
+        ok = true;
+      }
+    } catch {}
+
+    // Event buses
+    try { window.dispatchEvent(new CustomEvent('board:set', { detail: { board } })); ok = true; } catch {}
+    try { window.dispatchEvent(new CustomEvent('set_board', { detail: { board } })); ok = true; } catch {}
+
+    // DOM fallback
+    if (!ok) {
+      try {
+        const root = document.querySelector('#study-board, #board, [data-role="board"]') ||
+          (() => {
+            const r = document.createElement('div');
+            r.id = 'study-board';
+            r.style.padding = '12px';
+            r.style.borderRadius = '10px';
+            r.style.background = 'rgba(255,255,255,0.06)';
+            r.style.marginTop = '8px';
+            r.style.lineHeight = '1.35';
+            const host = document.querySelector('#board-host, #studyboard-host') || document.body;
+            host.appendChild(r);
+            return r;
+          })();
+        root.innerHTML = '';
+
+        if (board.title) {
+          const h = document.createElement('div');
+          h.textContent = board.title;
+          h.style.fontWeight = '700';
+          h.style.marginBottom = '8px';
+          root.appendChild(h);
+        }
+
+        for (const b of board.blocks) {
+          if (!b) continue;
+          if (b.type === 'text') {
+            const d = document.createElement('div');
+            const md = (b.md || '').trim();
+            if (md.startsWith('# ')) {
+              d.textContent = md.replace(/^#\s+/, '');
+              d.style.fontSize = '2rem';
+              d.style.fontWeight = '800';
+              d.style.letterSpacing = '0.04em';
+            } else {
+              d.textContent = md;
+            }
+            d.style.margin = '6px 0';
+            root.appendChild(d);
+          } else if (b.type === 'steps' && Array.isArray(b.items)) {
+            const ol = document.createElement('ol');
+            ol.style.margin = '6px 0';
+            for (const it of b.items) {
+              const li = document.createElement('li');
+              li.textContent = it;
+              ol.appendChild(li);
+            }
+            root.appendChild(ol);
+          } else if (b.type === 'quiz') {
+            const q = document.createElement('div');
+            q.style.margin = '6px 0';
+            const p = document.createElement('div');
+            p.textContent = b.question || 'Question';
+            p.style.marginBottom = '4px';
+            q.appendChild(p);
+            (b.options || []).forEach(opt => {
+              const btn = document.createElement('button');
+              btn.textContent = String(opt);
+              btn.style.marginRight = '6px';
+              btn.onclick = () => {
+                try { (typeof Ctrl?.handleUserTurn === 'function') && Ctrl.handleUserTurn(String(opt)); } catch {}
+              };
+              q.appendChild(btn);
+            });
+            if (b.tip) {
+              const t = document.createElement('div');
+              t.textContent = b.tip;
+              t.style.opacity = '0.7';
+              t.style.fontSize = '0.85rem';
+              t.style.marginTop = '4px';
+              q.appendChild(t);
+            }
+            root.appendChild(q);
+          } else if (b.type === 'input') {
+            const wrap = document.createElement('div');
+            wrap.style.margin = '6px 0';
+            const label = document.createElement('div');
+            label.textContent = b.prompt || 'Type your answer';
+            label.style.marginBottom = '4px';
+            const inp = document.createElement('input');
+            inp.type = 'text';
+            inp.style.width = '100%';
+            inp.placeholder = b.prompt || '';
+            const go = document.createElement('button');
+            go.textContent = 'OK';
+            go.style.marginTop = '4px';
+            go.onclick = () => {
+              const v = (inp.value || '').trim();
+              if (!v) return;
+              try { (typeof Ctrl?.handleUserTurn === 'function') && Ctrl.handleUserTurn(v); } catch {}
+            };
+            wrap.appendChild(label);
+            wrap.appendChild(inp);
+            wrap.appendChild(go);
+            root.appendChild(wrap);
+          }
+        }
+        ok = true;
+      } catch (e) { console.warn('[board] DOM fallback failed', e); }
+    }
+    return ok;
+  }
+
+  // expose
+  window.__renderBoard = window.__renderBoard || __renderBoard;
+  window.__clearBoard  = window.__clearBoard  || __clearBoard;
+})();
+
+function extractSpellWord(t="") {
+  const s = (t || "").toLowerCase();
+  let m = s.match(/spell\s+(?:the\s+word\s+)?["“]?([a-z]{2,})["”]?/i);
+  if (m && m[1]) return m[1];
+  m = s.match(/write\s+(?:the\s+word\s+)?["“]?([a-z]{2,})["”]?/i);
+  return (m && m[1]) || null;
+}
+
+function tryRenderBoardFromText(text = "") {
+  if (!text || !/\"board\"/i.test(text)) return { text };
+  // try code-fence first
+  const fence = text.match(/```json([\s\S]*?)```/i);
+  let raw = fence ? fence[1] : null;
+
+  // fallback: greedy brace match around "board"
+  if (!raw) {
+    const m = text.match(/\{[\s\S]*"board"[\s\S]*\}/i);
+    if (m) raw = m[0];
+  }
+  if (!raw) return { text };
+
+  // parse
+  let obj = null;
+  try { obj = JSON.parse(raw); } catch { return { text }; }
+  if (!obj || !obj.board) return { text };
+
+  // render the board
+  try { Board && Board.render && Board.render(obj.board); } catch {}
+  try { set && set({ _boardActive: true, _expectType: expectTypeForTopic?.(getState?._lastTopic || 'general') || 'choice', awaitingUser: true }); } catch {}
+
+  // remove json (and any lead-in phrase)
+  let cleaned = text.replace(raw, "").replace(/I'll put that on the board for you\.?/i, "").trim();
+  // collapse stray code-fence if present
+  cleaned = cleaned.replace(/```json\s*```/i, "").trim();
+  return { text: cleaned, board: obj.board };
+}
+
+function autoTeachBoard(trigger = "idk") {
+  // rate-limit board spam
+  const lastAt = window.__lastTeachAt || 0;
+  if (Date.now() - lastAt < 8000) return;
+
+  const st = (typeof getState === 'function') ? (getState() || {}) : {};
+  const topic = st._lastTopic || 'general';
+  const board = boardForTopic(topic);
+  if (!board) return;
+
+  try { safeRenderBoard(board); } catch {}
+  const expType = expectTypeForTopic(topic);
+  try { set && set({ _expectType: expType, awaitingUser: true, _boardActive: true }); } catch {}
+  // Ask the model to teach briefly while the board shows
+  sendResponseCreateSafe({ instructions: 'Teach briefly using the Study Board just displayed. Give one scaffolded example, then ask the board question.',
+                         modalities: ['audio','text'] });
+
+  window.__lastTeachAt = Date.now();
+}
+
+/* ---------- Auto-Teach: expected answers from last coach line (simple heuristics) ---------- */
+function expectedFromLastLine(line = "", topic = "general") {
+  const q = (line || "").toLowerCase();
+
+  // math_add: detect "X + Y" in the coach's last question
+  if (topic === 'math_add') {
+    const m = q.match(/(\d+)\s*\+\s*(\d+)/);
+    if (m) return { kind: 'number', expected: (parseInt(m[1],10) + parseInt(m[2],10)) };
+  }
+
+  // logic_seq: detect a simple increasing-by-constant numeric list: "2, 4, 6, 8"
+  if (topic === 'logic_seq') {
+    const nums = q.match(/\b\d+\b/g);
+    if (nums && nums.length >= 3) {
+      const arr = nums.map(n => parseInt(n,10));
+      const diffs = arr.slice(1).map((v,i)=>v-arr[i]);
+      const step = diffs.every(d=>d===diffs[0]) ? diffs[0] : null;
+      if (step !== null) return { kind: 'number', expected: arr[arr.length-1] + step };
+    }
+  }
+
+  return null;
+}
+
+function boardForTopic(topic = 'general') {
+  const stx  = (typeof getState === 'function') ? (getState() || {}) : {};
+  const last = stx._lastCoachLine || '';
+  const t    = (last || '').toLowerCase();
+
+  switch (topic) {
+
+    /* ── Reading: sentence (quoted or after "read this sentence:") ───────────────────────── */
+    case 'reading_sentence': {
+      const sentence = extractSentenceToRead(stx._lastCoachLine || "") || "The dog played in the yard.";
+      return {
+        title: "Read It Together",
+        blocks: [
+          { type: "text", md: `# ${sentence}` },                 // big text
+          { type: "steps", items: ["Point to each word.", "Read slowly, one word at a time.", "Clap on the period."] }
+          // (No input needed for reading; voice handles repetition.)
+      ]
+      };
+    }
+    /* ── Logic: sequences ─────────────────────────────────────────────── */
+    case 'logic_seq': {
+      const dyn = parseSeqFromText(last);
+      if (dyn) {
+        const shown = dyn.arr.slice(-3).join(', ');
+        const opts  = pickOptions(dyn.next, [dyn.next + dyn.step, dyn.next - dyn.step]);
+        return {
+          title: "Find the Pattern",
+          blocks: [
+            { type: "text", md: `**Rule:** +${dyn.step} each time` },
+            { type: "quiz", id: "seq-1", question: `What comes next? ${shown}, __`, options: opts, tip: `Add ${dyn.step}` }
+          ]
+        };
+      }
+      return {
+        title: "Find the Pattern",
+        blocks: [
+          { type: "text", md: "**Tip:** Look for a rule (repeat or +same number)." },
+          { type: "quiz", id: "seq-1", question: "What comes next? 2, 4, 6, 8, __", options: ["9","10","12"], tip: "+2 each time" }
+        ]
+      };
+    }
+
+    /* ── Math: addition (dynamic nouns/emoji) ─────────────────────────── */
+    case 'math_add': {
+      let dynamic = null;
+      try {
+        const parsed = parseNumbersAndNouns(last);
+        if (parsed.a && parsed.b) dynamic = makeCountBoard(parsed);
+      } catch {}
+      if (dynamic) return dynamic;
+      return {
+        title: "Add by Counting",
+        blocks: [
+          { type: "text", md: "🔵🔵  +  🟡🟡🟡  =  ?" },
+          { type: "steps", items: ["Count all items.", "Type the total."] },
+          { type: "input", id: "add-visual", prompt: "How many in all?" }
+        ]
+      };
+    }
+
+    /* ── Writing: sentence (personalized word) ────────────────────────── */
+case 'writing_sentence': {
+  const stx = (typeof getState === 'function') ? (getState() || {}) : {};
+  const ref = stx._lastCoachLine || "";
+  const w = extractSpellWord(ref);
+  if (w) {
+    const W = w.toUpperCase();
+    return {
+      title: 'Spell This Word',
+      blocks: [
+        { type: 'text', md: `# ${W}` }, // BIG word
+        { type: 'steps', items: ['Say each letter out loud.', 'Write it slowly.', `Check: does it match "${w}"?`] },
+        { type: 'input', id: 'spell-1', prompt: `Type "${w}" here` }
+      ]
+    };
+  }
+  // fallback if no target word found
+  return {
+    title: 'Sentence Builder',
+    blocks: [
+      { type: 'steps', items: ['Start with a capital.', 'Use who + action.', 'End with a period.'] },
+      { type: 'text', md: '**Example:** The dog runs fast.' },
+      { type: 'input', id: 'w1', prompt: 'Type a simple sentence using **dog**.' }
+    ]
+  };
+}
+    /* ── Time reading (parse time expressions) ────────────────────────── */
+    case 'time_read': {
+      const tt = parseTimeFromText(last) || "3:30";
+      const [hhS, mmS] = tt.split(":");
+      const hh = parseInt(hhS, 10), mm = parseInt(mmS, 10);
+      const distract = [`${hh}:00`, `${((hh % 12) + 1)}:${String(mm).padStart(2,'0')}`];
+      const opts = pickOptions(tt, distract);
+      return {
+        title: "Read the Clock",
+        blocks: [
+          { type: "steps", items: ["Read the **hour hand** (short).", "Read the **minute hand** (long).", "Say hour then minutes."] },
+          { type: "quiz", id: "time-1", question: "What time is this?", options: opts, tip: "Hour then minutes" }
+        ]
+      };
+    }
+
+    /* ── Shapes (sides/shape pulled from line) ────────────────────────── */
+    case 'shapes': {
+      const bySides = t.match(/\b(\d)\s+sides?\b/);
+      const target  = bySides ? `${bySides[1]} sides`
+                   : (t.match(/\btriangle|square|circle|rectangle\b/) || ["shape"])[0];
+      return {
+        title: "Know Your Shapes",
+        blocks: [
+          { type: "steps", items: ["Count sides and corners.", "Match the name to the shape.", "Look for equal sides."] },
+          { type: "quiz", id: "shape-1", question: `Which matches **${target}**?`, options: ["Triangle","Square","Circle"], tip: "Count sides" }
+        ]
+      };
+    }
+
+    /* ── Phonics: rhyme (word pulled from line) ───────────────────────── */
+    case 'phonics_rhyme': {
+      const w = extractQuotedWord(last) || (t.match(/\brhymes?\s+with\s+([a-z]+)\b/i)?.[1]) || "cat";
+      // simple rhyme pool by common endings
+      const end = w.slice(-2).toLowerCase();
+      const bank = {
+        at: ["hat","bat","cap"],
+        og: ["dog","hog","fog"],
+        it: ["bit","fit","hit"],
+        an: ["man","pan","fan"],
+        en: ["pen","hen","ten"]
+      };
+      const pool = bank[end] || ["hat","bat","cap"];
+      const correct = pool.find(x => x !== w) || pool[0];
+      const wrongs  = pool.filter(x => x !== correct).slice(0,2);
+      const opts = pickOptions(correct, wrongs);
+      return {
+        title: "Rhymes",
+        blocks: [
+          { type: "steps", items: ["Say the words.", "Listen to the **ending** sound.", "Match words with same ending."] },
+          { type: "quiz", id: "rhyme-1", question: `Which rhymes with **${w}**?`, options: opts, tip: "Same ending sound" }
+        ]
+      };
+    }
+
+    /* ── Phonics: letter sound (letter pulled from line) ──────────────── */
+    case 'phonics_sound': {
+      const L   = extractLetter(last) || "C";
+      const tip = (L === "C") ? "Say kuh" : "Say the first sound in a simple word.";
+      return {
+        title: "Letter Sounds",
+        blocks: [
+          { type: "text", md: `**${L}** makes a sound. Listen and pick it.` },
+          { type: "quiz", id: "sound-1", question: `Pick the **${L}** sound`, options: ["/k/","/s/","/m/"], tip }
+        ]
+      };
+    }
+
+    /* ── Science / Social (kept concise, topic-agnostic) ──────────────── */
+    case 'science_basics':
+      return {
+        title: "Plants Need",
+        blocks: [
+          { type: "steps", items: ["Sunlight ☀️","Water 💧","Air 🌬️","Soil 🌱"] },
+          { type: "quiz", id: "plant-1", question: "Which do plants **not** need?", options: ["Sun","Music","Water"], tip: "Think basics" }
+        ]
+      };
+
+    case 'social_skills':
+      return {
+        title: "Be a Good Friend",
+        blocks: [
+          { type: "steps", items: ["Share or take turns","Listen with eyes & ears","Use kind words","Help & include others"] },
+          { type: "quiz", id: "friend-1", question: "Which is friendly?", options: ["Share a toy","Grab a toy","Ignore"], tip: "Pick the kind choice" }
+        ]
+      };
+
+    /* ── Default ──────────────────────────────────────────────────────── */
+    default:
+      return {
+        title: "Let’s Learn It",
+        blocks: [
+          { type: "text", md: "**Quick help:** I’ll show an example, then a tiny question." }
+        ]
+      };
+  }
+}
+
 /* ---------- Sleep / Wake / Idle helpers ---------- */
 function isoNow() { try { return new Date().toISOString(); } catch { return ""; } }
 
 function sleepSunny(reason = 'user') {
   try { set && set({ _sleeping: true, _autodrive: false, _sleep_reason: reason, _sleep_at: Date.now() }); } catch {}
-  try { Board && Board.clear && Board.clear(); } catch {}
+  try { Board && __clearBoard && __clearBoard(); } catch {}
   try { stopExpecting && stopExpecting(); } catch {}  // ok if undefined
   const dc = window.__rtcDC;
-  try {
-    if (dc && typeof dc.send === 'function') {
-      dc.send(JSON.stringify({
-        type: 'response.create',
-        response: { instructions: 'Okay, I’ll rest now. Say “Hello Sunny” to wake me up.', modalities: ['audio','text'] }
-      }));
-    }
-  } catch {}
+
+  sendResponseCreateSafe({ instructions: 'Okay, I’ll rest now. Say “Hello Sunny” to wake me up.', modalities: ['audio','text'] });
+
   // best-effort session save into plan_json
   try {
     if (typeof getPlan === 'function' && typeof updatePlan === 'function') {
@@ -94,6 +819,40 @@ function startIdleMonitor() {
     } catch {}
   }, 15000);
 }
+// ---- Response.create queue (One-Engine) ----
+window.__respBusy = false;
+window.__respQ = [];
+
+function __pumpRespQ() {
+  if (window.__respBusy) return;
+  const next = window.__respQ.shift();
+  if (!next) return;
+  const dc = window.__rtcDC;
+  if (!dc || typeof dc.send !== 'function') return;
+  window.__respBusy = true;
+  try { dc.send(JSON.stringify({ type: 'response.create', response: next })); }
+  catch (e) { console.warn('[respQ] send failed', e); window.__respBusy = false; setTimeout(__pumpRespQ, 50); }
+}
+
+// Public helper to enqueue a response.create payload
+function sendResponseCreateSafe(responseObj) {
+  if (!responseObj) return;
+  window.__respQ.push(responseObj);
+  __pumpRespQ();
+}
+
+// Mark not-busy when a response truly finishes, then pump the queue
+window.addEventListener('rtc:assistant-final', () => {
+  // allow a small gap so audio buffer stops too
+  setTimeout(() => { window.__respBusy = false; __pumpRespQ(); }, 40);
+});
+
+// If sr.js exposes a generic error, also release the lock
+window.addEventListener('rtc:error', () => {
+  window.__respBusy = false;
+  setTimeout(__pumpRespQ, 40);
+});
+
 
 function enableOneEngineRealtime() {
   if (window.ONE_ENGINE) return;
@@ -147,17 +906,52 @@ window.addEventListener('rtc:assistant-final', (e) => {
 try { touchActivity && touchActivity(); } catch {}
   if (!text) return;
 
-  if (id) {
-    // Normal streaming case: ensure a stream exists, then finalize it
-    if (typeof currentRid === 'undefined' || currentRid !== id) {
-      try { beginAssistantStream && beginAssistantStream(id, ""); } catch {}
-    }
-    try { finalizeAssistantStream && finalizeAssistantStream(id, text); } catch {}
-    try { currentRid = null; } catch {}
-  } else {
-    // Non-streaming final (no deltas, no id): append once directly
-    try { appendCoachOnce && appendCoachOnce(text); } catch {}
+const { text: cleanedText } = tryRenderBoardFromText(text) || { text };
+
+if (id) {
+  if (typeof currentRid === 'undefined' || currentRid !== id) {
+    try { beginAssistantStream && beginAssistantStream(id, ""); } catch {}
   }
+  try { finalizeAssistantStream && finalizeAssistantStream(id, cleanedText); } catch {}
+  try { currentRid = null; } catch {}
+} else {
+  try { appendCoachOnce && appendCoachOnce(cleanedText); } catch {}
+}
+
+// 23B: track topic for Auto-Teach (ADD THESE 2 LINES)
+  try { set && set({ _lastCoachLine: text, _lastTopic: inferTopicFromAssistant(text) }); } catch {}
+
+// 24A.2: Auto-dismiss Study Board on the next NON-board question
+  try {
+    const st2 = (typeof getState === 'function') ? (getState() || {}) : {};
+    const isQuestionNext = /[?]\s*$/.test(text);
+    if (st2._boardActive && isQuestionNext) {
+      try { Board && __clearBoard && __clearBoard(); } catch {}
+      try { set && set({ _boardActive: false }); } catch {}
+    }
+  } catch {}
+
+  // 26B: If the assistant asked to use the board (type/spell/write), render it now
+try {
+  let did = false;
+  if (typeof maybeTeachFromAssistantLine === 'function') {
+    did = !!maybeTeachFromAssistantLine(text);
+  }
+
+  // Minimal fallback if helpers didn’t trigger but the line clearly hints at board use
+  if (!did && /(?:\bstudy board\b|\bspell(?:ed)?\b|\bwrite\b|\btrace\b)/i.test(text)) {
+    if (typeof window.__renderBoard === 'function') {
+      window.__renderBoard({
+        title: "Let's practice here",
+        blocks: [
+          { type: "text", md: text.replace(/^assistant:?\s*/i, '') }
+        ]
+      });
+    }
+  }
+} catch (err) {
+  console.warn('[board] maybeTeachFromAssistantLine failed:', err);
+}
 
   // --- Auto-continue + adaptive check-ins (autodrive mode) ---
   try {
@@ -173,14 +967,9 @@ try { touchActivity && touchActivity(); } catch {}
         try { set && set({ _qcount: (st._qcount || 0) + 1 }); } catch {}
       }
 
-      // if the model tries to wrap up, veto it and continue
-      if (isClosure && dc && typeof dc.send === 'function') {
-        dc.send(JSON.stringify({
-          type: 'response.create',
-          response: { instructions: 'Do not wrap up. Continue immediately with the next short question in a different topic if helpful.', modalities: ['audio','text'] }
-        }));
-      }
 
+      sendResponseCreateSafe({ instructions: 'Do not wrap up. Continue immediately with the next short question in a different topic if helpful.',
+                         modalities: ['audio','text'] });
       // gentle periodic check-in (no board; the model will ask and keep listening)
       const CHECK_EVERY_Q = 14;             // ~1 “round”
       const MIN_GAP_MS    = 2 * 60 * 1000;  // don't spam check-ins
@@ -189,12 +978,10 @@ try { touchActivity && touchActivity(); } catch {}
 
       // trigger a check-in only on non-question lines so we don’t interrupt a question
       if (!isQuestion && qcount > 0 && (qcount % CHECK_EVERY_Q === 0) && (now - lastCheck) > MIN_GAP_MS) {
-        if (dc && typeof dc.send === 'function') {
-          dc.send(JSON.stringify({
-            type: 'response.create',
-            response: { instructions: 'Quick check-in: ask if the learner wants to keep going or switch to a new topic. If they say keep going, continue; otherwise switch topics and continue.', modalities: ['audio','text'] }
-          }));
-        }
+        sendResponseCreateSafe({ instructions: 'Quick check-in: ask if the learner wants to keep going or switch to a new topic. If they say keep going, continue; otherwise switch topics and continue.',
+                         modalities: ['audio','text'] });
+
+     
         try { set && set({ _lastCheckAt: now, _round: (st._round || 1) + 1 }); } catch {}
       }
     }
@@ -1379,29 +2166,56 @@ if (ONE_ENGINE && !boardEvent) {
   // 2) If sleeping: only "Hello Sunny" wakes; anything else reminds how to wake
   if (st._sleeping) {
     if (saysHelloSunny) {
+      // Wake and ACK *awake*, not resting
       wakeSunny();
-    } else if (dc && typeof dc.send === 'function') {
-      dc.send(JSON.stringify({
-        type: 'response.create',
-        response: { instructions: 'I’m resting. Say “Hello Sunny” to wake me up.', modalities: ['audio','text'] }
-      }));
+      sendResponseCreateSafe({
+        instructions: 'Hi! I’m awake. Let’s continue.',
+        modalities: ['audio','text']
+      });
+      try { set({ awaitingUser: true }); } catch {}
+      try { startExpecting(8000); } catch {}
+      if (typeof setStatus === 'function') setStatus('Listening…');
+    } else {
+      // Still sleeping → remind how to wake
+      sendResponseCreateSafe({
+        instructions: 'I’m resting. Say “Hello Sunny” to wake me up.',
+        modalities: ['audio','text']
+      });
+      if (typeof setStatus === 'function') setStatus('Sleeping');
     }
-    try { startExpecting(8000); } catch {}
-    try { set({ awaitingUser: true }); } catch {}
-    if (typeof setStatus === "function") setStatus("Sleeping");
     return;
   }
 
+  // Auto-Teach trigger: child expresses uncertainty
+  const saysIDK = /\b(i\s*don'?t\s*know|idk|not sure|no idea)\b/i.test(txt);
+  if (saysIDK) {
+    try { autoTeachBoard(txt); } catch {}
+    // Do not return; we still forward text to Realtime below
+  }
+  // Auto-Teach trigger: likely wrong numeric answer on simple items
+  try {
+    const lastLine = st._lastCoachLine || "";
+    const topic = st._lastTopic || inferTopicFromAssistant(lastLine);
+    const exp = expectedFromLastLine(lastLine, topic);
+
+    // child's reply looks like a single integer?
+    const mNum = txt.match(/^-?\d+$/);
+    if (exp && exp.kind === 'number' && mNum) {
+      const userVal = parseInt(mNum[0], 10);
+      if (userVal !== exp.expected) {
+        try { autoTeachBoard('wrong'); } catch {}
+        // Do not return; still forward to model below for natural feedback
+      }
+    }
+  } catch {}
   // 3) GREET-ONLY (short hello, no auto-start)
   if (isPlainGreeting) {
     try {
       const first = (typeof getFirstName === 'function' ? (getFirstName() || '') : '') || 'there';
-      if (dc && typeof dc.send === 'function') {
-        dc.send(JSON.stringify({
-          type: 'response.create',
-          response: { instructions: `Hi ${first}!`, modalities: ['audio','text'] }
-        }));
-      }
+      sendResponseCreateSafe({
+        instructions: `Hi ${first}!`,
+        modalities: ['audio','text']
+      });
     } catch {}
     try { startExpecting(8000); } catch {}
     try { set({ awaitingUser: true }); } catch {}
@@ -1410,8 +2224,12 @@ if (ONE_ENGINE && !boardEvent) {
   }
 
   // 4) TYPED TEXT → Realtime conversation + reply
-  if (txt && dc && typeof dc.send === 'function') {
-    try {
+    if (txt) {
+  const dc = window.__rtcDC;
+
+  try {
+    if (dc && typeof dc.send === 'function' && (!dc.readyState || dc.readyState === 'open')) {
+      // DC ready → send the user message now
       dc.send(JSON.stringify({
         type: 'conversation.item.create',
         item: {
@@ -1420,18 +2238,24 @@ if (ONE_ENGINE && !boardEvent) {
           content: [{ type: 'input_text', text: txt }]
         }
       }));
-      dc.send(JSON.stringify({
-        type: 'response.create',
-        response: { modalities: ['audio','text'] }
-      }));
-    } catch (e) {
-      console.warn('[ctrl] DC send failed for typed text', e);
+    } else {
+      // DC not ready → buffer the user message for when DC opens
+      window.__pendingUserText = String(txt);
+      if (window.DEBUG) console.debug('[ctrl] typed text buffered; will flush on datachannel open');
     }
-    try { startExpecting(12000); } catch {}
-    try { set({ awaitingUser: true }); } catch {}
-    if (typeof setStatus === "function") setStatus("Listening…");
-    return;
+
+    // In both cases, enqueue the assistant reply safely
+    sendResponseCreateSafe({ modalities: ['audio', 'text'] });
+
+  } catch (e) {
+    console.warn('[ctrl] DC send failed for typed text', e);
   }
+
+  try { startExpecting(12000); } catch {}
+  try { set({ awaitingUser: true }); } catch {}
+  if (typeof setStatus === 'function') setStatus('Listening…');
+  return;
+}
 
   // 5) No text (empty send) → just arm expect
   try { startExpecting(12000); } catch {}
@@ -1460,11 +2284,11 @@ if (ONE_ENGINE && !boardEvent) {
     // ---- DO NOT TTS here in one-engine mode ----
     // Render Study Board if present and allowed
     const allowBoard = (st.studyEnabled !== false) || !!boardEvent;
-    if (out?.board && allowBoard) {
-      try { Board.render(out.board); } catch (e) { console.warn('[ctrl] board render failed', e); }
-    } else if (!allowBoard) {
-      try { Board.clear(); } catch {}
-    }
+if (out?.board && allowBoard) {
+  try { __renderBoard(out.board); } catch (e) { console.warn('[ctrl] board render failed', e); }
+} else if (!allowBoard) {
+  try { __clearBoard(); } catch {}
+}
 
     // If server also returned a textual reply, we **display** it but do not speak (RTC will speak its own lines).
     const coachText = (out?.reply || "").trim();
@@ -1535,10 +2359,7 @@ if (resumeId) {
   instructions = `Please greet ${first} by name and ask how you can help today. Keep it one sentence.`;
 }
 
-dc.send(JSON.stringify({
-  type: 'response.create',
-  response: { instructions, modalities: ['audio','text'] }
-}));
+sendResponseCreateSafe({ instructions, modalities: ['audio','text'] });
 
 // add this right after the send()
 if (resumeId || !assessed) {

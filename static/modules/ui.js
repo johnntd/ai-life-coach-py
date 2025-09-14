@@ -232,3 +232,77 @@ function showToast(message, kind = 'info') {
   t.style.opacity = '1';
   toastTimer = setTimeout(() => { t.style.opacity = '0'; }, 1800);
 }
+// --- Study Board wiring (ui.js) ---
+// Listens for board events and ensures the board is visible.
+// Paste this at the END of ui.js.
+
+(function () {
+  // Make the board container visible and interactive
+  function showBoard() {
+    const root =
+      els.studyBoard ||
+      document.querySelector('#studyBoard, #study-board, #boardContent, #boardPreview, #board, [data-role="board"]');
+    if (!root) return null;
+
+    root.style.visibility = 'visible';
+    root.style.display = 'block';
+    root.style.opacity = '1';
+    root.style.pointerEvents = 'auto';
+    root.style.zIndex = '2147483647'; // float above if overlapped
+    return root;
+  }
+
+  // Use your global renderer if present, otherwise a tiny fallback
+  function renderBoardSafe(board) {
+    if (!board) return;
+    try {
+      if (typeof window.__renderBoard === 'function') {
+        showBoard();
+        return window.__renderBoard(board);
+      }
+      if (window.Board?.render) {
+        showBoard();
+        return window.Board.render(board);
+      }
+    } catch (e) {
+      console.warn('[ui] renderBoardSafe failed', e);
+    }
+
+    // Minimal DOM fallback so kids still see something
+    const root = showBoard();
+    if (!root) return;
+    root.innerHTML = '';
+    if (board.title) {
+      const h = document.createElement('div');
+      h.textContent = board.title;
+      h.style.fontWeight = '700';
+      h.style.marginBottom = '8px';
+      root.appendChild(h);
+    }
+    (board.blocks || []).forEach(b => {
+      const d = document.createElement('div');
+      if (b.type === 'text') d.textContent = b.md || b.text || '';
+      else d.textContent = b.text || b.md || JSON.stringify(b);
+      d.style.margin = '6px 0';
+      root.appendChild(d);
+    });
+  }
+
+  // Public hook if someone calls UI.Board.render(...)
+  window.UI = window.UI || {};
+  UI.Board = UI.Board || {};
+  if (typeof UI.Board.render !== 'function') {
+    UI.Board.render = (board) => renderBoardSafe(board);
+  }
+
+  // Listen to both event names we use from the controller/helpers
+  window.addEventListener('board:set', (e) => {
+    const board = e?.detail?.board ?? e?.detail;
+    renderBoardSafe(board);
+  });
+
+  window.addEventListener('set_board', (e) => {
+    const board = e?.detail?.board ?? e?.detail;
+    renderBoardSafe(board);
+  });
+})();

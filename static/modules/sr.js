@@ -2,8 +2,7 @@
 import { getState, set, emit } from 'state';
 import { toast, setStatus } from 'ui';
 import * as TTS from 'tts'; 
-window.DEBUG_RTC_EVENTS = true; // or true when debugging deeply
-const USE_DECODE_AGENT = true; // flip to false to fall back instantly
+window.DEBUG_RTC_EVENTS = false; // or true when debugging deeply
 
 const CFG = {
   // Calib & margins
