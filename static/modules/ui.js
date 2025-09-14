@@ -232,45 +232,36 @@ function showToast(message, kind = 'info') {
   t.style.opacity = '1';
   toastTimer = setTimeout(() => { t.style.opacity = '0'; }, 1800);
 }
-// --- Study Board wiring (ui.js) ---
-// Listens for board events and ensures the board is visible.
-// Paste this at the END of ui.js.
-
+// --- Study Board visibility + safe render shim (loop-proof) ---
 (function () {
-  // Make the board container visible and interactive
-  function showBoard() {
-    const root =
-      els.studyBoard ||
-      document.querySelector('#studyBoard, #study-board, #boardContent, #boardPreview, #board, [data-role="board"]');
-    if (!root) return null;
+  const SELECTOR = '#studyBoard, #study-board, #boardContent, #boardPreview, #board, [data-role="board"]';
 
+  function ensureRoot() {
+    let root = document.querySelector(SELECTOR);
+    if (!root) {
+      root = document.createElement('div');
+      root.id = 'study-board';
+      document.body.appendChild(root);
+    }
+    return root;
+  }
+
+  function showRoot() {
+    const root = ensureRoot();
     root.style.visibility = 'visible';
     root.style.display = 'block';
     root.style.opacity = '1';
     root.style.pointerEvents = 'auto';
-    root.style.zIndex = '2147483647'; // float above if overlapped
+    root.style.zIndex = '2147483647';
     return root;
   }
 
-  // Use your global renderer if present, otherwise a tiny fallback
-  function renderBoardSafe(board) {
-    if (!board) return;
-    try {
-      if (typeof window.__renderBoard === 'function') {
-        showBoard();
-        return window.__renderBoard(board);
-      }
-      if (window.Board?.render) {
-        showBoard();
-        return window.Board.render(board);
-      }
-    } catch (e) {
-      console.warn('[ui] renderBoardSafe failed', e);
-    }
+  // Pure DOM renderer (no controller calls here)
+  function domRender(board) {
+    const root = showRoot();
+    if (!board) { root.innerHTML = ''; return; }
 
-    // Minimal DOM fallback so kids still see something
-    const root = showBoard();
-    if (!root) return;
+    // very small, safe fallback view
     root.innerHTML = '';
     if (board.title) {
       const h = document.createElement('div');
@@ -281,28 +272,74 @@ function showToast(message, kind = 'info') {
     }
     (board.blocks || []).forEach(b => {
       const d = document.createElement('div');
-      if (b.type === 'text') d.textContent = b.md || b.text || '';
-      else d.textContent = b.text || b.md || JSON.stringify(b);
       d.style.margin = '6px 0';
+      if (b.type === 'text') d.textContent = b.md || b.text || '';
+      else if (b.type === 'image' && b.url) {
+        const img = document.createElement('img');
+        img.src = b.url;
+        img.alt = b.alt || '';
+        img.style.maxWidth = '100%';
+        d.appendChild(img);
+      } else {
+        d.textContent = b.text || b.md || JSON.stringify(b);
+      }
       root.appendChild(d);
     });
   }
 
-  // Public hook if someone calls UI.Board.render(...)
-  window.UI = window.UI || {};
-  UI.Board = UI.Board || {};
-  if (typeof UI.Board.render !== 'function') {
-    UI.Board.render = (board) => renderBoardSafe(board);
+  function setUIRenderer(fn) {
+    window.UI = window.UI || {};
+    UI.Board = UI.Board || {};
+    UI.Board.render = fn;
+    // mirror to window.Board.render for legacy callers
+    window.Board = window.Board || {};
+    window.Board.render = fn;
   }
 
-  // Listen to both event names we use from the controller/helpers
-  window.addEventListener('board:set', (e) => {
-    const board = e?.detail?.board ?? e?.detail;
-    renderBoardSafe(board);
-  });
+  function install() {
+    const controllerRender = typeof window.__renderBoard === 'function' ? window.__renderBoard : null;
+    const currentUI =
+      (window.UI && UI.Board && typeof UI.Board.render === 'function') ? UI.Board.render :
+      (window.Board && typeof window.Board.render === 'function') ? window.Board.render :
+      null;
 
-  window.addEventListener('set_board', (e) => {
+    // If UI renderer is literally controller.__renderBoard, that's a recursion trap.
+    if (currentUI === controllerRender) {
+      setUIRenderer((board) => domRender(board));
+      return;
+    }
+
+    // If we already have a UI renderer that is not the controller one, wrap it to
+    // (a) ensure visibility and (b) avoid accidental bounce into __renderBoard
+    if (currentUI && !currentUI.__boardSafeWrapped) {
+      const original = currentUI;
+      const wrapped = function (board) {
+        showRoot();
+        // Safety: if someone later reassigns original to __renderBoard, fall back to DOM.
+        if (original === window.__renderBoard) return domRender(board);
+        try { return original(board); } catch (e) {
+          console.warn('[ui] UI.Board.render original failed, falling back to DOM', e);
+          return domRender(board);
+        }
+      };
+      wrapped.__boardSafeWrapped = true;
+      setUIRenderer(wrapped);
+      return;
+    }
+
+    // Nothing usable yet → install DOM renderer
+    setUIRenderer((board) => domRender(board));
+  }
+
+  // Install now and on load (covers different script orders)
+  install();
+  window.addEventListener('load', install);
+
+  // Events always route to UI.Board.render (never to __renderBoard)
+  function onSet(e) {
     const board = e?.detail?.board ?? e?.detail;
-    renderBoardSafe(board);
-  });
+    (window.UI?.Board?.render || domRender)(board);
+  }
+  window.addEventListener('board:set', onSet);
+  window.addEventListener('set_board', onSet);
 })();
