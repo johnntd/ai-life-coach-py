@@ -38,6 +38,63 @@ const sig = s => String(s || '')
 let __lastHintSig = '', __lastHintAt = 0;
 const _sig = sig; // alias
 // Parse a candidate detail (works with string fallback too)
+
+/* ---------- Sleep / Wake / Idle helpers ---------- */
+function isoNow() { try { return new Date().toISOString(); } catch { return ""; } }
+
+function sleepSunny(reason = 'user') {
+  try { set && set({ _sleeping: true, _autodrive: false, _sleep_reason: reason, _sleep_at: Date.now() }); } catch {}
+  try { Board && Board.clear && Board.clear(); } catch {}
+  try { stopExpecting && stopExpecting(); } catch {}  // ok if undefined
+  const dc = window.__rtcDC;
+  try {
+    if (dc && typeof dc.send === 'function') {
+      dc.send(JSON.stringify({
+        type: 'response.create',
+        response: { instructions: 'Okay, I’ll rest now. Say “Hello Sunny” to wake me up.', modalities: ['audio','text'] }
+      }));
+    }
+  } catch {}
+  // best-effort session save into plan_json
+  try {
+    if (typeof getPlan === 'function' && typeof updatePlan === 'function') {
+      const p = getPlan() || {};
+      const sessions = (typeof p.sessions === 'number' ? p.sessions : 0) + 1;
+      updatePlan({ last_session_end: isoNow(), sessions });
+    }
+  } catch {}
+  try { setStatus && setStatus('Sleeping'); } catch {}
+}
+
+function wakeSunny() {
+  try { set && set({ _sleeping: false }); } catch {}
+  try { setStatus && setStatus('Listening…'); } catch {}
+  try { window.__rtcGreeted = false; } catch {}
+  try { __greetAndKickoffByState && __greetAndKickoffByState(); } catch {}
+}
+
+function touchActivity() {
+  try { window.__lastActivityAt = Date.now(); } catch {}
+}
+
+function startIdleMonitor() {
+  if (window.__idleTimerOn) return;
+  window.__idleTimerOn = true;
+  window.__lastActivityAt = Date.now();
+  // Check every 15s; sleep after 5 minutes of inactivity
+  setInterval(() => {
+    try {
+      const st = (typeof getState === 'function') ? (getState() || {}) : {};
+      if (st._sleeping) return;
+      const now = Date.now();
+      const idleMs = now - (window.__lastActivityAt || now);
+      if (idleMs > 5 * 60 * 1000) { // 5 minutes
+        sleepSunny('idle');
+      }
+    } catch {}
+  }, 15000);
+}
+
 function enableOneEngineRealtime() {
   if (window.ONE_ENGINE) return;
   window.ONE_ENGINE = true;
@@ -87,7 +144,7 @@ window.addEventListener('rtc:assistant-final', (e) => {
   const detail = (e && e.detail) || {};
   const id    = detail.id;
   const text  = (detail.text || "").trim();
-
+try { touchActivity && touchActivity(); } catch {}
   if (!text) return;
 
   if (id) {
@@ -101,6 +158,47 @@ window.addEventListener('rtc:assistant-final', (e) => {
     // Non-streaming final (no deltas, no id): append once directly
     try { appendCoachOnce && appendCoachOnce(text); } catch {}
   }
+
+  // --- Auto-continue + adaptive check-ins (autodrive mode) ---
+  try {
+    const st = (typeof getState === 'function') ? (getState() || {}) : {};
+    if (st._autodrive) {
+      const dc = window.__rtcDC;
+      const isQuestion  = /[?]\s*$/.test(text);
+      const isClosure   = /\b(thanks|thank you|see you (next time|soon)|have a (wonderful|great) day|that'?s all|we'?re done|goodbye|bye)\b/i.test(text);
+      const now         = Date.now();
+
+      // increment question count when assistant asks one
+      if (isQuestion) {
+        try { set && set({ _qcount: (st._qcount || 0) + 1 }); } catch {}
+      }
+
+      // if the model tries to wrap up, veto it and continue
+      if (isClosure && dc && typeof dc.send === 'function') {
+        dc.send(JSON.stringify({
+          type: 'response.create',
+          response: { instructions: 'Do not wrap up. Continue immediately with the next short question in a different topic if helpful.', modalities: ['audio','text'] }
+        }));
+      }
+
+      // gentle periodic check-in (no board; the model will ask and keep listening)
+      const CHECK_EVERY_Q = 14;             // ~1 “round”
+      const MIN_GAP_MS    = 2 * 60 * 1000;  // don't spam check-ins
+      const qcount        = (st._qcount || 0);
+      const lastCheck     = (st._lastCheckAt || 0);
+
+      // trigger a check-in only on non-question lines so we don’t interrupt a question
+      if (!isQuestion && qcount > 0 && (qcount % CHECK_EVERY_Q === 0) && (now - lastCheck) > MIN_GAP_MS) {
+        if (dc && typeof dc.send === 'function') {
+          dc.send(JSON.stringify({
+            type: 'response.create',
+            response: { instructions: 'Quick check-in: ask if the learner wants to keep going or switch to a new topic. If they say keep going, continue; otherwise switch topics and continue.', modalities: ['audio','text'] }
+          }));
+        }
+        try { set && set({ _lastCheckAt: now, _round: (st._round || 1) + 1 }); } catch {}
+      }
+    }
+  } catch {}
 
   try { setModelTag && setModelTag('gpt-4o-realtime'); } catch {}
 });
@@ -818,7 +916,7 @@ if (!window.__ctrlSRListening) {
   });
   window.__ctrlSRListening = true;
 }
-
+try { startIdleMonitor && startIdleMonitor(); } catch {}
   if (DEBUG) console.debug('[ctrl] initController: wired');
 }
 
@@ -1245,9 +1343,10 @@ function appendCoachOnce(text) {
    Core turn handler (queues while busy)
    ========================= */
 // === DROP-IN: One-engine aware user turn handler ===
-async function handleUserTurn(userText = "", boardEvent = null) {
+export async function handleUserTurn(userText = "", boardEvent = null) {
   const txt = (userText || "").toString().trim();
   const st  = (typeof getState === 'function') ? (getState() || {}) : {};
+  try { touchActivity && touchActivity(); } catch {}
   if (typeof setStatus === "function") setStatus("Thinking…");
 
   // Always show user's bubble immediately
@@ -1262,12 +1361,41 @@ async function handleUserTurn(userText = "", boardEvent = null) {
   // ONE-ENGINE: let Realtime produce the assistant reply (audio + text) by itself.
   // We do NOT call /chat for text when there is no board event.
   const ONE_ENGINE = (typeof window.ONE_ENGINE !== 'undefined') ? !!window.ONE_ENGINE : true;
+// ONE-ENGINE unified path (sleep/wake → greet-only → typed → idle-arming)
+if (ONE_ENGINE && !boardEvent) {
+  const st = (typeof getState === 'function') ? (getState() || {}) : {};
+  const dc = window.__rtcDC;
 
-    // GREET-ONLY: short hello with no auto-start in One-Engine mode
-  if (ONE_ENGINE && !boardEvent && /^\s*(hi|hello|hey)\b/i.test(txt)) {
+  const saysGoodbye    = /\b(good\s*byte|goodbye(?:\s+sunny)?)\b/i.test(txt);
+  const saysHelloSunny = /^\s*(hello|hi|hey)\s+sunny\b/i.test(txt);
+  const isPlainGreeting = /^\s*(hi|hello|hey)\b(?!\s+sunny\b)/i.test(txt); // greet-only, not "hello sunny"
+
+  // 1) SLEEP on goodbye
+  if (saysGoodbye) {
+    sleepSunny('user');
+    return;
+  }
+
+  // 2) If sleeping: only "Hello Sunny" wakes; anything else reminds how to wake
+  if (st._sleeping) {
+    if (saysHelloSunny) {
+      wakeSunny();
+    } else if (dc && typeof dc.send === 'function') {
+      dc.send(JSON.stringify({
+        type: 'response.create',
+        response: { instructions: 'I’m resting. Say “Hello Sunny” to wake me up.', modalities: ['audio','text'] }
+      }));
+    }
+    try { startExpecting(8000); } catch {}
+    try { set({ awaitingUser: true }); } catch {}
+    if (typeof setStatus === "function") setStatus("Sleeping");
+    return;
+  }
+
+  // 3) GREET-ONLY (short hello, no auto-start)
+  if (isPlainGreeting) {
     try {
       const first = (typeof getFirstName === 'function' ? (getFirstName() || '') : '') || 'there';
-      const dc = window.__rtcDC;
       if (dc && typeof dc.send === 'function') {
         dc.send(JSON.stringify({
           type: 'response.create',
@@ -1280,13 +1408,39 @@ async function handleUserTurn(userText = "", boardEvent = null) {
     if (typeof setStatus === "function") setStatus("Listening…");
     return;
   }
-  // If there is no board event, just arm the expect window and return.
-  if (ONE_ENGINE && !boardEvent) {
+
+  // 4) TYPED TEXT → Realtime conversation + reply
+  if (txt && dc && typeof dc.send === 'function') {
+    try {
+      dc.send(JSON.stringify({
+        type: 'conversation.item.create',
+        item: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: txt }]
+        }
+      }));
+      dc.send(JSON.stringify({
+        type: 'response.create',
+        response: { modalities: ['audio','text'] }
+      }));
+    } catch (e) {
+      console.warn('[ctrl] DC send failed for typed text', e);
+    }
     try { startExpecting(12000); } catch {}
     try { set({ awaitingUser: true }); } catch {}
     if (typeof setStatus === "function") setStatus("Listening…");
     return;
   }
+
+  // 5) No text (empty send) → just arm expect
+  try { startExpecting(12000); } catch {}
+  try { set({ awaitingUser: true }); } catch {}
+  if (typeof setStatus === "function") setStatus("Listening…");
+  return;
+}
+
+
 
   // If we DO have a board event, call /chat strictly for board updates.
   // (Server should ignore length/tone clamps and return { board } when appropriate.)
@@ -1363,18 +1517,35 @@ function __greetAndKickoffByState() {
 
 
     let instructions = "";
-    if (resumeId) {
-      instructions = `Please greet ${first} by name and resume exactly where you left off in the last section. Keep it short and get started.`;
-    } else if (!assessed) {
-      instructions = `Please greet ${first} by name and immediately start a quick baseline assessment across reading/listening, phonics/letters, math (very easy first), science/general knowledge, and logic/executive function. Ask ONE very short question at a time; keep it encouraging and age-appropriate.`;
-    } else {
-      instructions = `Please greet ${first} by name and ask how you can help today. Keep the greeting to one short sentence.`;
-    }
+    // inside __greetAndKickoffByState()
 
-    dc.send(JSON.stringify({
-      type: 'response.create',
-      response: { instructions, modalities: ['audio','text'] }
-    }));
+if (resumeId) {
+  instructions = `Please greet ${first} by name and resume exactly where you left off.
+  Keep turns short and encouraging. Do NOT ask for confirmation before continuing (no "Okay?").
+  After brief feedback, immediately ask the next short question.
+  Rotate skills naturally (reading, writing, math, logic, science, social skills, general knowledge, healthy habits).
+  Do NOT wrap up or say goodbye unless the learner explicitly asks to stop.`;
+} else if (!assessed) {
+  instructions = `Please greet ${first} by name and start a baseline across
+  reading/listening, phonics/letters, math (easy first), science/general knowledge, logic/executive function, and social skills.
+  Ask ONE short question at a time; give brief feedback; then ask the next question automatically.
+  Do NOT ask for confirmation (no "Okay?"). Rotate topics to keep it fresh.
+  Do NOT wrap up or say goodbye unless the learner says stop.`;
+} else {
+  instructions = `Please greet ${first} by name and ask how you can help today. Keep it one sentence.`;
+}
+
+dc.send(JSON.stringify({
+  type: 'response.create',
+  response: { instructions, modalities: ['audio','text'] }
+}));
+
+// add this right after the send()
+if (resumeId || !assessed) {
+  try { set && set({ _autodrive: true, _qcount: 0, _round: 1, _round_started_at: Date.now(), _lastCheckAt: Date.now() }); } catch {}
+}
+
+
     window.__rtcGreeted = true; // prevent double kickoff
   } catch (e) {
     console.warn('[ctrl] __greetAndKickoffByState failed', e);

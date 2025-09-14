@@ -27,13 +27,13 @@
     "state": "/static/modules/state.js?v=151",
     "ui": "/static/modules/ui.js?v=199",
     "auth": "/static/modules/auth.js?v=150",
-    "controller": "/static/modules/controller.js?v=215",
+    "controller": "/static/modules/controller.js?v=220",
     "sr": "/static/modules/sr.js?v=221",
     "tts": "/static/modules/tts.js?v=150",
     "board": "/static/modules/board.js?v=150",
     "media": "/static/modules/media.js?v=150",
     "/static/firebase-init.js": "/static/firebase-init.js?v=150",
-    "/static/app.js": "/static/app.js?v=150"
+    "/static/app.js": "/static/app.js?v=151"
   }
 }
 </script>
@@ -66,6 +66,12 @@
 
 </head>
 <body id="app">
+
+    <!-- Row 0: Hero (background image row) -->
+  <header id="hero">
+    <div class="hero-inner"></div>
+  </header>
+
   <!-- Row 1: Status Bar -->
   <div id="statusBar">
     <span id="authStatus">Please sign in to use Sunny.</span>

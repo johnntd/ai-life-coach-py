@@ -5,6 +5,9 @@ import * as Auth from 'auth';
 import * as SR from 'sr';
 import * as TTS from 'tts';
 import * as Board from 'board';
+
+
+
 import * as Ctrl from 'controller';
 
 function boot() {
@@ -81,15 +84,41 @@ function boot() {
   });
 
   // Send text
-  UI.els.send?.addEventListener('click', () => {
-    const t = UI.els.text?.value?.trim();
-    if (!t) return;
-    UI.els.text.value = '';
-    Ctrl.handleUserTurn(t);
-  });
-  UI.els.text?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') UI.els.send?.click();
-  });
+// Send text (DOM-fresh refs so listeners always attach)
+const _getSendEls = () => ({
+  sendBtn: UI?.els?.send || document.getElementById('send'),
+  textInput: UI?.els?.text || document.getElementById('text'),
+});
+
+(function wireSendBox() {
+  const { sendBtn, textInput } = _getSendEls();
+  if (!sendBtn || !textInput) {
+    // try again once after layout settles
+    setTimeout(wireSendBox, 50);
+    return;
+  }
+
+  // Avoid double-binding
+  if (!sendBtn.__wired) {
+    sendBtn.addEventListener('click', () => {
+      const t = (textInput.value || '').trim();
+      if (!t) return;
+      textInput.value = '';
+      Ctrl.handleUserTurn(t);
+    });
+    sendBtn.__wired = true;
+  }
+
+  if (!textInput.__wired) {
+    textInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendBtn.click();
+      }
+    });
+    textInput.__wired = true;
+  }
+})();
 
   // Pills
   function syncPillsFromState() {
@@ -158,16 +187,23 @@ function boot() {
   // Duplex helpers (space to take the floor)
   window.addEventListener('keydown', (e) => {
     if (e.key === ' ' && !/iPad|iPhone|iPod/.test(navigator.userAgent)) {
+      // Ignore if user is typing in an input-like element
+      const ae = document.activeElement;
+      const typing =
+        ae &&
+        (
+          ae.tagName === 'INPUT' ||
+          ae.tagName === 'TEXTAREA' ||
+          ae.getAttribute?.('contenteditable') === 'true'
+        );
+      if (typing) return;
       TTS.cancel();
       SR.start();
       UI.appendBubble('coach', '(dev) (Okay, your turn!)'); // mark as dev so it can be filtered
     }
   });
 
-  // Auto resume after TTS
-  window.addEventListener('tts:started', () => { try { SR.stop(); } catch {} });
-  window.addEventListener('tts:ended',   () => { if (getState().voiceEnabled) { try { SR.start(); } catch {} } });
-
+  
   // Health ping
   fetch('/health?net=1')
     .then(r => r.json())
@@ -175,7 +211,9 @@ function boot() {
     .catch(() => UI.setModelTag('offline'));
 
   // Seed (mark as dev so controller/controller filter can strip it)
-  UI.appendBubble('coach', "(dev) Hi, I'm Sunny. Please log in or sign up to begin.");
+  if (window.__SUNNY_DEBUG) {
+    UI.appendBubble('coach', "(dev) Hi, I'm Sunny. Please log in or sign up to begin.");
+  }
 }
 
 // Run after DOM exists
