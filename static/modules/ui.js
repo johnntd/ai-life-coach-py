@@ -69,6 +69,14 @@ export const els = new Proxy({}, {
 
 // ----- UI helpers used around the app -----
 // --- DROP-IN: ui.js (add once) ---
+// Make sure board:set is wired exactly once
+if (!window.__boardSetListenerInstalled) {
+  window.addEventListener('board:set', (e) => {
+    try { UI && UI.Board && UI.Board.render && UI.Board.render((e && e.detail && e.detail.board) || {}); }
+    catch (err) { console.warn('[ui] board:set → UI.Board.render failed', err); }
+  });
+  window.__boardSetListenerInstalled = true;
+}
 // --- BEGIN DROP-IN (ui.js shims) ---
 window.UI = window.UI || {};
 
@@ -234,7 +242,7 @@ function showToast(message, kind = 'info') {
 }
 // --- Study Board visibility + safe render shim (loop-proof) ---
 (function () {
-  const SELECTOR = '#studyBoard, #study-board, #boardContent, #boardPreview, #board, [data-role="board"]';
+  const SELECTOR = '#boardContent, #studyBoard #boardContent, #studyBoard, #board, #study-board, [data-role="board"]';
 
   function ensureRoot() {
     let root = document.querySelector(SELECTOR);
@@ -342,4 +350,71 @@ function showToast(message, kind = 'info') {
   }
   window.addEventListener('board:set', onSet);
   window.addEventListener('set_board', onSet);
+})();
+// --- Drop-in: Study Board render shim (paste at end of ui.js) ---
+(() => {
+  // Find or create a visible board root
+  function ensureBoardRoot() {
+    const sel = '#studyBoard, #study-board, #boardContent, #boardPreview, #board, [data-role="board"]';
+    let root = document.querySelector(sel);
+    if (!root) {
+      root = document.createElement('div');
+      root.id = 'study-board';
+      document.body.appendChild(root);
+    }
+    // Make sure it’s actually visible and clickable
+    root.style.visibility = 'visible';
+    root.style.display = 'block';
+    root.style.opacity = '1';
+    root.style.pointerEvents = 'auto';
+    root.style.zIndex = '2147483647';
+    return root;
+  }
+
+  function clearBoard() {
+    const root = ensureBoardRoot();
+    if (root) root.innerHTML = '';
+  }
+
+  function renderBoardSafe(board) {
+    if (!board) return;
+    const root = ensureBoardRoot();
+    root.innerHTML = '';
+
+    // Minimal, loop-free fallback rendering (don’t call UI.Board.render here!)
+    if (board.title) {
+      const h = document.createElement('div');
+      h.textContent = board.title;
+      h.style.fontWeight = '700';
+      h.style.margin = '8px 0';
+      root.appendChild(h);
+    }
+    (board.blocks || []).forEach(b => {
+      const d = document.createElement('div');
+      if (b.type === 'text') d.textContent = b.md || b.text || '';
+      else d.textContent = b.text || b.md || JSON.stringify(b);
+      d.style.margin = '6px 0';
+      root.appendChild(d);
+    });
+  }
+
+  // Expose ONLY if not already provided by your app
+  window.UI = window.UI || {};
+  UI.Board = UI.Board || {};
+  if (typeof UI.Board.render !== 'function') UI.Board.render = renderBoardSafe;
+  if (typeof UI.Board.clear !== 'function') UI.Board.clear = clearBoard;
+
+  window.Board = window.Board || {};
+  if (typeof Board.render !== 'function') Board.render = renderBoardSafe;
+  if (typeof Board.clear !== 'function') Board.clear = clearBoard;
+
+  // Accept both event names; do not re-emit anything to avoid loops
+  window.addEventListener('board:set', (e) => {
+    const board = e?.detail?.board ?? e?.detail;
+    renderBoardSafe(board);
+  });
+  window.addEventListener('set_board', (e) => {
+    const board = e?.detail?.board ?? e?.detail;
+    renderBoardSafe(board);
+  });
 })();

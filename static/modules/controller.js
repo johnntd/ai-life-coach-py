@@ -37,27 +37,186 @@ const sig = s => String(s || '')
 // ---- Ambiguity manager state ----
 let __lastHintSig = '', __lastHintAt = 0;
 const _sig = sig; // alias
-// Parse a candidate detail (works with string fallback too)
+// Single selector used everywhere to avoid drift
+//const __BOARD_ROOT_SELECTOR = '#boardContent, #studyBoard #boardContent, #studyBoard, #board, #study-board, [data-role="board"]';
 
-/* ===== Response.create queue + DC hijack (single active response) ===== */
-// --- Board render shim (controller-local, robust paths) ---
+/**
+ * Robust board renderer:
+ * - Ensures container exists & is visible
+ * - Prefers UI.Board.render → Board.render → window.__renderBoard
+ * - Falls back to event bus (board:set)
+ * - As last resort, does a tiny DOM render so something is always visible
+ */
 function safeRenderBoard(board) {
-  if (!board) return false;
-
-  // Path A: our universal renderer if present
-  try { if (window.__renderBoard) return !!window.__renderBoard(board); } catch (e) {}
-
-  // Path B: module method if app provides it
-  try { if (window.Board?.render) { window.Board.render(board); return true; } } catch (e) {}
-
-  // Path C: event buses some UIs listen to
   try {
-    window.dispatchEvent(new CustomEvent('board:set', { detail: { board } }));
-    window.dispatchEvent(new CustomEvent('set_board', { detail: { board } }));
-    return true;
-  } catch (e) {}
+    if (!board || !Array.isArray(board.blocks) || board.blocks.length === 0) {
+      console.debug('[board] safeRenderBoard: empty board payload');
+      return false;
+    }
 
-  return false;
+    // 0) Make sure the official container is visible (no layout changes)
+    try {
+      const cont = document.querySelector('#studyBoard');
+      if (cont) {
+        cont.style.display = '';
+        cont.style.visibility = 'visible';
+        cont.style.pointerEvents = 'auto';
+        cont.style.opacity = cont.style.opacity || '1';
+        cont.style.zIndex = cont.style.zIndex || '1';
+      }
+    } catch {}
+
+    // 1) Prefer UI’s renderer path (this preserves your reconciler & events)
+    try {
+      if (window.UI && UI.Board && typeof UI.Board.render === 'function') {
+        UI.Board.render(board);
+        console.debug('[board] render path → UI.Board.render');
+        return true;
+      }
+    } catch (e) {
+      console.warn('[board] UI.Board.render failed', e);
+    }
+
+    // 2) Try the Board module directly
+    try {
+      if (window.Board && typeof window.Board.render === 'function') {
+        window.Board.render(board);
+        console.debug('[board] render path → Board.render');
+        return true;
+      }
+    } catch (e) {
+      console.warn('[board] Board.render failed', e);
+    }
+
+    // 3) Try the universal shim
+    try {
+      if (typeof window.__renderBoard === 'function') {
+        window.__renderBoard(board);
+        console.debug('[board] render path → __renderBoard');
+        return true;
+      }
+    } catch (e) {
+      console.warn('[board] __renderBoard failed', e);
+    }
+
+    // 4) Event bus: let any listeners (ui.js) take over
+    try {
+      window.dispatchEvent(new CustomEvent('board:set', { detail: { board } }));
+      window.dispatchEvent(new CustomEvent('set_board',  { detail: { board } }));
+      console.debug('[board] render path → event bus (board:set)');
+      return true;
+    } catch (e) {
+      console.warn('[board] event bus dispatch failed', e);
+    }
+
+    // 5) LAST RESORT: minimal DOM render so users see *something*
+    try {
+      const host =
+        document.querySelector(__BOARD_ROOT_SELECTOR) ||
+        (function () {
+          const r = document.createElement('div');
+          r.id = 'study-board';
+          const h =
+            document.querySelector('#boardContent') ||
+            document.querySelector('#studyBoard') ||
+            document.querySelector('#board-host, #studyboard-host') ||
+            document.body;
+          h.appendChild(r);
+          return r;
+        })();
+
+      host.innerHTML = '';
+      if (board.title) {
+        const t = document.createElement('div');
+        t.textContent = board.title;
+        t.style.fontWeight = '700';
+        t.style.margin = '6px 0 8px 0';
+        host.appendChild(t);
+      }
+      for (const b of board.blocks) {
+        if (!b) continue;
+        if (b.type === 'text') {
+          const d = document.createElement('div');
+          d.textContent = (b.md || b.text || '').replace(/^#\s+/, '');
+          d.style.margin = '6px 0';
+          host.appendChild(d);
+        } else if (b.type === 'input') {
+          const wrap = document.createElement('div');
+          wrap.style.margin = '6px 0';
+          const inp = document.createElement('input');
+          inp.type = 'text';
+          inp.placeholder = b.prompt || 'Type here';
+          inp.style.width = '100%';
+          const go = document.createElement('button');
+          go.textContent = 'OK';
+          go.style.marginTop = '4px';
+          go.onclick = () => {
+            const v = (inp.value || '').trim();
+            if (!v) return;
+            try { (typeof handleUserTurn === 'function') && handleUserTurn(v); } catch {}
+          };
+          wrap.appendChild(inp); wrap.appendChild(go); host.appendChild(wrap);
+        } else if (b.type === 'quiz') {
+          const q = document.createElement('div');
+          const p = document.createElement('div');
+          p.textContent = b.question || 'Question';
+          p.style.marginBottom = '4px';
+          q.appendChild(p);
+          (b.options || []).forEach(opt => {
+            const btn = document.createElement('button');
+            btn.textContent = String(opt);
+            btn.style.marginRight = '6px';
+            btn.onclick = () => { try { handleUserTurn && handleUserTurn(String(opt)); } catch {} };
+            q.appendChild(btn);
+          });
+          host.appendChild(q);
+        } else if (b.type === 'drawpad') {
+          // very light drawpad; your full drawpad still works when UI/Board paths succeed
+          const c = document.createElement('canvas');
+          c.width = host.clientWidth || 640;
+          c.height = Math.max(220, Math.floor(c.width * 0.5));
+          c.style.background = 'rgba(0,0,0,0.15)';
+          c.style.borderRadius = '12px';
+          c.style.touchAction = 'none';
+          c.style.display = 'block';
+          c.style.margin = '8px 0';
+          const ctx = c.getContext('2d');
+          ctx.lineWidth = 4; ctx.lineCap = 'round';
+          let drawing = false, lx=0, ly=0;
+          const pos = e => ('touches' in e ? e.touches[0] : e);
+          const start = e => { drawing = true; const p = pos(e); const r = c.getBoundingClientRect(); lx=p.clientX-r.left; ly=p.clientY-r.top; e.preventDefault(); };
+          const move  = e => { if (!drawing) return; const p = pos(e); const r = c.getBoundingClientRect(); const x=p.clientX-r.left, y=p.clientY-r.top; ctx.beginPath(); ctx.moveTo(lx,ly); ctx.lineTo(x,y); ctx.stroke(); lx=x; ly=y; e.preventDefault(); };
+          const end   = e => { drawing = false; e.preventDefault(); };
+          c.addEventListener('pointerdown', start, {passive:false});
+          c.addEventListener('pointermove',  move,  {passive:false});
+          c.addEventListener('pointerup',    end,   {passive:false});
+          c.addEventListener('pointerleave', end,   {passive:false});
+          host.appendChild(c);
+
+          const send = document.createElement('button');
+          send.textContent = '📤 Send drawing';
+          send.style.marginTop = '6px';
+          send.onclick = () => {
+            try {
+              const dataURL = c.toDataURL('image/png');
+              window.dispatchEvent(new CustomEvent('board:event', {
+                detail: { id: (b.id || 'sketch') + ':png', kind: 'image', dataURL }
+              }));
+            } catch {}
+          };
+          host.appendChild(send);
+        }
+      }
+      console.debug('[board] render path → DOM minimal fallback');
+      return true;
+    } catch (e) {
+      console.warn('[board] minimal DOM fallback failed', e);
+      return false;
+    }
+  } catch (e) {
+    console.warn('[board] safeRenderBoard: fatal', e);
+    return false;
+  }
 }
 
 (function initPendingTypedFlush(){
@@ -323,56 +482,110 @@ function makeCountBoard({ a=0, b=0, n1=null, n2=null } = {}) {
   };
 }
 /* ---------- Auto-Teach: render board when assistant asks to type/spell/write ---------- */
-// Render a Study Board when the assistant asks to use it (subject-agnostic).
-function maybeTeachFromAssistantLine(text = "") {
-  const raw = (text || "");
-  const t   = raw.toLowerCase();
-  const st  = (typeof getState === 'function') ? (getState() || {}) : {};
+// Single source of truth for the board root selector (matches your HTML)
+const __BOARD_ROOT_SELECTOR = '#boardContent, #studyBoard #boardContent, #studyBoard, #board, #study-board, [data-role="board"]';
 
-  // If a board is already up, do nothing
-  if (window.DEBUG) console.debug('[board] maybeTeachFromAssistantLine trigger matched:', { t, topic });
-  // only bail if a rendered board root actually has content
-  const boardRoot = document.querySelector('#study-board, #board, [data-role="board"]');
-  const boardLooksVisible = !!(boardRoot && boardRoot.childElementCount > 0);
-  if (st._boardActive && boardLooksVisible) return false;
+/**
+ * maybeTeachFromAssistantLine
+ * Returns true iff we rendered a board based on the assistant line.
+ * This is a strict replacement (no new behavior elsewhere).
+ */
+function maybeTeachFromAssistantLine(text) {
+  if (!text) return false;
+  const line  = String(text || '').trim();
+  const lower = line.toLowerCase();
 
-  // Common “use the board” intents
-  const mentionsBoard = /\b(show|use|put|display)\b.*\b(study\s+)?board\b/i.test(t)
-                     || /\b(on|to|on\s+the)\s+(study\s+)?board\b/i.test(t);
-  const asksSpell  = /\b(spell|type)\b.*\bword\b/i.test(t);
-  const asksWrite  = /\bwrite\b.*\bsentence\b/i.test(t);
-  const asksRead   = /\b(read|repeat)\b.*\b(sentence|after me)\b/i.test(t);
+  // Ensure the real container is visible (no layout changes)
+  try {
+    const cont = document.querySelector('#studyBoard');
+    if (cont) {
+      cont.style.display = '';
+      cont.style.visibility = 'visible';
+      cont.style.pointerEvents = 'auto';
+      cont.style.opacity = cont.style.opacity || '1';
+      cont.style.zIndex = cont.style.zIndex || '1';
+    }
+  } catch {}
 
-  if (!(mentionsBoard || asksSpell || asksWrite || asksRead)) return false;
+  // Locate a valid host root (prefer #boardContent inside #studyBoard)
+  const root = document.querySelector(__BOARD_ROOT_SELECTOR);
+  if (!root) {
+    console.debug('[board] maybeTeachFromAssistantLine: no root found for selector', __BOARD_ROOT_SELECTOR);
+    // Do not claim success so a higher-level fallback can try
+    return false;
+  }
 
-  // Pick topic: force explicit read/write when present; otherwise infer
-  let topic = null;
-  if (asksRead)                 topic = 'reading_sentence';
-  else if (asksSpell || asksWrite) topic = 'writing_sentence';
-  else                           topic = inferTopicFromAssistant(t) || 'general';
+  // 1) Writing / tracing / spelling / drawing → show Drawpad + optional input
+  const wantsWrite =
+    /\b(write|trace|spell|draw)\b/.test(lower) ||
+    /\bwrite the word\b/.test(lower) ||
+    /\bcan you write\b/.test(lower);
 
-  // Build the board dynamically from the last coach line (your boardForTopic does this)
-  let board = boardForTopic(topic);
+  if (wantsWrite) {
+    const board = {
+      title: "Try it here",
+      blocks: [
+        { type: "text", md: "### Write or trace it below", force: true },
+        { type: "input", prompt: "Type your answer (optional)" },
+        { type: "drawpad", id: "sketch", label: "Draw here" }
+      ]
+    };
+    try {
+      if (typeof window.__renderBoard === 'function') {
+        window.__renderBoard(board);
+      } else if (window.Board && typeof window.Board.render === 'function') {
+        window.Board.render(board);
+      } else {
+        window.dispatchEvent(new CustomEvent('board:set', { detail: { board } }));
+      }
+      try { set && set({ _boardActive: true }); } catch {}
+      console.debug('[board] render: write/trace/spell/draw fallback');
+      return true;
+    } catch (err) {
+      console.warn('[board] render(write) failed', err);
+      // let caller fallback try
+      return false;
+    }
+  }
 
-  // If for some reason the inferred board is missing, bail out
-  if (!board || !board.blocks) return false;
+  // 2) Math cues → simple scratch pad (server may still return a richer number line via /chat)
+  const wantsMath =
+    /\b(number line|count|skip count|add|plus|minus|subtract|times|multiply|divide)\b/.test(lower);
 
-  // Render + set the correct recognizer expectation
-  try { safeRenderBoard(board); } catch {}
-  try { set && set({ _boardActive: true, _expectType: expectTypeForTopic(topic), awaitingUser: true }); } catch {}
+  if (wantsMath) {
+    const board = {
+      title: "Math Work Area",
+      blocks: [
+        { type: "text", md: "### Use the space to count or show your work", force: true },
+        { type: "drawpad", id: "scratch", label: "Scratch pad" }
+      ]
+    };
+    try {
+      if (typeof window.__renderBoard === 'function') {
+        window.__renderBoard(board);
+      } else if (window.Board && typeof window.Board.render === 'function') {
+        window.Board.render(board);
+      } else {
+        window.dispatchEvent(new CustomEvent('board:set', { detail: { board } }));
+      }
+      try { set && set({ _boardActive: true }); } catch {}
+      console.debug('[board] render: math scratch fallback');
+      return true;
+    } catch (err) {
+      console.warn('[board] render(math) failed', err);
+      return false;
+    }
+  }
 
-  // Nudge the model to teach briefly while the board is visible
-  sendResponseCreateSafe({ instructions: 'Guide the learner using the Study Board just shown. One short hint, then let them answer.',
-                         modalities: ['audio','text'] });
-
-  return true;
+  // 3) No clear board cue → do nothing; caller may try other paths
+  return false;
 }
 
 /* ---------- UNIVERSAL STUDY BOARD SHIM (render + clear + log) ---------- */
 (function(){
   function __clearBoard() {
     try {
-      const root = document.querySelector('#study-board, #board, [data-role="board"]');
+      const root = document.querySelector('#boardContent, #studyBoard #boardContent, #studyBoard, #board, #study-board, [data-role="board"]');
       if (root) root.innerHTML = '';
     } catch {}
     try { window.dispatchEvent(new CustomEvent('board:clear')); } catch {}
@@ -397,19 +610,35 @@ function maybeTeachFromAssistantLine(text = "") {
     // DOM fallback
     if (!ok) {
       try {
-        const root = document.querySelector('#study-board, #board, [data-role="board"]') ||
-          (() => {
-            const r = document.createElement('div');
-            r.id = 'study-board';
-            r.style.padding = '12px';
-            r.style.borderRadius = '10px';
-            r.style.background = 'rgba(255,255,255,0.06)';
-            r.style.marginTop = '8px';
-            r.style.lineHeight = '1.35';
-            const host = document.querySelector('#board-host, #studyboard-host') || document.body;
-            host.appendChild(r);
-            return r;
-          })();
+const root = document.querySelector('#boardContent, #studyBoard #boardContent, #studyBoard, #board, #study-board, [data-role="board"]') ||
+  (() => {
+    const r = document.createElement('div');
+    r.id = 'study-board';
+    r.style.padding = '12px';
+    r.style.borderRadius = '10px';
+    r.style.background = 'rgba(255,255,255,0.06)';
+    r.style.marginTop = '8px';
+    r.style.lineHeight = '1.35';
+    const host =
+      document.querySelector('#boardContent') ||
+      document.querySelector('#studyBoard') ||
+      document.querySelector('#board-host, #studyboard-host') ||
+      document.body;
+    host.appendChild(r);
+    return r;
+  })();
+
+// make sure the official container is visible (no layout changes)
+try {
+  const cont = document.querySelector('#studyBoard');
+  if (cont) {
+    cont.style.display = '';
+    cont.style.visibility = 'visible';
+    cont.style.pointerEvents = 'auto';
+    cont.style.opacity = cont.style.opacity || '1';
+    cont.style.zIndex = cont.style.zIndex || '1';
+  }
+} catch {}
         root.innerHTML = '';
 
         if (board.title) {
@@ -853,75 +1082,80 @@ window.addEventListener('rtc:error', () => {
   setTimeout(__pumpRespQ, 40);
 });
 
-
 function enableOneEngineRealtime() {
   if (window.ONE_ENGINE) return;
   window.ONE_ENGINE = true;
 
-  // 1) One-engine flag
-  window.ONE_ENGINE = true;
-
-  // 2) Suppress REST /chat globally (without touching API module)
+  // Pass /chat and /analyze through
   try {
-    if (!window.__origFetch) {
-      window.__origFetch = window.fetch.bind(window);
-      window.fetch = async function(input, init) {
-        try {
-          const url = (typeof input === 'string') ? input : (input?.url || '');
-          if (url && url.includes('/chat')) {
-            if (window.DEBUG) console.debug('[ONE_ENGINE] /chat suppressed via fetch shim', { url });
-            const body = JSON.stringify({ reply: null, board: null, model_used: 'gpt-4o-realtime' });
-            return new Response(body, { status: 200, headers: { 'Content-Type': 'application/json' } });
-          }
-        } catch (err) {
-          // fall through to real fetch
+    if (!window.__origFetch) window.__origFetch = window.fetch.bind(window);
+    window.fetch = async function patchedFetch(input, init) {
+      try {
+        const u = (typeof input === 'string') ? input : (input?.url || '');
+        const url = (() => {
+          try { const abs = new URL(u, location.origin); return (abs.origin === location.origin) ? abs.pathname : u; } catch { return u; }
+        })();
+        if (typeof url === 'string' && (url.startsWith('/chat') || url.startsWith('/analyze'))) {
+          return window.__origFetch(input, init);
         }
-        return window.__origFetch(input, init);
-      };
-    }
+      } catch {}
+      return window.__origFetch(input, init);
+    };
   } catch (e) {
     console.warn('[ONE_ENGINE] fetch shim install failed; continuing', e);
   }
 
-  // 3) Stream Realtime assistant text into chat bubbles
+  // Stream + buffer
   let currentRid = null;
+  const __rtTextBuf = Object.create(null);
 
-  window.addEventListener('rtc:assistant-text', (e) => {
-    window.__streamingCoach = true;
-    const { id, delta } = (e && e.detail) || {};
-    if (!id) return;
-    if (currentRid !== id) {
-      currentRid = id;
-      try { beginAssistantStream(id, ""); } catch {}
-    }
-    if (delta) {
-      try { appendAssistantStream(id, delta); } catch {}
-    }
-  });
+window.addEventListener('rtc:assistant-text', (e) => {
+  window.__streamingCoach = true;
+  const { id, delta } = (e && e.detail) || {};
+  if (!id) return;
+
+  if (typeof currentRid === 'undefined' || currentRid !== id) {
+    currentRid = id;
+    try { beginAssistantStream && beginAssistantStream(id, ""); } catch {}
+  }
+
+  if (delta) {
+    try { appendAssistantStream && appendAssistantStream(id, delta); } catch {}
+    try { __rtTextBuf[id] = (__rtTextBuf[id] || '') + String(delta); } catch {}
+  }
+});
 
 window.addEventListener('rtc:assistant-final', (e) => {
   const detail = (e && e.detail) || {};
-  const id    = detail.id;
-  const text  = (detail.text || "").trim();
-try { touchActivity && touchActivity(); } catch {}
+  const id     = detail.id;
+  let   text   = (detail.text || "").trim();
+
+  // Use streamed buffer if Realtime didn't provide final text
+  if (!text && id && __rtTextBuf[id]) {
+    text = String(__rtTextBuf[id]).trim();
+  }
+
+  try { touchActivity && touchActivity(); } catch {}
   if (!text) return;
 
-const { text: cleanedText } = tryRenderBoardFromText(text) || { text };
+  const { text: cleanedText } = tryRenderBoardFromText(text) || { text };
 
-if (id) {
-  if (typeof currentRid === 'undefined' || currentRid !== id) {
-    try { beginAssistantStream && beginAssistantStream(id, ""); } catch {}
+  if (id) {
+    if (typeof currentRid === 'undefined' || currentRid !== id) {
+      try { beginAssistantStream && beginAssistantStream(id, ""); } catch {}
+    }
+    try { finalizeAssistantStream && finalizeAssistantStream(id, cleanedText); } catch {}
+    try { window.__lastCoachText = cleanedText; } catch {}
+    try { currentRid = null; } catch {}
+  } else {
+    try { appendCoachOnce && appendCoachOnce(cleanedText); } catch {}
+    try { window.__lastCoachText = cleanedText; } catch {}
   }
-  try { finalizeAssistantStream && finalizeAssistantStream(id, cleanedText); } catch {}
-  try { currentRid = null; } catch {}
-} else {
-  try { appendCoachOnce && appendCoachOnce(cleanedText); } catch {}
-}
 
-// 23B: track topic for Auto-Teach (ADD THESE 2 LINES)
+  // 23B: topic tracking for Auto-Teach
   try { set && set({ _lastCoachLine: text, _lastTopic: inferTopicFromAssistant(text) }); } catch {}
 
-// 24A.2: Auto-dismiss Study Board on the next NON-board question
+  // 24A.2: Auto-dismiss Study Board on the next NON-board question
   try {
     const st2 = (typeof getState === 'function') ? (getState() || {}) : {};
     const isQuestionNext = /[?]\s*$/.test(text);
@@ -931,66 +1165,116 @@ if (id) {
     }
   } catch {}
 
-  // 26B: If the assistant asked to use the board (type/spell/write), render it now
+// 26B: If the assistant asked to use the board (type/spell/write), render it now
 try {
   let did = false;
   if (typeof maybeTeachFromAssistantLine === 'function') {
     did = !!maybeTeachFromAssistantLine(text);
   }
 
-  // Minimal fallback if helpers didn’t trigger but the line clearly hints at board use
-  if (!did && /(?:\bstudy board\b|\bspell(?:ed)?\b|\bwrite\b|\btrace\b)/i.test(text)) {
-    if (typeof window.__renderBoard === 'function') {
+  if (!did) {
+    const lower = String(text || '').toLowerCase();
+
+    const wantsWrite = /\b(write|trace|spell|draw)\b/.test(lower) ||
+                       /\bwrite the word\b/.test(lower) ||
+                       /\bcan you write\b/.test(lower);
+
+    const wantsMath  = /\b(number line|count|skip count|add|plus|minus|subtract|times|multiply|divide)\b/.test(lower);
+
+    if (wantsWrite && typeof window.__renderBoard === 'function') {
       window.__renderBoard({
-        title: "Let's practice here",
+        title: "Try it here",
         blocks: [
-          { type: "text", md: text.replace(/^assistant:?\s*/i, '') }
+          // short prompt on the board so learner knows what to do
+          { type: "text", md: "### Write or trace it below", force: true },
+          // optional typed answer field (lets kids type or parents help)
+          { type: "input", prompt: "Type your answer (optional)" },
+          // actual drawing surface
+          { type: "drawpad", id: "sketch", label: "Draw here" }
         ]
       });
+      try { set && set({ _boardActive: true }); } catch {}
+      did = true;
+    } else if (wantsMath && typeof window.__renderBoard === 'function') {
+      window.__renderBoard({
+        title: "Math Work Area",
+        blocks: [
+          { type: "text", md: "### Use the space to count or show your work", force: true },
+          // keep it simple; your server can still return a richer number-line board via /chat
+          { type: "drawpad", id: "scratch", label: "Scratch pad" }
+        ]
+      });
+      try { set && set({ _boardActive: true }); } catch {}
+      did = true;
     }
   }
 } catch (err) {
   console.warn('[board] maybeTeachFromAssistantLine failed:', err);
 }
 
+  // ⭐ DERIVE a Study Board from the assistant's final line via /chat (non-blocking)
+  try {
+    const line = (cleanedText || text || "").trim();
+    if (line) {
+      (async () => {
+        // NOTE: Do not stub /chat in ONE_ENGINE; our fetch shim must pass this through.
+        const res = await fetch('/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: line,
+            actor: 'assistant',
+            derive_board: true
+          })
+        });
+        const j = await res.json().catch(() => ({}));
+        if (j && j.board && Array.isArray(j.board.blocks) && j.board.blocks.length) {
+          try { safeRenderBoard && safeRenderBoard(j.board); } catch (err) {
+            console.warn('[board] safeRenderBoard failed', err);
+          }
+        }
+      })();
+    }
+  } catch (err) {
+    console.warn('[board] derive-from-assistant failed:', err);
+  }
+
   // --- Auto-continue + adaptive check-ins (autodrive mode) ---
   try {
     const st = (typeof getState === 'function') ? (getState() || {}) : {};
     if (st._autodrive) {
-      const dc = window.__rtcDC;
       const isQuestion  = /[?]\s*$/.test(text);
-      const isClosure   = /\b(thanks|thank you|see you (next time|soon)|have a (wonderful|great) day|that'?s all|we'?re done|goodbye|bye)\b/i.test(text);
       const now         = Date.now();
 
-      // increment question count when assistant asks one
       if (isQuestion) {
         try { set && set({ _qcount: (st._qcount || 0) + 1 }); } catch {}
       }
 
+      sendResponseCreateSafe({
+        instructions: 'Do not wrap up. Continue immediately with the next short question in a different topic if helpful.',
+        modalities: ['audio','text']
+      });
 
-      sendResponseCreateSafe({ instructions: 'Do not wrap up. Continue immediately with the next short question in a different topic if helpful.',
-                         modalities: ['audio','text'] });
-      // gentle periodic check-in (no board; the model will ask and keep listening)
-      const CHECK_EVERY_Q = 14;             // ~1 “round”
-      const MIN_GAP_MS    = 2 * 60 * 1000;  // don't spam check-ins
+      const CHECK_EVERY_Q = 14;
+      const MIN_GAP_MS    = 2 * 60 * 1000;
       const qcount        = (st._qcount || 0);
       const lastCheck     = (st._lastCheckAt || 0);
 
-      // trigger a check-in only on non-question lines so we don’t interrupt a question
       if (!isQuestion && qcount > 0 && (qcount % CHECK_EVERY_Q === 0) && (now - lastCheck) > MIN_GAP_MS) {
-        sendResponseCreateSafe({ instructions: 'Quick check-in: ask if the learner wants to keep going or switch to a new topic. If they say keep going, continue; otherwise switch topics and continue.',
-                         modalities: ['audio','text'] });
-
-     
+        sendResponseCreateSafe({
+          instructions: 'Quick check-in: ask if the learner wants to keep going or switch to a new topic. If they say keep going, continue; otherwise switch topics and continue.',
+          modalities: ['audio','text']
+        });
         try { set && set({ _lastCheckAt: now, _round: (st._round || 1) + 1 }); } catch {}
       }
     }
   } catch {}
 
   try { setModelTag && setModelTag('gpt-4o-realtime'); } catch {}
+  try { if (id) delete __rtTextBuf[id]; } catch {} // cleanup buffer for this turn
 });
 
-  console.debug('[ctrl] ONE_ENGINE wiring active');
+  console.debug('[ctrl] ONE_ENGINE active');
 }
 
 function parseCandidate(detail) {
@@ -2399,3 +2683,265 @@ export function afterLoginBootstrap({ isReturning = false } = {}) {
   const msg = `Greet me by my first name (${first}). Ask how you can help today.`;
   return handleUserTurn(msg, null, { silent: true });
 }
+
+// Board event helper (unchanged)
+/* ==== BOARD DEBUG KIT (non-invasive instrumentation, merged with verified render) ==== */
+(function installBoardDebug() {
+  if (window.__BOARD_DEBUG_INSTALLED) return;
+  window.__BOARD_DEBUG_INSTALLED = true;
+
+  const DEFAULT_SEL = '#boardContent, #studyBoard #boardContent, #studyBoard, #board, #study-board, [data-role="board"]';
+  const SEL = window.__BOARD_ROOT_SELECTOR || DEFAULT_SEL;
+
+  const tag = (m, ...a) => console.debug(`[board:dbg] ${m}`, ...a);
+
+  // 1) Root probe helper
+  window.__boardProbe = function(label = 'probe') {
+    try {
+      const root = document.querySelector(SEL);
+      const cont = document.querySelector('#studyBoard');
+      const rbox = root && root.getBoundingClientRect();
+      const cbox = cont && cont.getBoundingClientRect();
+      const cs = cont ? getComputedStyle(cont) : null;
+      tag(`${label} → root=${!!root} cont=${!!cont}`, {
+        sel: SEL,
+        rootChildren: root?.children?.length ?? -1,
+        rootBox: rbox && { w:rbox.width, h:rbox.height },
+        contBox: cbox && { w:cbox.width, h:cbox.height, top:cbox.top },
+        contStyle: cont && cs && {
+          display: cs.display, visibility: cs.visibility, opacity: cs.opacity,
+          pointerEvents: cs.pointerEvents, zIndex: cs.zIndex
+        }
+      });
+      return !!root;
+    } catch (e) { tag('probe error', e); return false; }
+  };
+
+  // 2) Wrap safeRenderBoard
+  if (typeof window.safeRenderBoard === 'function' && !window.safeRenderBoard.__wrapped) {
+    const orig = window.safeRenderBoard;
+    window.safeRenderBoard = function dbgSafeRenderBoard(board) {
+      tag('safeRenderBoard() called', { blocks: board?.blocks?.length, title: board?.title });
+      __boardProbe('before safeRenderBoard');
+      const out = orig.apply(this, arguments);
+      const root = document.querySelector(SEL);
+      tag('safeRenderBoard() result', { out, children: root?.children?.length ?? -1 });
+      return out;
+    };
+    window.safeRenderBoard.__wrapped = true;
+  }
+
+  // 3) Wrap Board.render (module)
+  if (window.Board && typeof window.Board.render === 'function' && !window.Board.render.__wrapped) {
+    const orig = window.Board.render;
+    window.Board.render = function dbgBoardRender(board) {
+      tag('Board.render() in', { blocks: board?.blocks?.length, types: (board?.blocks||[]).map(b=>b.type) });
+      __boardProbe('before Board.render');
+      const out = orig.apply(this, arguments);
+      const root = document.querySelector(SEL);
+      tag('Board.render() out', { children: root?.children?.length ?? -1 });
+      window.__lastBoard = board;
+      return out;
+    };
+    window.Board.render.__wrapped = true;
+  }
+
+  // 4) Wrap universal shim __renderBoard (if present)
+  if (typeof window.__renderBoard === 'function' && !window.__renderBoard.__wrapped) {
+    const orig = window.__renderBoard;
+    window.__renderBoard = function dbgShimRender(board) {
+      tag('__renderBoard() in', { blocks: board?.blocks?.length, types: (board?.blocks||[]).map(b=>b.type) });
+      __boardProbe('before __renderBoard');
+      const out = orig.apply(this, arguments);
+      const root = document.querySelector(SEL);
+      tag('__renderBoard() out', { out, children: root?.children?.length ?? -1 });
+      window.__lastBoard = board;
+      return out;
+    };
+    window.__renderBoard.__wrapped = true;
+  }
+
+  // 5) Log event bus flow
+  window.addEventListener('board:set',      e => tag('event: board:set',      e?.detail?.board));
+  window.addEventListener('set_board',      e => tag('event: set_board',      e?.detail?.board));
+  window.addEventListener('board:rendered', e => tag('event: board:rendered', e?.detail));
+  window.addEventListener('board:event',    e => tag('event: board:event',    e?.detail));
+  window.addEventListener('board:clear',    () => tag('event: board:clear'));
+
+  // 6) Hook /chat derive calls (without breaking One-Engine pass-through)
+  try {
+    if (!window.__origFetch2_dbg) window.__origFetch2_dbg = window.fetch.bind(window);
+    window.fetch = function dbgFetch(input, init) {
+      const url = typeof input === 'string' ? input : (input?.url || '');
+      if (url && String(url).includes('/chat')) {
+        tag('FETCH /chat → body', init?.body);
+        return window.__origFetch2_dbg(input, init).then(resp => {
+          try {
+            const clone = resp.clone();
+            clone.json().then(j => tag('FETCH /chat ← json', {
+              ok: resp.ok, status: resp.status,
+              hasBoard: !!(j && j.board && Array.isArray(j.board.blocks) && j.board.blocks.length),
+              boardTypes: j?.board?.blocks?.map(b=>b.type),
+              replyLen: (j?.reply||'').length
+            })).catch(()=>tag('FETCH /chat ← non-JSON'));
+          } catch(e){ tag('FETCH /chat inspect failed', e); }
+          return resp;
+        });
+      }
+      return window.__origFetch2_dbg(input, init);
+    };
+  } catch (e) { tag('dbgFetch install failed', e); }
+
+  // 7) Final startup probe
+  tag('debug kit installed. Selector =', SEL);
+  __boardProbe('startup');
+})();
+
+/* ===== BOARD DERIVE GLUE v2 (persist + safe render, no spam fallback) ===== */
+(function installDeriveGlueV2(){
+  if (window.__BOARD_DERIVE_GLUE_V2) return;
+  window.__BOARD_DERIVE_GLUE_V2 = true;
+
+  const SEL = window.__BOARD_ROOT_SELECTOR ||
+              '#boardContent, #studyBoard #boardContent, #studyBoard, #board, #study-board, [data-role="board"]';
+  const log = (...a) => console.debug('[board:v2]', ...a);
+
+  // --- helpers --------------------------------------------------------------
+
+  function markActive(board){
+    try { window.__boardActive = true; } catch {}
+    try { window.__lastBoard = board || window.__lastBoard; } catch {}
+    try { typeof set === 'function' && set({ _boardActive: true }); } catch {}
+  }
+
+  function ensureContainerVisible(){
+    try {
+      const cont = document.querySelector('#studyBoard');
+      if (cont) {
+        const cs = getComputedStyle(cont);
+        if (cs.visibility !== 'visible' || cs.display === 'none' || cs.opacity === '0') {
+          cont.style.display = '';
+          cont.style.visibility = 'visible';
+          cont.style.pointerEvents = 'auto';
+          cont.style.opacity = '1';
+          cont.style.zIndex = cont.style.zIndex || '2';
+        }
+      }
+    } catch {}
+  }
+
+  async function renderBoardSmart(board){
+    if (!board || !Array.isArray(board.blocks)) return false;
+    ensureContainerVisible();
+
+    // Prefer app renderers; do NOT decide success from child counts
+    try {
+      if (window.UI?.Board?.render) { UI.Board.render(board); markActive(board); return true; }
+      if (window.Board?.render)     { Board.render(board);   markActive(board); return true; }
+    } catch (e) {
+      console.warn('[board:v2] app render failed, falling back to shim', e);
+    }
+
+    // Universal shim (and event bus)
+    try {
+      if (typeof window.__renderBoard === 'function') {
+        const ok = !!__renderBoard(board);
+        if (ok) { markActive(board); return true; }
+      }
+    } catch (e) {
+      console.warn('[board:v2] shim render failed', e);
+    }
+
+    // Last resort: event bus (let a listener consume it)
+    try {
+      window.dispatchEvent(new CustomEvent('board:set', { detail: { board } }));
+      markActive(board);
+      return true;
+    } catch (e) {
+      console.warn('[board:v2] event bus emit failed', e);
+      return false;
+    }
+  }
+
+  function renderMinimalFallback(){
+    // Only show a fallback if nothing is active; do NOT overwrite a good board
+    if (window.__boardActive) { log('fallback: suppressed (board active)'); return; }
+    const board = {
+      version: '2',
+      title: 'Study Board',
+      blocks: [
+        { type:'text', md:'### Working here…', force:true },
+        { type:'drawpad', id:'scratch', label:'Draw here' }
+      ]
+    };
+    renderBoardSmart(board);
+    log('fallback: minimal board rendered');
+  }
+
+  // Observe successful renders from anywhere (e.g., server response path)
+  window.addEventListener('board:rendered',    () => markActive());
+  window.addEventListener('board:set',         e => markActive(e?.detail?.board));
+  window.addEventListener('set_board',         e => markActive(e?.detail?.board));
+
+  // --- public: derive from a line ------------------------------------------------
+  window.__deriveBoard = async function(line){
+    try {
+      const text = String(line || '').trim();
+      if (!text) { log('derive: skipped (empty line)'); return false; }
+      ensureContainerVisible();
+
+      const res = await fetch('/chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, actor: 'assistant', derive_board: true })
+      });
+
+      let j = {};
+      try { j = await res.json(); } catch {}
+      const hasBoard = !!(j && j.board && Array.isArray(j.board.blocks) && j.board.blocks.length);
+
+      log('derive: status=', res.status, 'hasBoard=', hasBoard);
+
+      if (hasBoard) {
+        await renderBoardSmart(j.board);
+        return true;
+      }
+
+      // No server board: do NOT clobber an existing board.
+      if (window.__boardActive) {
+        log('derive: no server board → keep current board');
+        return false;
+      }
+
+      // Nothing active → provide a minimal fallback once
+      renderMinimalFallback();
+      return false;
+    } catch (e) {
+      console.warn('[board:v2] derive failed', e);
+      // If derive fails entirely and nothing is active, give the minimal fallback
+      if (!window.__boardActive) renderMinimalFallback();
+      return false;
+    }
+  };
+
+  // --- assist: call derive after assistant lines, but never overwrite good boards
+  window.addEventListener('rtc:assistant-final', (e) => {
+    try {
+      const d = e && e.detail || {};
+      const id = d.id;
+      const text = (d.text || '').trim();
+      const buf  = (window.__rtTextBuf && id) ? String(window.__rtTextBuf[id] || '') : '';
+      const line = (text || buf).trim();
+      log('assistant-final len=', line.length);
+
+      if (!line) return;
+
+      // Try derive; if no server board and something is already active, do nothing.
+      window.__deriveBoard(line);
+    } catch (err) {
+      console.warn('[board:v2] assistant-final handler error', err);
+    }
+  }, { capture:false });
+
+  log('glue v2 installed. root selector =', SEL);
+})();

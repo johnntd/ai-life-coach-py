@@ -25,9 +25,9 @@
   "imports": {
     "api": "/static/modules/api.js?v=150",
     "state": "/static/modules/state.js?v=151",
-    "ui": "/static/modules/ui.js?v=239",
+    "ui": "/static/modules/ui.js?v=242",
     "auth": "/static/modules/auth.js?v=150",
-    "controller": "/static/modules/controller.js?v=239",
+    "controller": "/static/modules/controller.js?v=252",
     "sr": "/static/modules/sr.js?v=224",
     "tts": "/static/modules/tts.js?v=150",
     "board": "/static/modules/board.js?v=151",
@@ -188,5 +188,71 @@
       if (bar) bar.style.pointerEvents = 'auto';
     })();
   </script>
+
+<!-- DEBUG: Study Board trigger. Remove or leave; it's dormant unless the flag is set. -->
+<script>
+(function(){
+  const hasAttr = document.documentElement.hasAttribute('data-debug-board') || document.body.hasAttribute('data-debug-board');
+  const urlFlag = new URLSearchParams(location.search).has('debugBoard');
+  const hashFlag= /(?:^|[#&])debug-board(?:=1)?\b/.test(location.hash);
+  const lsFlag  = (localStorage.getItem('DEBUG_BOARD') === '1');
+  if (!(hasAttr || urlFlag || hashFlag || lsFlag)) return;
+
+  console.debug('[board:dbg] flag active (index.html)');
+
+  // Known-good demo board
+  const board = {
+    title: 'Study Board',
+    blocks: [
+      { type:'text', md:'### Debug Board', force:true },
+      { type:'quiz', question:'2 + 2 = ?', options:[3,4,5], tip:'Pick one' },
+      { type:'input', prompt:'Type here (optional)' },
+      { type:'drawpad', id:'sketch', label:'Draw here' }
+    ]
+  };
+
+  function ensureVisible(){
+    try {
+      const cont = document.querySelector('#studyBoard');
+      if (cont) {
+        cont.style.display = '';
+        cont.style.visibility = 'visible';
+        cont.style.pointerEvents = 'auto';
+        cont.style.opacity = '1';
+        cont.style.zIndex = cont.style.zIndex || '2';
+      }
+    } catch {}
+  }
+
+  function pumpRender(){
+    ensureVisible();
+    const f =
+      (window.safeRenderBoard) ||
+      (window.UI && UI.Board && UI.Board.render) ||
+      (window.__renderBoard);
+
+    if (typeof f === 'function') {
+      try { f(board); console.debug('[board:dbg] render fired'); } catch(e){ console.warn('[board:dbg] render error', e); }
+      return;
+    }
+    // Last resort: event bus – ui.js may be listening to board:set
+    try {
+      window.dispatchEvent(new CustomEvent('board:set', { detail: { board } }));
+      console.debug('[board:dbg] dispatched board:set (waiting for listeners)');
+    } catch(e){}
+
+    // Try again next frame until modules are ready
+    requestAnimationFrame(pumpRender);
+  }
+
+  // Kick once DOM is ready; pump handles module readiness
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', pumpRender, { once:true });
+  } else {
+    pumpRender();
+  }
+})();
+</script>
+
 </body>
 </html>

@@ -816,11 +816,73 @@ async def chat(body: ChatIn):
 
         return None
 
+    def _board_from_event(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """
+        Recognize drawing submissions and synthesize a minimal board response.
+        Accepts ids like 'scratch:png', 'write:<word>:png', 'draw:<topic>:png', 'trace:<word>:png'.
+        Returns a dict shaped like your normal /chat response.
+        """
+        if not isinstance(ev, dict):
+            return None
+
+        ev_id   = str(ev.get("id") or "").lower()
+        kind    = str(ev.get("kind") or "")
+        dataurl = ev.get("dataURL") or ev.get("data_url") or ev.get("url")
+
+        # Only handle image submissions we can echo back to the learner
+        if not ev_id or not dataurl or (kind and kind != "image"):
+            return None
+
+        # Your scratch pad emits 'scratch:png'; also support write/draw/trace
+        allowed_prefixes = ("scratch:", "write:", "draw:", "trace:")
+        if not ev_id.startswith(allowed_prefixes):
+            return None
+
+        # Try to derive a focus word if present, e.g., write:sun:png
+        focus = None
+        parts = ev_id.split(":")
+        if len(parts) >= 2 and parts[0] in ("write", "trace"):
+            focus = parts[1].strip()
+
+        title  = "I got your drawing! 🎉"
+        prompt = f"Great! Want to trace **{(focus or 'SUN').upper()}** next?"
+
+        board = {
+            "version": "2",
+            "title": title,
+            "blocks": [
+                {"type": "text", "md": prompt},
+                # Most renderers accept 'image'; your DOM-fallback can also handle it
+                {"type": "image", "src": dataurl, "alt": "Your drawing", "maxWidth": "100%"},
+                {
+                    "type": "quiz",
+                    "id":   "next:what",
+                    "kind": "choice",
+                    "question": "What should we do next?",
+                    "options": ["Trace it", "Try another word", "Math"],
+                    # no 'answer' -> it's just a menu
+                },
+            ],
+        }
+
+        return {
+            "reply": "Nice drawing—I've put it on the board!",
+            "board": board,
+            "model_used": "board:event"
+        }
+                
     # -------- Study-mode routing (board-first) --------
     if body.study:
         ev = body.board_event or {}
         ev_id = str(ev.get("id") or "")
 
+        # If this is an image submission (e.g., scratch:png / write:*:png), echo it on the board
+        if ev and (ev.get("dataURL") or ev.get("data_url") or ev.get("url")):
+            handled = _board_from_event(ev)
+            if handled:
+                log.info("/chat board(event) id=%s image=true", ev_id)
+                return handled
+            
         # Navigation events from board (drawing)
         if ev_id.startswith("draw:"):
             parts = ev_id.split(":")
@@ -1521,3 +1583,47 @@ async def debug_info():
 @app.get("/debug/ping")
 async def debug_ping():
     return PlainTextResponse("pong")
+def _handle_board_event(ev: dict):
+    """
+    Recognize drawing submissions and synthesize a minimal board response.
+    Accepts ids like 'scratch:png', 'write:cat:png', 'draw:shape:png', 'trace:*'.
+    Returns (reply_text, board_json) or None.
+    """
+    if not isinstance(ev, dict):
+        return None
+    ev_id   = str(ev.get('id') or '').lower()
+    kind    = str(ev.get('kind') or '')
+    dataurl = ev.get('dataURL') or ev.get('data_url') or ev.get('url')
+
+    if not ev_id or not dataurl:
+        return None
+
+    # Only image submissions for now
+    if kind and kind != 'image':
+        return None
+
+    # Accept common prefixes + your current scratch pad id
+    allowed_prefixes = ('scratch:', 'write:', 'draw:', 'trace:')
+    if not ev_id.startswith(allowed_prefixes):
+        return None
+
+    # Optional: derive a hint from id (e.g., write:sun:png)
+    focus = None
+    parts = ev_id.split(':')
+    if len(parts) >= 2 and parts[0] in ('write', 'trace'):
+        focus = parts[1].strip()
+
+    title = "I got your drawing! 🎉"
+    prompt = "Want to try tracing **SUN** next?" if not focus else f"Great! Want to trace **{focus.upper()}** next?"
+
+    board = {
+        "title": title,
+        "blocks": [
+            {"type": "text", "md": prompt},
+            # Our client-side fallback now supports this:
+            {"type": "img",  "src": dataurl, "alt": "Your drawing", "maxWidth": "100%"},
+            {"type": "quiz", "question": "What should we do next?", "options": ["Trace it", "Try another word", "Math"]},
+        ]
+    }
+    reply = "Nice drawing—I've put it on the board!"
+    return reply, board
