@@ -40,6 +40,55 @@ let meta = {
   study: true, prefs: {}, memory: {}
 };
 
+// Realtime helper (add THIS here)
+function isRealtimeOpen(SR) {
+  return !!SR && (
+    (typeof SR.isOpen === 'function' && SR.isOpen()) ||
+    SR.state === 'open' ||
+    (SR.dc && SR.dc.readyState === 'open')
+  );
+}
+
+// --- de-dupe guards (module scope) ---
+let __lastUserText = '', __lastUserTs = 0;
+const __seenAssistantIds = new Set();
+
+function onUser(ev) {
+  const t = (ev?.detail?.text || ev?.detail?.value || '').trim();
+  if (!t) return;
+  const now = Date.now();
+  // Skip rapid duplicates from multiple events for the same utterance
+  if (t === __lastUserText && (now - __lastUserTs) < 300) return;
+  __lastUserText = t; __lastUserTs = now;
+
+  try {
+    const UI = g.UI;
+    if (UI && typeof UI.appendBubble === 'function') UI.appendBubble('user', t);
+  } catch {}
+  try { pushHistory('user', t); } catch {}
+}
+
+function onAssistant(ev) {
+  const text = (ev?.detail?.text || ev?.detail?.value || '').trim();
+  const id = ev?.detail?.id || ev?.detail?.response_id || '';
+  if (id) {
+    if (__seenAssistantIds.has(id)) return;
+    __seenAssistantIds.add(id);
+  }
+  if (!text) return;
+
+  try {
+    const UI = g.UI;
+    if (UI && typeof UI.appendBubble === 'function') UI.appendBubble('coach', text);
+  } catch {}
+  try {
+    pushHistory('assistant', text);
+    window.__lastCoachText = text;
+    markCoach?.(text);
+  } catch {}
+}
+
+
 function pushHistory(role, content) {
   history.push({ role, content: String(content || ''), t: Date.now() });
   while (history.length > HISTORY_MAX) history.shift();
@@ -59,7 +108,16 @@ function normalizeProfile(p = {}) {
 
 // UI helpers
 function ensureBoardRootVisible() {
-  const el = g.document?.querySelector('#board-root, [data-board-root]');
+  let el = g.document?.querySelector('#board-root, [data-board-root]');
+  if (!el && g.document?.body) {
+    el = g.document.createElement('div');
+    el.id = 'board-root';
+    el.setAttribute('data-board-root', '');
+    // keep it in normal flow so layouts can place it; adjust if you want overlay
+    el.style.position = 'relative';
+    el.style.minHeight = '160px';
+    g.document.body.appendChild(el);
+  }
   if (!el) return;
   el.style.setProperty('display', 'block', 'important');
   el.style.setProperty('visibility', 'visible', 'important');
@@ -69,7 +127,16 @@ function ensureBoardRootVisible() {
 }
 
 function ensureDrawRootVisible() {
-  const el = g.document?.querySelector('#draw-root, [data-draw-root]');
+  let el = g.document?.querySelector('#draw-root, [data-draw-root]');
+  if (!el && g.document?.body) {
+    el = g.document.createElement('div');
+    el.id = 'draw-root';
+    el.setAttribute('data-draw-root', '');
+    el.style.position = 'relative';
+    el.style.minHeight = '220px';
+    el.style.marginTop = '8px';
+    g.document.body.appendChild(el);
+  }
   if (!el) return;
   el.style.setProperty('display', 'block', 'important');
   el.style.setProperty('visibility', 'visible', 'important');
@@ -97,16 +164,71 @@ function fallbackRenderBoard(board) {
     return;
   }
 
-  // Last-resort visual so we SEE something even without the UI module
+  // --- Last-resort Study Board visualization ---
   const root = g.document?.querySelector('#board-root, [data-board-root]');
   if (root) {
     const safe = (s) => String(s).replace(/[&<>]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[m]));
-    root.innerHTML = `<div style="padding:12px;font:14px/1.4 system-ui,sans-serif">
+    root.innerHTML = `<div style="padding:12px;font:14px/1.4 system-ui,sans-serif;border:1px solid #ddd;border-radius:8px;background:#fff">
       <div style="margin-bottom:8px;font-weight:600">Study Board (debug fallback)</div>
-      <pre style="white-space:pre-wrap;margin:0">${safe(JSON.stringify(board, null, 2))}</pre>
+      <pre style="white-space:pre-wrap;margin:0;max-height:240px;overflow:auto">${safe(JSON.stringify(board, null, 2))}</pre>
     </div>`;
   }
+
+  // --- Minimal Drawing fallback if no UI.Draw ---
+  const drawHost = g.document?.querySelector('#draw-root, [data-draw-root]');
+  if (drawHost && !g.__simpleDrawMounted) {
+    try {
+      const c = g.document.createElement('canvas');
+      c.id = 'draw-canvas-fallback';
+      c.style.width = '100%';
+      c.style.height = '260px';
+      c.style.border = '1px solid #ddd';
+      c.style.borderRadius = '8px';
+      c.style.background = '#fff';
+      drawHost.innerHTML = '';
+      drawHost.appendChild(c);
+
+      const ctx = c.getContext('2d');
+      let drawing = false, lastX = 0, lastY = 0;
+
+      const sizeCanvas = () => {
+        const rect = c.getBoundingClientRect();
+        const ratio = g.devicePixelRatio || 1;
+        c.width = Math.max(1, Math.floor(rect.width * ratio));
+        c.height = Math.max(1, Math.floor(parseFloat(c.style.height) * ratio));
+        ctx.scale(ratio, ratio);
+        ctx.lineJoin = ctx.lineCap = 'round';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = '#111';
+      };
+      sizeCanvas();
+      g.addEventListener('resize', () => { sizeCanvas(); });
+
+      const pos = (e) => {
+        if (e.touches && e.touches[0]) return { x: e.touches[0].clientX - c.getBoundingClientRect().left, y: e.touches[0].clientY - c.getBoundingClientRect().top };
+        return { x: e.clientX - c.getBoundingClientRect().left, y: e.clientY - c.getBoundingClientRect().top };
+      };
+
+      const down = (e) => { drawing = true; const p = pos(e); lastX = p.x; lastY = p.y; e.preventDefault(); };
+      const move = (e) => {
+        if (!drawing) return;
+        const p = pos(e);
+        ctx.beginPath(); ctx.moveTo(lastX, lastY); ctx.lineTo(p.x, p.y); ctx.stroke();
+        lastX = p.x; lastY = p.y; e.preventDefault();
+      };
+      const up = () => { drawing = false; };
+
+      c.addEventListener('mousedown', down); c.addEventListener('mousemove', move); g.addEventListener('mouseup', up);
+      c.addEventListener('touchstart', down, { passive:false }); c.addEventListener('touchmove', move, { passive:false }); c.addEventListener('touchend', up);
+
+      g.__simpleDrawMounted = true;
+    } catch (e) {
+      warn('simple draw fallback failed', e);
+    }
+  }
 }
+
+
 
 function emitAssistantLine(text) {
   const id = 'resp_' + Math.random().toString(36).slice(2);
@@ -134,13 +256,35 @@ async function fetchJSON(url, body) {
 
 async function deriveBoardFromAssistant(text) {
   try {
+    // Send full context like submitBoardEvent so server can derive a board
+    const payload = {
+      uid: meta.uid,
+      name: meta.name,
+      age: meta.age,
+      mode: meta.mode,
+      prefs: meta.prefs,
+      history: history.map(h => ({ role: h.role, content: h.content, t: h.t })),
+      lang: meta.lang,
+      profile_lang: meta.profile_lang,
+      interpreter: false,
+      no_lang_guess: true,
+      study: true,
+      memory: meta.memory,
+      text: String(text || ''),
+      actor: 'assistant',
+      derive_board: true
+    };
+
     const API = getAPI();
-    const out = API?.chat
-      ? await API.chat({ text, actor: 'assistant', derive_board: true })
-      : await fetchJSON('/chat', { text, actor: 'assistant', derive_board: true });
+    const out = API?.chat ? await API.chat(payload) : await fetchJSON('/chat', payload);
+
     if (out?.board) {
       g.dispatchEvent(new CustomEvent('board:set', { detail: out.board }));
       fallbackRenderBoard(out.board);
+    } else {
+      // Optional debug so we know derivation ran but nothing returned
+      // console.debug('[board] derive: no board in response');
+      console.debug('[board] derive result keys:', out ? Object.keys(out) : 'null');
     }
   } catch (e) {
     warn('derive failed', e);
@@ -218,14 +362,28 @@ async function wireRealtime() {
     const text = (payload && payload.text) || (payload && payload.detail && payload.detail.text);
     if (!text || skipAsst(text)) return;
     emitAssistantLine(text);
+    // Once the assistant replies, let mic take over again.
+    window.__preferTypedUntil = 0;
     deriveBoardFromAssistant(text);
   };
 
-  // User final → bubble + history
+  // User final → bubble + history (typed-safe, no duplicates)
   const onUser = (payload) => {
     const text = (payload && (payload.text || payload.value)) ||
                  (payload && payload.detail && (payload.detail.text || payload.detail.value));
     if (!text || skipUser(text)) return;
+
+    const src = (payload && payload.source) ||
+                (payload && payload.detail && payload.detail.source);
+    const isTyped = (src === 'typed');
+
+    // If we're in the typed-priority window, suppress *only* mic/STT turns.
+    if (!isTyped && window.__preferTypedUntil && Date.now() < window.__preferTypedUntil) {
+      try { console.debug('[controller] suppress STT during typed-priority', text); } catch {}
+      return;
+    }
+
+    // Append exactly once for both typed and mic turns.
     pushHistory('user', text);
     try {
       const UI = g.UI;
@@ -240,12 +398,31 @@ async function wireRealtime() {
   SR.on('speech:final', onUser);
   SR.on('sr:user-final', onUser);
 
-  // DOM fallbacks (sr.js now dispatches these too)
-  g.addEventListener('assistant-final',  (ev) => onAssistant(ev), { passive: true });
-  g.addEventListener('rtc:assistant-final', (ev) => onAssistant(ev), { passive: true });
-  g.addEventListener('speech:final',     (ev) => onUser(ev),      { passive: true });
-  g.addEventListener('sr:user-final',    (ev) => onUser(ev),      { passive: true });
+// --- Typed priority guard: suppress mic 'user-final' right after a typed send ---
+(function installTypedPriorityGuard(){
+  if (window.__typedGuardInstalled) return;
+  window.__typedGuardInstalled = true;
+  const active = () => (window.__preferTypedUntil && Date.now() < window.__preferTypedUntil);
+  const maybeStop = (name, e) => {
+    if (!active()) return false;
+    if (e?.detail?.source === 'typed') return false; // let our synthetic typed through
+    try { console.debug('[controller] suppress STT during typed-priority', e?.detail?.text); } catch {}
+    e.stopImmediatePropagation?.(); e.stopPropagation?.(); e.preventDefault?.();
+    return true;
+  };
+  window.addEventListener('sr:user-final', (e)=>{ if (maybeStop('sr:user-final', e)) return; }, true);
+  window.addEventListener('speech:final',  (e)=>{ if (maybeStop('speech:final',  e)) return; }, true);
+  window.addEventListener('assistant-final', ()=>{ window.__preferTypedUntil = 0; }, true);
+})();
 
+  // DOM fallbacks (sr.js now dispatches these too)
+g.addEventListener('sr:user-final',      onUser,      { passive: true });
+// OPTIONAL: if you must keep speech:final (older builds), gate it via the de-duper
+// g.addEventListener('speech:final',    onUser,      { passive: true });
+
+g.addEventListener('assistant-final',    onAssistant, { passive: true });
+// If your stack sometimes emits rtc:assistant-final as well, leave this; onAssistant dedupes by id:
+g.addEventListener('rtc:assistant-final', onAssistant, { passive: true });
   SR.on('error', (e) => {
     warn('SR error', e);
     g.dispatchEvent(new CustomEvent('toast', { detail: { kind: 'warn', text: 'Voice connection issue. You can still chat.' }}));
@@ -255,29 +432,102 @@ async function wireRealtime() {
 }
 
 // ----------------- NAMED EXPORTS (what app.js calls) -----------------
+// retry Realtime send a few times to ride out brief DC timing hiccups
+async function sendRTWithRetry(SR, msg, tries = 3) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const r = SR.sendText(msg);
+      if (r && typeof r.then === 'function') {
+        const v = await r.catch(() => false);
+        if (v !== false) return true;
+      } else if (r !== false) {
+        return true; // treat undefined as success
+      }
+    } catch {}
+    await new Promise(res => setTimeout(res, 80 * (i + 1)));
+  }
+  return false;
+}
+
 export async function handleUserTurn(input) {
   const msg = String(input || '').trim();
   if (!msg) return;
 
-  // Render the user’s bubble immediately
+  let _typedBubbleShown = false;
+
+  // ---- Prefer Realtime only if it's truly open ----
+  try {
+    const SR = (typeof getSR === 'function') ? getSR() : (window.SR || globalThis.SR);
+
+    // Inline, defensive “is realtime open?” check (no external helper needed)
+    const dcOpen =
+      !!SR && (
+        (typeof SR.isOpen === 'function' && SR.isOpen()) ||
+        SR.state === 'open' ||
+        SR.readyState === 'open' ||
+        (SR.dc && SR.dc.readyState === 'open') ||
+        (SR.rtc && SR.rtc.dc && SR.rtc.dc.readyState === 'open')
+      );
+
+    const canRT = !window.__rtDisabled && SR && (typeof SR.sendText === 'function');
+
+if (canRT) {
+  // Prefer typed over any late mic finals.
+  window.__preferTypedUntil = Date.now() + 2000;
+
+  let sent = false;
+  try { sent = (SR.sendText(msg) === true); } catch {}
+
+  if (sent) {
+    const detail = { route: 'typed', type: 'stt', text: msg, value: msg, conf: 1, source: 'typed' };
+    try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {}
+    return; // reply + board will flow via RT events
+  }
+
+  // Not sent yet (likely DC not open). Retry once when DC opens; avoid REST to prevent restart.
+  if (typeof SR.on === 'function') {
+    const onOpenOnce = () => {
+      try { SR.off?.('open', onOpenOnce); SR.off?.('dc:open', onOpenOnce); } catch {}
+      try {
+        if (SR.sendText(msg) === true) {
+          const detail = { route: 'typed', type: 'stt', text: msg, value: msg, conf: 1, source: 'typed' };
+          try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {}
+        } else {
+          // Still not sent—inform the user instead of REST fallback (prevents context restart).
+          g.dispatchEvent(new CustomEvent('toast', {
+            detail: { kind: 'warn', text: 'Voice not ready yet—please try sending again.' }
+          }));
+        }
+      } catch {}
+    };
+    try { SR.on('open', onOpenOnce); } catch {}
+    try { SR.on?.('dc:open', onOpenOnce); } catch {}
+    return;
+  }
+
+  // If SR has no event API, fall through to REST (last resort).
+}
+  } catch {}
+
+  // ---- REST fallback (shows the bubble immediately) ----
   try {
     const UI = g.UI;
     if (UI && typeof UI.appendBubble === 'function') {
       UI.appendBubble('user', msg);
+      _typedBubbleShown = true;
     }
   } catch {}
   pushHistory('user', msg);
 
-  // Send to the /chat endpoint; API.chat auto-fills uid/age/lang/etc.
   let out = null;
   try {
     const API = getAPI();
-    out = API?.chat ? await API.chat({ text: msg }) : await fetchJSON('/chat', { text: msg });
+    const body = { user_text: msg, text: msg };
+    out = API?.chat ? await API.chat(body) : await fetchJSON('/chat', body);
   } catch (e) {
     warn('handleUserTurn chat failed', e);
   }
 
-  // Render assistant reply and update history
   if (out && out.reply) {
     const replyText = String(out.reply || '');
     try {
@@ -291,24 +541,19 @@ export async function handleUserTurn(input) {
     window.__lastCoachText = replyText;
     markCoach(replyText);
 
-    // NOTE: leaving your TTS path untouched (project rule: no audio edits)
+    // Speak only in REST fallback; RT path already speaks.
     const st = getState();
     if (st && st.voiceEnabled) {
       const voice = st.ttsVoice || 'alloy';
-      import('tts').then(({ speak }) => {
-        speak(replyText, voice);
-        markCoach(replyText);
-      }).catch(() => {});
+      import('tts').then(({ speak }) => speak(replyText, voice)).catch(() => {});
     }
   }
 
-  // Update board if present
   if (out && out.board) {
     g.dispatchEvent(new CustomEvent('board:set', { detail: out.board }));
-    fallbackRenderBoard(out.board); // ← ensure visible + render even if no listener
+    try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(out.board); } catch {}
   }
 }
-
 export async function initController() {
   try {
     await wireRealtime();
@@ -371,6 +616,11 @@ export async function afterLoginBootstrap(profile) {
       await wireRealtime();
     } catch (e) {
       warn('SR.init failed', e);
+      // Force text-only path until next reload/login so handleUserTurn falls back to REST.
+      window.__rtDisabled = true;
+      g.dispatchEvent(new CustomEvent('toast', {
+        detail: { kind: 'warn', text: 'Voice unavailable. Falling back to chat.' }
+      }));
     }
   }
 }

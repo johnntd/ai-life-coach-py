@@ -282,16 +282,13 @@ function wireInboundEvents() {
 
     // ---------------- ASSISTANT: text-first variants ----------------
     if (msg.type === 'response.output_text.delta') {
-      const piece = pickText(msg.delta);
+      const piece = pickText(msg) || pickText(msg.delta);
       if (piece) assistantBuf += piece;
       return;
     }
     if (msg.type === 'response.output_text.done' || msg.type === 'response.completed') {
       let t = assistantBuf.trim();
-      if (!t && msg.response && Array.isArray(msg.response.output_text)) {
-        t = msg.response.output_text.map(r => r?.text || '').join('').trim();
-      }
-      emitAssistantFinal(t, msg.response?.id);
+      emitAssistantFinal(t, msg.response_id || msg.response?.id);
       assistantBuf = '';
       return;
     }
@@ -387,17 +384,17 @@ if (
   return;
 }
 
-// Some builds send transcript as a content part on the completed user item
-if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 'user') {
-  const content = Array.isArray(msg.item.content) ? msg.item.content : [];
-  const tr = content.find(c => c && (
-    c.type === 'input_audio_transcription' ||
-    c.type === 'audio_transcription' ||
-    c.type === 'transcription'
-  ));
-  const t = String(tr?.transcript || tr?.text || '').trim();
-  if (t) { emitUserFinal(t); return; }
+// Some builds send assistant text as a conversation item
+if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 'assistant') {
+  // Only emit here if we didn't already stream text or audio transcript
+  if (!assistantBuf && !assistantTranscriptBuf) {
+    const content = Array.isArray(msg.item.content) ? msg.item.content : [];
+    const node = content.find(c => c && ((c.type === 'output_text') || (c.type === 'text')));
+    emitAssistantFinal(node?.text, msg.item?.id);
+  }
+  return;
 }
+
 
     // Older / legacy user transcript packets
     if (msg.type === 'audio_transcript.done' && msg.text) {
@@ -464,32 +461,31 @@ if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 
       : `Hi! What would you like to work on first today?`;
   }
 
-  async function ensureSession(_dc) {
-    const coachPrompt = await loadCoachPrompt();
-    const instr = buildInstructions(coachPrompt, SR._opts);
+async function ensureSession(_dc) {
+  const coachPrompt = await loadCoachPrompt();
+  const instr = buildInstructions(coachPrompt, SR._opts);
 
-    send({
-  type: 'session.update',
-  session: {
-    instructions: instr,
-    // Keep VAD so the model knows when the user stops talking
-    turn_detection: {
-      type: 'server_vad',
-      threshold: 0.5,
-      prefix_padding_ms: 250,
-      silence_duration_ms: 600
-    },
-    // ⬅️ This is the missing piece: tell RT to transcribe mic input
-    input_audio_transcription: {
-      model: 'gpt-4o-transcribe'
+  // Session update can be sent multiple times safely
+  send({
+    type: 'session.update',
+    session: {
+      instructions: instr,
+      turn_detection: {
+        type: 'server_vad',
+        threshold: 0.5,
+        prefix_padding_ms: 250,
+        silence_duration_ms: 600
+      },
+      input_audio_transcription: {
+        model: 'gpt-4o-transcribe'
+      }
     }
-    // (Some builds also accept `transcription:{model:'gpt-4o-transcribe'}`.
-    // Not required if the above is present.)
-  }
-});
+  });
 
-    log('session updated');
+  log('session updated');
 
+  // Kickoff MUST be sent only once per engine
+  if (!SR._kickSent) {
     const kickoff = buildKickoff(SR._opts);
     send({
       type: 'response.create',
@@ -499,12 +495,27 @@ if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 
         conversation: true
       }
     });
+    SR._kickSent = true;
+  } else {
+    // Optional trace to prove we skipped duplicate kickoff
+    // console.debug('[sr] kickoff already sent; skipping');
   }
+}
 
   // -------------------------------------------------------------------------
   // Public API
   // -------------------------------------------------------------------------
-  async function init(meta = {}) {
+async function init(meta = {}) {
+  // ---- Idempotency + in-flight guard ----
+  if (SR._initPromise) return SR._initPromise;
+  if (SR._active && dc && (dc.readyState === 'open' || dc.readyState === 'connecting')) {
+    log('init: already active; skipping');
+    return;
+  }
+
+
+
+  SR._initPromise = (async () => {
     SR._opts = {
       name : (meta.name || '').trim(),
       age  : Number.isFinite(+meta.age) ? +meta.age : 18,
@@ -513,14 +524,17 @@ if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 
       voice: meta.voice || 'alloy'
     };
 
-    // 1) Ephemeral key (robust extraction: supports {client_secret:{value}}, {client_secret}, {value}, etc.)
+    // reset per-engine flags
+    SR._active   = false;
+    SR._kickSent = false;
+
+    // 1) Ephemeral key
     const tokRes = await fetch('/rt/ephemeral', { method: 'POST' });
     if (!tokRes.ok) throw new Error('Failed to get ephemeral token');
     const tok = await tokRes.json();
     const clientSecret =
       (tok && tok.client_secret && (tok.client_secret.value || tok.client_secret)) ||
       tok?.value || tok?.secret || tok?.token;
-
     if (!clientSecret || typeof clientSecret !== 'string') {
       throw new Error('Ephemeral token missing/invalid');
     }
@@ -554,7 +568,6 @@ if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 
 
     const answerText = await sdpRes.text();
     if (!sdpRes.ok) {
-      // Log a short preview so we know what the server responded with
       const preview = (answerText || '').slice(0, 200);
       throw new Error(`SDP negotiation failed (${sdpRes.status}): ${preview}`);
     }
@@ -565,12 +578,21 @@ if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 
 
     await pc.setRemoteDescription({ type: 'answer', sdp: answerText });
 
-    // 5) Inbound event wiring
+    // 5) Inbound event wiring (already guarded against double-wiring)
     wireInboundEvents();
 
-    log('loaded');
-  }
+    // Mark active only after signaling is complete
+    SR._active = true;
 
+    log('loaded');
+  })();
+
+  try {
+    await SR._initPromise;
+  } finally {
+    SR._initPromise = null;
+  }
+}
   async function close() {
     try {
       if (dc) { try { dc.close(); } catch {} dc = null; }
@@ -590,7 +612,49 @@ if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 
   SR.on = on;
   SR.off = off;
   SR._opts = SR._opts || {};
+
+SR.sendText = function sendTextToRT(text) {
+  try {
+    // Resolve the *actual* open DataChannel
+    const chan = (typeof dc !== 'undefined' && dc) || (window && window.__rtcDC);
+    if (!chan || chan.readyState !== 'open') return false;
+
+    const t = String(text || '').trim();
+    if (!t) return false;
+    // 1) Add the text to the conversation
+    chan.send(JSON.stringify({ type: 'input_text', text: t }));
+
+    // 2) Ask the model to respond (text + audio) in the same conversation
+    chan.send(JSON.stringify({
+      type: 'response.create',
+      response: { modalities: ['audio', 'text'] }
+    }));
+
+    return true;
+  } catch (e) {
+    try { console.warn('[sr] sendText failed', e); } catch {}
+    return false;
+  }
+};
+
+
+// Export to global
   g.SR = SR;
 
   log('loaded');
+})();
+
+// ---- Board Render Bridge (install once) ----
+(function installBoardBridge(){
+  const g = (typeof window !== 'undefined') ? window : self;
+  if (g.__boardBridgeInstalled) return;
+  g.addEventListener('board:set', (ev) => {
+    try {
+      const board = ev && ev.detail;
+      if (board) fallbackRenderBoard(board);
+    } catch (e) {
+      try { console.warn('[sr][board-bridge] failed', e); } catch {}
+    }
+  }, { passive: true });
+  g.__boardBridgeInstalled = true;
 })();
