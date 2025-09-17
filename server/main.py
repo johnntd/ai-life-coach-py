@@ -721,6 +721,60 @@ async def decode(
         }
 
 # ---------- /chat ----------
+def _board_from_event(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Recognize drawing submissions and synthesize a minimal board response.
+    Accepts ids like 'scratch:png', 'write:<word>:png', 'draw:<topic>:png', 'trace:<word>:png'.
+    Returns payload shaped like normal /chat output: { reply, board, model_used }.
+    """
+    if not isinstance(ev, dict):
+        return None
+
+    ev_id   = str(ev.get("id") or "").lower()
+    kind    = str(ev.get("kind") or "").lower()
+    dataurl = ev.get("dataURL") or ev.get("data_url") or ev.get("url")
+
+    # Only handle image submissions that include an embeddable dataURL
+    if not ev_id or not dataurl or (kind and kind != "image"):
+        return None
+
+    # Support scratch pad and the authoring flows we use
+    allowed_prefixes = ("scratch:", "write:", "draw:", "trace:")
+    if not ev_id.startswith(allowed_prefixes):
+        return None
+
+    # Extract a focus token if the id encodes one (e.g., write:cat:png)
+    focus = None
+    parts = ev_id.split(":")
+    if len(parts) >= 2 and parts[0] in ("write", "trace"):
+        focus = parts[1].strip()
+
+    title  = "I got your drawing! 🎉"
+    prompt = f"Great! Want to trace **{(focus or 'SUN').upper()}** next?"
+
+    board = {
+        "version": "2",
+        "title": title,
+        "blocks": [
+            {"type": "text", "md": prompt},
+            {"type": "image", "src": dataurl, "alt": "Your drawing", "maxWidth": "100%"},
+            {
+                "type": "quiz",
+                "id": "next:what",
+                "kind": "choice",
+                "question": "What should we do next?",
+                "options": ["Trace it", "Try another word", "Math"]
+            },
+        ],
+    }
+
+    return {
+        "reply": "Nice drawing—I've put it on the board!",
+        "board": board,
+        "model_used": "board:event"
+    }
+
+# --- REPLACE YOUR /chat() WITH THIS VERSION ----------------------------------
 @app.post("/chat")
 async def chat(body: ChatIn):
     # -------- Language policy --------
@@ -758,7 +812,7 @@ async def chat(body: ChatIn):
         for h in (body.history or [])[-12:]
     ]
 
-    # -------- Helpers (local to this endpoint) --------
+    # -------- Local helpers (scoped to this endpoint) --------
     def _recent_question_stems(history: List[Dict[str, Any]], limit: int = 8) -> List[str]:
         stems: List[str] = []
         for h in (history or [])[-20:]:
@@ -771,7 +825,6 @@ async def chat(body: ChatIn):
 
     def _spelling_board(word: str) -> Dict[str, Any]:
         w = re.sub(r"[^A-Za-z]", "", word or "").upper()
-        spaced = " ".join(list(w))
         return {
             "version": "2",
             "title": f"Spelling — {w}",
@@ -785,92 +838,41 @@ async def chat(body: ChatIn):
     def _board_from_reply(reply: str) -> Optional[Dict[str, Any]]:
         """
         Create board content ONLY when the assistant's reply clearly calls for board use.
-        - Spelling: “spell 'cat'” -> show CAT big + drawpad
-        - Simple math: “… what is 10 plus 5 / 7 minus 2 …” -> number line quiz
-        (You can extend with more patterns later.)
+        Extended patterns so 'show you on the study board' works even without quoted text.
         """
         s = (reply or "").strip()
 
-        # 1) Spelling pattern
-        m = re.search(r"spell(?: the word)? [\"“']?([A-Za-z]{2,})[\"”']?", s, flags=re.I)
+        # 1) Spelling pattern: “spell 'cat'” OR “write/trace the word cat”
+        m = re.search(r"\bspell(?: the word)? [\"“']?([A-Za-z]{2,})[\"”']?", s, flags=re.I)
+        if not m:
+            m = re.search(r"\b(?:write|trace)\s+(?:the\s+word\s+)?[\"“']?([A-Za-z]{2,})[\"”']?", s, flags=re.I)
         if m:
             return _spelling_board(m.group(1))
 
-        # 2) Simple math pattern
+        # 2) Simple math pattern anywhere in the sentence
         m2 = re.search(r"\b(?:what\s+is\s+)?(\d+)\s*([+\-])\s*(\d+)\b", s, flags=re.I)
         if m2:
             a, op, b = int(m2.group(1)), m2.group(2), int(m2.group(3))
             return math_number_line_board(a, b, op)
 
-        # 3) “on the study board” with quoted content → show that content big
-        m3 = re.search(r"(?:on|to)\s+the\s+study\s+board.*?[\"“']([^\"”']{1,24})[\"”']", s, flags=re.I)
-        if m3:
+        # 3) “on the study board” (no quotes needed); prefer math if present, else a blank practice pad
+        if re.search(r"\bstudy\s+board\b", s, flags=re.I):
+            m3 = re.search(r"(\d+)\s*([+\-])\s*(\d+)", s, flags=re.I)
+            if m3:
+                a, op, b = int(m3.group(1)), m3.group(2), int(m3.group(3))
+                return math_number_line_board(a, b, op)
+            # Generic board if no specific content detected
             return {
                 "version": "2",
                 "title": "Study Board",
                 "blocks": [
-                    {"type": "text", "md": f"# {m3.group(1)}"},
-                    {"type": "drawpad", "id": f"write:{m3.group(1)}"}
+                    {"type": "text", "md": "Let's work here together."},
+                    {"type": "drawpad", "id": "write:practice"}
                 ],
             }
 
         return None
 
-    def _board_from_event(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """
-        Recognize drawing submissions and synthesize a minimal board response.
-        Accepts ids like 'scratch:png', 'write:<word>:png', 'draw:<topic>:png', 'trace:<word>:png'.
-        Returns a dict shaped like your normal /chat response.
-        """
-        if not isinstance(ev, dict):
-            return None
-
-        ev_id   = str(ev.get("id") or "").lower()
-        kind    = str(ev.get("kind") or "")
-        dataurl = ev.get("dataURL") or ev.get("data_url") or ev.get("url")
-
-        # Only handle image submissions we can echo back to the learner
-        if not ev_id or not dataurl or (kind and kind != "image"):
-            return None
-
-        # Your scratch pad emits 'scratch:png'; also support write/draw/trace
-        allowed_prefixes = ("scratch:", "write:", "draw:", "trace:")
-        if not ev_id.startswith(allowed_prefixes):
-            return None
-
-        # Try to derive a focus word if present, e.g., write:sun:png
-        focus = None
-        parts = ev_id.split(":")
-        if len(parts) >= 2 and parts[0] in ("write", "trace"):
-            focus = parts[1].strip()
-
-        title  = "I got your drawing! 🎉"
-        prompt = f"Great! Want to trace **{(focus or 'SUN').upper()}** next?"
-
-        board = {
-            "version": "2",
-            "title": title,
-            "blocks": [
-                {"type": "text", "md": prompt},
-                # Most renderers accept 'image'; your DOM-fallback can also handle it
-                {"type": "image", "src": dataurl, "alt": "Your drawing", "maxWidth": "100%"},
-                {
-                    "type": "quiz",
-                    "id":   "next:what",
-                    "kind": "choice",
-                    "question": "What should we do next?",
-                    "options": ["Trace it", "Try another word", "Math"],
-                    # no 'answer' -> it's just a menu
-                },
-            ],
-        }
-
-        return {
-            "reply": "Nice drawing—I've put it on the board!",
-            "board": board,
-            "model_used": "board:event"
-        }
-                
     # -------- Study-mode routing (board-first) --------
     if body.study:
         ev = body.board_event or {}
@@ -882,8 +884,8 @@ async def chat(body: ChatIn):
             if handled:
                 log.info("/chat board(event) id=%s image=true", ev_id)
                 return handled
-            
-        # Navigation events from board (drawing)
+
+        # Built-in drawing-lesson navigator (kept intact)
         if ev_id.startswith("draw:"):
             parts = ev_id.split(":")
             if len(parts) >= 4:
@@ -912,7 +914,7 @@ async def chat(body: ChatIn):
             log.info("/chat board(drawing) topic=%s step=%d/%d", topic, cur + 1, total)
             return {"reply": coach, "board": board, "model_used": "lesson:drawing"}
 
-        # Fresh user request → detect quick intents
+        # Fresh user request → detect quick intents (kept intact)
         intent, args = detect_intent(body.user_text or "")
         log.info("/chat intent=%s", intent)
         if intent == "drawing":
@@ -956,7 +958,7 @@ async def chat(body: ChatIn):
         ev = dict(body.board_event)
         user_payload += f"\n[board_event id={ev.get('id')} kind={ev.get('kind')} payload={ev}]"
 
-    # Decide if a kid baseline assessment is due (first time or >= 28 days)
+    # Decide if a kid baseline assessment is due (kept intact)
     def _iso_to_dt(s: Optional[Any]) -> Optional[datetime]:
         if s is None:
             return None
@@ -1004,7 +1006,7 @@ async def chat(body: ChatIn):
         )
         log.info("/chat baseline: injecting kid assessment system prompt (lang=%s)", lang_name)
 
-    # -------- Compose templated system message from /prompts/coach_system_prompt.md --------
+    # -------- Compose templated system message --------
     now_iso = datetime.now(timezone.utc).isoformat()
     sys_vars = {
         "APP_NAME": "Sunny",
@@ -1037,7 +1039,7 @@ async def chat(body: ChatIn):
     messages.extend(history_msgs)
     messages.append({"role": "user", "content": (user_payload or "").strip()})
 
-    # -------- Model call --------
+    # -------- Model call (with your existing client + fallback policy) --------
     out = await call_openai_chat(messages, PRIMARY_MODEL)
     if not isinstance(out, dict):
         log.error("/chat: model returned non-dict: %r", out)
@@ -1584,6 +1586,7 @@ async def debug_info():
 async def debug_ping():
     return PlainTextResponse("pong")
 def _handle_board_event(ev: dict):
+
     """
     Recognize drawing submissions and synthesize a minimal board response.
     Accepts ids like 'scratch:png', 'write:cat:png', 'draw:shape:png', 'trace:*'.
@@ -1627,3 +1630,18 @@ def _handle_board_event(ev: dict):
     }
     reply = "Nice drawing—I've put it on the board!"
     return reply, board
+
+
+@app.get("/prompts/coach_system_prompt.md")
+async def serve_coach_prompt():
+    """
+    Returns the raw prompts/coach_system_prompt.md for the Realtime client.
+    No template substitution here — sr.js pushes the raw text into the session.
+    """
+    text = _load_coach_prompt_raw()
+    return Response(text, media_type="text/markdown; charset=utf-8")
+
+# Alias path some clients use (sr.js is configured for /prompts/... already)
+@app.get("/coach_system_prompt.md")
+async def serve_coach_prompt_alias():
+    return await serve_coach_prompt()
