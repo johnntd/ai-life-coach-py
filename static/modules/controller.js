@@ -127,6 +127,125 @@ function normalizeProfile(p = {}) {
 /* ================================
  * Board rendering fallbacks
  * ================================ */
+// --- Study Board submit bar (idempotent, UI-agnostic)
+(function installBoardSubmitter(){
+  if (window.__boardSubmitInstalled) return;
+  window.__boardSubmitInstalled = true;
+
+  const hostQ = '#studyBoard, #board-root, [data-board-root]';
+
+  function ensureBar(){
+    const host = document.querySelector(hostQ);
+    if (!host) return null;
+
+    let bar = host.querySelector('.board-submitbar');
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.className = 'board-submitbar';
+      bar.innerHTML = `
+        <button class="board-submit" type="button" disabled aria-disabled="true">Submit</button>
+      `;
+      host.appendChild(bar);
+    }
+    return bar;
+  }
+
+  function selectedText(root){
+    // 1) radios / checkboxes
+    const selInputs = root.querySelectorAll('input[type="radio"]:checked, input[type="checkbox"]:checked');
+    if (selInputs.length) {
+      // prefer the label text
+      const txts = [];
+      selInputs.forEach(inp => {
+        let t = '';
+        const lab = root.querySelector(`label[for="${inp.id}"]`);
+        if (lab) t = lab.textContent.trim();
+        if (!t) t = (inp.getAttribute('data-label') || inp.value || '').toString().trim();
+        if (t) txts.push(t);
+      });
+      if (txts.length) return txts.join(', ');
+    }
+    // 2) button-like options (common quiz UIs)
+    const pressed = root.querySelector('[aria-pressed="true"], .selected, .is-selected, .opt.selected');
+    if (pressed) return (pressed.textContent || '').trim();
+
+    return '';
+  }
+
+  function typedAnswer(root){
+    const field = root.querySelector('input[type="text"], input[type="search"], textarea, [contenteditable="true"]');
+    if (!field) return '';
+    return (field.value ?? field.textContent ?? '').toString().trim();
+  }
+
+  function haveAnswer(root){
+    return !!(selectedText(root) || typedAnswer(root));
+  }
+
+  function update(){
+    const host = document.querySelector(hostQ);
+    if (!host) return;
+    const bar = ensureBar();
+    if (!bar) return;
+    const btn = bar.querySelector('.board-submit');
+    const ok = haveAnswer(host);
+    btn.disabled = !ok;
+    btn.setAttribute('aria-disabled', String(!ok));
+  }
+
+  function submit(){
+    const host = document.querySelector(hostQ);
+    if (!host) return;
+
+    const pick = selectedText(host);
+    const typed = typedAnswer(host);
+    const text = (typed || pick || '').trim();
+    if (!text) return;
+
+    // Tell the local grader + controller (typed-equivalent turn)
+    try {
+      const detail = { route:'typed', source:'typed', type:'stt', text, value:text, conf:1 };
+      window.dispatchEvent(new CustomEvent('sr:user-final', { detail }));
+    } catch {}
+
+    // Also notify backend that an answer was submitted (mirrors grader bridge)
+    try {
+      const q = window.__currentQ || null;
+      window.dispatchEvent(new CustomEvent('board:event', {
+        detail: { type:'answer.submit', id: q?.id, text }
+      }));
+    } catch {}
+
+    // Basic UX: disable until user changes something again
+    update();
+  }
+
+  // Wire submit button (event delegation)
+  document.addEventListener('click', (e) => {
+    const btn = e.target.closest('.board-submit');
+    if (btn) submit();
+  });
+
+  // Recreate/enable bar every time a board renders
+  window.addEventListener('board:set', () => {
+    ensureBar();
+    // small delay so options/inputs are in the DOM
+    setTimeout(update, 0);
+  }, { passive:true });
+
+  // Keep the button state in sync with user interactions
+  document.addEventListener('change', (e) => {
+    if (e.target.closest(hostQ)) update();
+  }, { passive:true });
+  document.addEventListener('input', (e) => {
+    if (e.target.closest(hostQ)) update();
+  }, { passive:true });
+  document.addEventListener('click', (e) => {
+    // many quiz UIs toggle aria-pressed/selected via clicks
+    if (e.target.closest(hostQ)) setTimeout(update, 0);
+  }, { passive:true });
+})();
+
 function ensureBoardRootVisible() {
   let el = g.document?.querySelector('#board-root, [data-board-root]');
   if (!el && g.document?.body) {
@@ -185,14 +304,100 @@ function fallbackRenderBoard(board) {
   // --- Last-resort Study Board visualization ---
   try { g.fallbackRenderBoard = fallbackRenderBoard; } catch {}
   console.debug('[board][render] using DEBUG fallback card');
-  const root = g.document?.querySelector('#board-root, [data-board-root]');
-  if (root) {
-    const safe = (s) => String(s).replace(/[&<>]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[m]));
-    root.innerHTML = `<div style="padding:12px;font:14px/1.4 system-ui,sans-serif;border:1px solid #ddd;border-radius:8px;background:#fff">
-      <div style="margin-bottom:8px;font-weight:600">Study Board (debug fallback)</div>
-      <pre style="white-space:pre-wrap;margin:0;max-height:240px;overflow:auto">${safe(JSON.stringify(board, null, 2))}</pre>
-    </div>`;
-  }
+const root = g.document?.querySelector('#board-root, [data-board-root]');
+if (root) {
+  const safe = (s) => String(s).replace(/[&<>]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[m]));
+
+  // Build simple UI for quiz/input + higher contrast
+  const blocks = Array.isArray(board.blocks) ? board.blocks : [];
+  const htmlBlocks = blocks.map((b, idx) => {
+    const title = b.question || b.prompt || b.title || `Item ${idx+1}`;
+    if (b.type === 'quiz' && Array.isArray(b.options)) {
+      const opts = b.options.map((opt, i) => {
+        const id = `q_${b.id || ('h'+idx)}_${i}`;
+        return `
+          <label for="${id}" style="display:flex;gap:8px;align-items:center;padding:6px 8px;border:1px solid #ddd;border-radius:10px;cursor:pointer">
+            <input id="${id}" type="radio" name="quiz_${b.id || ('h'+idx)}" value="${safe(String(opt))}" />
+            <span>${safe(String(opt))}</span>
+          </label>
+        `;
+      }).join('');
+      return `
+        <section data-block-id="${safe(b.id || ('h'+idx))}" data-type="quiz" style="display:grid;gap:10px">
+          <div style="font-weight:600">${safe(title)}</div>
+          <div style="display:grid;gap:8px">${opts}</div>
+          <button data-submit style="margin-top:6px;padding:10px 12px;border-radius:12px;border:1px solid #111;background:#111;color:#fff;font-weight:600">Submit</button>
+        </section>
+      `;
+    }
+    if (b.type === 'input') {
+      const pid = `in_${b.id || ('h'+idx)}`;
+      return `
+        <section data-block-id="${safe(b.id || ('h'+idx))}" data-type="input" style="display:grid;gap:10px">
+          <div style="font-weight:600">${safe(title)}</div>
+          <input id="${pid}" data-input type="text" placeholder="Type your answer..." style="padding:10px 12px;border-radius:12px;border:1px solid #bbb;outline:none"/>
+          <button data-submit style="margin-top:6px;padding:10px 12px;border-radius:12px;border:1px solid #111;background:#111;color:#fff;font-weight:600">Submit</button>
+        </section>
+      `;
+    }
+    // fallback text card
+    return `
+      <section style="display:grid;gap:6px">
+        <div style="font-weight:600">${safe(title)}</div>
+        <div style="color:#222">${safe(b.md || b.text || '')}</div>
+      </section>
+    `;
+  }).join('<hr style="border:none;border-top:1px solid #e8e8e8;margin:12px 0" />');
+
+  root.innerHTML = `
+    <div style="padding:14px;font:14px/1.45 system-ui,sans-serif;border:1px solid #cfd3d8;border-radius:14px;background:#fff;color:#111;box-shadow:0 1px 2px rgba(0,0,0,.04)">
+      <div style="margin-bottom:10px;font-weight:700;font-size:15px">${safe(board.title || 'Study Board')}</div>
+      <div style="display:grid;gap:12px">${htmlBlocks || `<pre style="white-space:pre-wrap;margin:0;color:#222">${safe(JSON.stringify(board, null, 2))}</pre>`}</div>
+    </div>
+  `;
+
+  // Wire submit handlers
+  try {
+    root.querySelectorAll('[data-submit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const section = btn.closest('section');
+        if (!section) return;
+        const id = section.getAttribute('data-block-id') || 'h';
+        const typ = section.getAttribute('data-type') || '';
+
+        let text = '';
+        if (typ === 'quiz') {
+          const sel = section.querySelector('input[type="radio"]:checked');
+          if (sel) text = String(sel.value || '');
+        } else if (typ === 'input') {
+          const inp = section.querySelector('[data-input]');
+          if (inp) text = String(inp.value || '');
+        }
+
+        // Dispatch the standard board:event
+        try {
+          window.dispatchEvent(new CustomEvent('board:event', {
+            detail: { type:'answer.submit', id, text }
+          }));
+        } catch {}
+
+        // Optional: show a quick local “submitted” tick
+        try {
+          const UI = window.UI;
+          if (UI && typeof UI.appendBubble === 'function' && text) {
+            UI.appendBubble('user', text);
+            autoScrollChat();
+          }
+        } catch {}
+      });
+    });
+  } catch {}
+
+  // Ensure it’s visible and auto-scroll it into view (polite)
+  try {
+    root.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  } catch {}
+}
 
   // --- Minimal Drawing fallback if no UI.Draw ---
   const drawHost = g.document?.querySelector('#draw-root, [data-draw-root]');
@@ -262,6 +467,7 @@ g.addEventListener('board:set', (ev) => {
   try {
     const board = ev?.detail;
     if (!board) return;
+    window.__lastBoardForSubmit = board;   // <-- add this line
     if (typeof fallbackRenderBoard === 'function') {
       fallbackRenderBoard(board);
     }
@@ -273,6 +479,58 @@ g.addEventListener('board:set', (ev) => {
 /* ================================
  * Assistant line helper (de-duped)
  * ================================ */
+// One-stop, robust autoscroll
+function autoScrollChat(opts = {}) {
+  const smooth = opts.smooth ?? true;
+
+  // Find the real scroll container (not just the first match)
+  function findScroller() {
+    const picks = [
+      '[data-chat-scroll]', '.chat-scroll', '#chat-scroll',
+      '#chat-root', '[data-chat-root]',
+      '#messages', '.messages', '#chat', '.chat'
+    ];
+    for (const sel of picks) {
+      const el = document.querySelector(sel);
+      if (!el) continue;
+      const st = getComputedStyle(el);
+      const canScroll =
+        /auto|scroll/i.test(st.overflowY || '') ||
+        el.scrollHeight > (el.clientHeight + 2);
+      if (canScroll) return el;
+    }
+    return document.scrollingElement || document.documentElement || document.body;
+  }
+
+  // Scroll the last bubble into view (works even when container height hasn’t updated yet)
+  function doScroll() {
+    try {
+      const scroller = findScroller();
+      if (!scroller) return;
+
+      // Prefer scrolling the most recent chat node directly
+      const last =
+        document.querySelector('[data-chat-msg]:last-child') ||
+        document.querySelector('.bubble:last-child, .message:last-child, .msg:last-child, .chat-message:last-child');
+
+      if (last?.scrollIntoView) {
+        // instant jump first (prevents “stopping short” in Safari), then smooth polish
+        last.scrollIntoView({ block: 'end' });
+      }
+      scroller.scrollTop = scroller.scrollHeight;
+      if (smooth && scroller.scrollTo) {
+        scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+      }
+    } catch {}
+  }
+
+  // Run after DOM paints. Using a microtask + 2 rAFs covers frameworks that append in phases.
+  Promise.resolve()
+    .then(() => new Promise(r => requestAnimationFrame(() => r())))
+    .then(() => new Promise(r => requestAnimationFrame(() => r())))
+    .then(doScroll);
+}
+
 function emitAssistantLine(text) {
   const id = 'resp_' + Math.random().toString(36).slice(2);
   const message = String(text || '');
@@ -281,6 +539,7 @@ function emitAssistantLine(text) {
     const UI = g.UI;
     if (UI && typeof UI.appendBubble === 'function') {
       UI.appendBubble('coach', message);
+      autoScrollChat();
     }
   } catch {}
 
@@ -543,13 +802,13 @@ const onAssistant = (payload) => {
     // Child mode: block typed from influencing model/history, still show bubble once
     const typedBlocked = (!window.__allowTypedAnswers && meta && meta.mode === 'child');
     if (isTyped && typedBlocked) {
-      try { g.UI?.appendBubble?.('user', text); } catch {}
+      try { g.UI?.appendBubble?.('user', text); autoScrollChat(); } catch {}
       try { console.debug('[controller] skip history for blocked typed'); } catch {}
       return;
     }
 
     // Normal path: show once + push once
-    try { g.UI?.appendBubble?.('user', text); } catch {}
+    try { g.UI?.appendBubble?.('user', text); autoScrollChat(); } catch {}
     pushHistory('user', text);
   };
 

@@ -94,27 +94,146 @@ a:hover{text-decoration:underline}
 #model{color:var(--accent);font-weight:700}
 
 /* ===============================
-   Row 2 — Study Board
+   Row 2 — Study Board (High-contrast)
    =============================== */
 #studyBoard{
-  background:var(--panel);
-  border:1px solid var(--stroke);
-  border-radius:14px;
-  padding:12px 14px;
-  min-height:220px;
-  box-shadow:0 6px 24px rgba(0,0,0,.25) inset, 0 6px 16px rgba(0,0,0,.15);
+  /* keep your theme variables, but add readable fallbacks */
+  --sb-bg:        var(--panel, #0f172a);       /* bg */
+  --sb-stroke:    var(--stroke, #334155);      /* border */
+  --sb-soft:      var(--soft, #334155);
+  --sb-fg:        var(--fg, #e6edf3);          /* main text */
+  --sb-muted:     var(--muted, #c8d1da);       /* titles/help */
+  --sb-accent:    var(--accent, #3b82f6);      /* buttons/selected */
+  --sb-accent-on: var(--onAccent, #ffffff);    /* on accent */
+
+  background: var(--sb-bg);
+  border: 1px solid var(--sb-stroke);
+  border-radius: 14px;
+  padding: 14px 16px;
+  padding-bottom: 60px; /* leave space for a floating Submit button */
+  min-height: 220px;
+  color: var(--sb-fg);
+  box-shadow:
+    0 6px 24px rgba(0,0,0,.28) inset,
+    0 8px 20px rgba(0,0,0,.22);
+  position: relative;           /* for absolute submit button */
+  overflow: visible;            /* don’t clip the button */
 }
-#studyBoard .board-title{font-weight:600;color:var(--muted);margin-bottom:10px;font-size:14px}
-#boardContent{min-height:160px}
-.board-block + .board-block{margin-top:10px}
-.board-block img{width:100%;height:auto;border-radius:10px;border:1px solid var(--soft)}
-.quiz-options{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-@media (max-width:640px){.quiz-options{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+#studyBoard .board-title{
+  font-weight: 700;
+  color: var(--sb-muted);
+  margin-bottom: 12px;
+  font-size: 15px;
+  letter-spacing: .2px;
+}
+
+#boardContent{
+  min-height: 160px;
+  color: var(--sb-fg);
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+/* blocks & media */
+.board-block + .board-block{ margin-top: 12px; }
+.board-block img{
+  width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--sb-soft);
+}
+
+/* inputs */
+#studyBoard input[type="text"],
+#studyBoard input[type="search"],
+#studyBoard textarea{
+  width: 100%;
+  background: rgba(255,255,255,.06);
+  color: var(--sb-fg);
+  border: 1px solid var(--sb-stroke);
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 15px;
+  outline: none;
+}
+#studyBoard input[type="text"]::placeholder,
+#studyBoard textarea::placeholder{ color: color-mix(in oklab, var(--sb-fg) 55%, transparent); }
+
+/* quiz option grid */
+.quiz-options{
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0,1fr));
+  gap: 10px;
+}
+@media (max-width:640px){
+  .quiz-options{ grid-template-columns: repeat(2, minmax(0,1fr)); }
+}
+
+/* option buttons/cards (works for <button>, <label>, or .option) */
+.quiz-options > *{
+  background: rgba(255,255,255,.06);
+  color: var(--sb-fg);
+  border: 1px solid var(--sb-stroke);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 15px;
+  line-height: 1.2;
+  cursor: pointer;
+  user-select: none;
+  text-align: center;
+  transition: background .15s ease, border-color .15s ease, transform .05s ease;
+}
+.quiz-options > *:hover{
+  background: rgba(255,255,255,.10);
+  border-color: color-mix(in oklab, var(--sb-stroke) 60%, var(--sb-fg));
+}
+.quiz-options > *[aria-selected="true"],
+.quiz-options > *[aria-pressed="true"],
+.quiz-options > *.selected,
+.quiz-options > *.is-selected{
+  background: var(--sb-accent);
+  color: var(--sb-accent-on);
+  border-color: var(--sb-accent);
+  transform: translateY(-1px);
+}
+
+/* focus visibility for keyboard users */
+#studyBoard :is(button, [role="button"], input, textarea, .quiz-options > *)
+:focus-visible{
+  outline: 2px solid var(--sb-accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--sb-accent) 35%, transparent);
+}
 
 /* ensure any legacy overlay cannot block clicks */
-#studyBoard.pane,.pane.board-pane,.pane.board-pane.open{
-  position:static !important; inset:auto !important; transform:none !important;
-  opacity:1 !important; pointer-events:auto !important; height:auto !important;
+#studyBoard.pane, .pane.board-pane, .pane.board-pane.open{
+  position: static !important;
+  inset: auto !important;
+  transform: none !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  height: auto !important;
+}
+
+/* (optional) floating submit button if you mount one as #board-submit-btn */
+#board-submit-btn{
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  padding: 9px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--sb-accent);
+  background: var(--sb-accent);
+  color: var(--sb-accent-on);
+  font-weight: 700;
+  cursor: pointer;
+  box-shadow: 0 6px 16px rgba(0,0,0,.25);
+}
+#board-submit-btn:disabled{
+  opacity: .55;
+  cursor: not-allowed;
+  filter: grayscale(.2);
 }
 
 /* ===============================
@@ -243,3 +362,173 @@ dialog.modal{z-index:1000}
 #statusBar,#studyBoard,.options,#chatPane,#inputBar{position:relative;z-index:1}
 #authBar{pointer-events:auto}
 #boardPreviewWrap,.board-overlay{pointer-events:none}
+/* ===============================
+   Study Board — Contrast & Usability Boost
+   (affects both #studyBoard and fallback #board-root)
+   =============================== */
+
+/* 1) accessible palette (override only here) */
+:root{
+  --board-fg: #111;           /* high-contrast text */
+  --board-bg: #fff;           /* white card */
+  --board-stroke: #cfd3d8;    /* clearer border */
+  --board-soft: #e6e9ef;      /* soft inner borders/dividers */
+  --board-accent: #2563eb;    /* button/selection color */
+}
+
+/* 2) containers */
+#studyBoard,
+#board-root > div{
+  background: var(--board-bg) !important;
+  border-color: var(--board-stroke) !important;
+  color: var(--board-fg) !important;
+  box-shadow: 0 1px 2px rgba(0,0,0,.05) !important; /* replace heavy inset */
+}
+
+/* 3) title & content text */
+#studyBoard .board-title,
+#board-root .board-title{
+  color: var(--board-fg) !important;
+  font-weight: 700;
+}
+
+#boardContent,
+#board-root{
+  color: var(--board-fg) !important;
+}
+
+/* 4) images and dividers */
+.board-block img,
+#board-root img{
+  border: 1px solid var(--board-soft) !important;
+}
+
+/* 5) QUIZ options as cards */
+.quiz-options,
+#board-root .quiz-options{
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  gap: 10px;
+}
+@media (max-width:640px){
+  .quiz-options,
+  #board-root .quiz-options{
+    grid-template-columns: repeat(2,minmax(0,1fr));
+  }
+}
+
+/* card-like labels */
+.quiz-options label,
+#board-root section[data-type="quiz"] label{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--board-stroke);
+  border-radius: 12px;
+  background: #fff;
+  cursor: pointer;
+  transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+}
+
+/* radio appearance + focus */
+.quiz-options input[type="radio"],
+#board-root section[data-type="quiz"] input[type="radio"]{
+  accent-color: var(--board-accent);
+  transform: scale(1.1);
+}
+.quiz-options label:hover,
+#board-root section[data-type="quiz"] label:hover{
+  box-shadow: 0 0 0 3px rgba(37,99,235,.15);
+}
+
+/* highlight the chosen option (modern browsers) */
+label:has(input[type="radio"]:checked){
+  border-color: var(--board-accent) !important;
+  background: color-mix(in srgb, var(--board-accent) 6%, white);
+}
+
+/* 6) INPUT blocks */
+.board-input,
+#board-root [data-input]{
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--board-stroke);
+  background: #fff;
+  color: var(--board-fg);
+  outline: none;
+}
+.board-input:focus,
+#board-root [data-input]:focus{
+  border-color: var(--board-accent);
+  box-shadow: 0 0 0 3px rgba(37,99,235,.15);
+}
+
+/* 7) Submit button */
+.board-submit,
+#board-root [data-submit]{
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--board-accent);
+  background: var(--board-accent);
+  color: #fff;
+  font-weight: 700;
+  cursor: pointer;
+  transition: filter .15s ease, transform .02s ease;
+}
+.board-submit:hover,
+#board-root [data-submit]:hover{
+  filter: brightness(1.05);
+}
+.board-submit:active,
+#board-root [data-submit]:active{
+  transform: translateY(1px);
+}
+
+/* 8) Better muted text contrast (override var(--muted) usage here) */
+#studyBoard .board-title,
+#studyBoard .muted,
+#board-root .muted{
+  color: #1f2937 !important; /* slate-800-ish */
+}
+
+/* 9) Ensure any legacy overlay cannot block clicks (keep your intent) */
+#studyBoard.pane, .pane.board-pane, .pane.board-pane.open{
+  position: static !important;
+  inset: auto !important;
+  transform: none !important;
+  opacity: 1 !important;
+  pointer-events: auto !important;
+  height: auto !important;
+}
+/* Study Board submit bar */
+#studyBoard .board-submitbar{
+  margin-top:12px;
+  padding-top:10px;
+  border-top:1px solid var(--soft, #3a4756);
+  display:flex;
+  justify-content:flex-end;
+}
+#studyBoard .board-submit{
+  appearance:none;
+  border:1px solid var(--stroke, #334155);
+  background:var(--accent, #2563eb);
+  color:#fff;
+  font-weight:600;
+  padding:8px 14px;
+  border-radius:10px;
+  cursor:pointer;
+  box-shadow:0 1px 2px rgba(0,0,0,.25);
+  transition:transform .06s ease, opacity .2s ease, background .2s ease;
+}
+#studyBoard .board-submit[disabled],
+#studyBoard .board-submit[aria-disabled="true"]{
+  background:var(--muted, #64748b);
+  opacity:.6;
+  cursor:not-allowed;
+}
+#studyBoard .board-submit:active{ transform:translateY(1px); }
