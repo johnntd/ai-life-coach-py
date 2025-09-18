@@ -281,13 +281,75 @@ function showToast(message, kind = 'info') {
     (board.blocks || []).forEach(b => {
       const d = document.createElement('div');
       d.style.margin = '6px 0';
-      if (b.type === 'text') d.textContent = b.md || b.text || '';
-      else if (b.type === 'image' && b.url) {
+
+      if (b.type === 'text') {
+        d.textContent = b.md || b.text || '';
+      } else if (b.type === 'image' && b.url) {
         const img = document.createElement('img');
         img.src = b.url;
         img.alt = b.alt || '';
         img.style.maxWidth = '100%';
         d.appendChild(img);
+      } else if (b.type === 'quiz' && Array.isArray(b.options)) {
+        const q = document.createElement('div');
+        q.style.padding = '8px'; q.style.border = '1px solid #ddd'; q.style.borderRadius = '8px'; q.style.background = '#fff';
+        if (b.question) {
+          const h = document.createElement('div'); h.textContent = b.question; h.style.fontWeight = '600'; h.style.marginBottom = '6px'; q.appendChild(h);
+        }
+        const name = `q_${b.id || Math.random().toString(36).slice(2)}`;
+        b.options.forEach((opt, i) => {
+          const label = document.createElement('label'); label.style.display = 'block'; label.style.cursor = 'pointer';
+          const r = document.createElement('input'); r.type = 'radio'; r.name = name; r.value = (typeof opt === 'string') ? opt : (opt?.text ?? String(opt));
+          r.style.marginRight = '6px';
+          label.appendChild(r);
+          label.appendChild(document.createTextNode((typeof opt === 'string') ? opt : (opt?.text ?? String(opt))));
+          q.appendChild(label);
+        });
+        if (b.tip) {
+          const tip = document.createElement('div'); tip.textContent = b.tip; tip.style.fontSize = '12px'; tip.style.opacity = '0.7'; tip.style.marginTop = '6px';
+          q.appendChild(tip);
+        }
+        d.appendChild(q);
+      } else if (b.type === 'input') {
+        const wrap = document.createElement('div');
+        const label = document.createElement('div'); label.textContent = b.prompt || 'Type your answer'; label.style.marginBottom = '4px'; label.style.fontWeight = '600';
+        const inp = document.createElement('input'); inp.type = 'text'; inp.placeholder = b.placeholder || ''; inp.style.width = '100%';
+        inp.style.padding = '8px'; inp.style.border = '1px solid #ddd'; inp.style.borderRadius = '8px';
+        wrap.appendChild(label); wrap.appendChild(inp);
+        if (b.tip) {
+          const tip = document.createElement('div'); tip.textContent = b.tip; tip.style.fontSize = '12px'; tip.style.opacity = '0.7'; tip.style.marginTop = '6px';
+          wrap.appendChild(tip);
+        }
+        d.appendChild(wrap);
+      } else if (b.type === 'drawpad') {
+        // Minimal drawpad
+        const host = document.createElement('div');
+        host.style.border = '1px solid #ddd'; host.style.borderRadius = '8px'; host.style.background = '#fff'; host.style.padding = '6px';
+        const title = document.createElement('div'); title.textContent = b.label || 'Draw here'; title.style.marginBottom = '6px'; title.style.fontWeight = '600';
+        const c = document.createElement('canvas'); c.style.width = '100%'; c.style.height = (b.height ? `${b.height}px` : '260px'); c.style.display = 'block';
+        host.appendChild(title); host.appendChild(c);
+        d.appendChild(host);
+        // tiny inline drawer (no external deps)
+        const ctx = c.getContext('2d');
+        const resize = () => {
+          const rect = c.getBoundingClientRect(); const ratio = window.devicePixelRatio || 1;
+          c.width = Math.max(1, Math.floor(rect.width * ratio));
+          c.height = Math.max(1, Math.floor(parseFloat(c.style.height) * ratio));
+          ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+          ctx.lineCap = ctx.lineJoin = 'round'; ctx.lineWidth = 3; ctx.strokeStyle = '#111';
+        };
+        resize(); window.addEventListener('resize', resize);
+        let drawing = false, lx = 0, ly = 0;
+        const pos = (e) => {
+          const r = c.getBoundingClientRect();
+          const t = (e.touches && e.touches[0]) || e;
+          return { x: t.clientX - r.left, y: t.clientY - r.top };
+        };
+        const down = (e) => { e.preventDefault(); drawing = true; const p = pos(e); lx = p.x; ly = p.y; };
+        const move = (e) => { if (!drawing) return; const p = pos(e); ctx.beginPath(); ctx.moveTo(lx, ly); ctx.lineTo(p.x, p.y); ctx.stroke(); lx = p.x; ly = p.y; };
+        const up   = () => { drawing = false; };
+        c.addEventListener('mousedown', down); c.addEventListener('mousemove', move); window.addEventListener('mouseup', up);
+        c.addEventListener('touchstart', down, { passive:false }); c.addEventListener('touchmove', move, { passive:false }); c.addEventListener('touchend', up);
       } else {
         d.textContent = b.text || b.md || JSON.stringify(b);
       }

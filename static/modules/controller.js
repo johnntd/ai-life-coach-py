@@ -41,53 +41,6 @@ let meta = {
 };
 
 // Realtime helper (add THIS here)
-function isRealtimeOpen(SR) {
-  return !!SR && (
-    (typeof SR.isOpen === 'function' && SR.isOpen()) ||
-    SR.state === 'open' ||
-    (SR.dc && SR.dc.readyState === 'open')
-  );
-}
-
-// --- de-dupe guards (module scope) ---
-let __lastUserText = '', __lastUserTs = 0;
-const __seenAssistantIds = new Set();
-
-function onUser(ev) {
-  const t = (ev?.detail?.text || ev?.detail?.value || '').trim();
-  if (!t) return;
-  const now = Date.now();
-  // Skip rapid duplicates from multiple events for the same utterance
-  if (t === __lastUserText && (now - __lastUserTs) < 300) return;
-  __lastUserText = t; __lastUserTs = now;
-
-  try {
-    const UI = g.UI;
-    if (UI && typeof UI.appendBubble === 'function') UI.appendBubble('user', t);
-  } catch {}
-  try { pushHistory('user', t); } catch {}
-}
-
-function onAssistant(ev) {
-  const text = (ev?.detail?.text || ev?.detail?.value || '').trim();
-  const id = ev?.detail?.id || ev?.detail?.response_id || '';
-  if (id) {
-    if (__seenAssistantIds.has(id)) return;
-    __seenAssistantIds.add(id);
-  }
-  if (!text) return;
-
-  try {
-    const UI = g.UI;
-    if (UI && typeof UI.appendBubble === 'function') UI.appendBubble('coach', text);
-  } catch {}
-  try {
-    pushHistory('assistant', text);
-    window.__lastCoachText = text;
-    markCoach?.(text);
-  } catch {}
-}
-
 
 function pushHistory(role, content) {
   history.push({ role, content: String(content || ''), t: Date.now() });
@@ -107,6 +60,131 @@ function normalizeProfile(p = {}) {
 }
 
 // UI helpers
+// --- Simple prompt state + grader (drop-in) ---
+(function installLocalGrader(){
+  // current question: { mode, answerKey, options[], id }
+  window.__currentQ = null;
+
+  // Heuristic: extract the first graded block from a board
+  function pickQuestionFromBoard(board){
+    if (!board || !Array.isArray(board.blocks)) return null;
+    const b = board.blocks.find(x => x && (x.type === 'quiz' || x.type === 'input'));
+    if (!b) return null;
+
+    // flexible answer fields supported: answer_key | answer | answers | correct | correct_index
+    const ak = (b.answer_key ?? b.answer ?? b.correct ?? null);
+    const aks = Array.isArray(b.answers) ? b.answers : null;
+    const mode = (b.type === 'quiz') ? 'choice' : 'word';
+    const options = Array.isArray(b.options) ? b.options.map(String) : null;
+
+    // Normalize answerKey:
+    let answerKey = null;
+    if (typeof ak === 'number' && options && options[ak] != null) answerKey = String(options[ak]);
+    else if (typeof ak === 'string') answerKey = ak;
+    else if (aks && aks.length) answerKey = aks.map(String);
+
+    // Also support {meta:{answer_key}}, {correct_index}
+    if (!answerKey && b.meta && (b.meta.answer_key || Number.isInteger(b.meta.correct_index))) {
+      const m = b.meta;
+      if (typeof m.answer_key === 'string') answerKey = m.answer_key;
+      if (Number.isInteger(m.correct_index) && options && options[m.correct_index] != null) {
+        answerKey = String(options[m.correct_index]);
+      }
+    }
+
+    if (!answerKey && mode === 'choice' && options) {
+      // last resort: look for option flagged with {correct:true}
+      const found = options.find((opt, i) => (b.options[i] && b.options[i].correct === true));
+      if (found) answerKey = String(found);
+    }
+
+    if (!answerKey) return null;
+    return {
+      id: b.id || ('q_'+Math.random().toString(36).slice(2)),
+      mode, answerKey, options
+    };
+  }
+
+  function norm(s){ return String(s || '').trim().toLowerCase(); }
+  function asNumber(s){ const n = Number(String(s).trim()); return Number.isFinite(n) ? n : null; }
+
+  function gradeAnswer(user, q){
+    if (!q) return { graded:false };
+    const mode = q.mode || 'word';
+    const key  = q.answerKey;
+    const u = (typeof user === 'string') ? user : String(user ?? '');
+    if (!u) return { graded:true, correct:false, feedback:'Try something.' };
+
+    if (mode === 'choice' && q.options) {
+      const pick = norm(u);
+      const correct = Array.isArray(key) ? key.map(norm).includes(pick) : (norm(key) === pick);
+      return { graded:true, correct, feedback: correct ? 'Great job!' : 'Not quite—pick again.' };
+    }
+    if (mode === 'number') {
+      const a = asNumber(u), b = asNumber(key);
+      const correct = (a !== null && b !== null && Math.abs(a - b) < 1e-9);
+      return { graded:true, correct, feedback: correct ? 'Correct!' : `Expected ${key}.` };
+    }
+    if (mode === 'letter') {
+      const correct = norm(u).replace(/[^a-z]/g,'') === norm(key).replace(/[^a-z]/g,'');
+      return { graded:true, correct, feedback: correct ? 'Yes!' : `Listen for the sound.` };
+    }
+    // default word/text
+    const correct = Array.isArray(key) ? key.map(norm).includes(norm(u)) : (norm(u) === norm(key));
+    return { graded:true, correct, feedback: correct ? 'Nice!' : 'Close—try again.' };
+  }
+
+  // When a board is set, cache the active question (if any)
+  window.addEventListener('board:set', (e) => {
+    try {
+      const board = e?.detail?.board ?? e?.detail;
+      window.__currentQ = pickQuestionFromBoard(board);
+      // ensure visible render still happens via existing path
+    } catch {}
+  }, { passive:true });
+
+  // Intercept user finals (typed & STT) to grade before server
+  const handleUserForGrader = (payload) => {
+    // Extract first, then branch
+    const text = (payload && (payload.text || payload.value)) ||
+                 (payload && payload.detail && (payload.detail.text || payload.detail.value)) || '';
+    const src  = (payload && payload.source) ||
+                 (payload && payload.detail && payload.detail.source);
+    // Only grade AUDIO (STT). Skip typed answers.
+    if (String(src || '').toLowerCase() === 'typed') return;
+
+    // Do NOT grade typed chat — only grade audio/STT finals
+    if ((payload?.source === 'typed') || (payload?.detail?.source === 'typed') || (payload?.route === 'typed')) return;
+    if (!text) return;
+
+    const q = window.__currentQ;
+    const r = gradeAnswer(text, q);
+    if (!r.graded) return; // no answer key, let normal flow proceed
+
+    try {
+      // instant micro-feedback
+      const UI = window.UI;
+      if (UI && typeof UI.appendBubble === 'function') {
+        UI.appendBubble('coach', r.correct ? '✅ ' + r.feedback : '✳️ ' + r.feedback);
+      }
+    } catch {}
+
+    // Notify backend (non-blocking); model can advance the lesson
+    try {
+      window.dispatchEvent(new CustomEvent('board:event', {
+        detail: { type:'answer.submit', id: q?.id, text, correct: r.correct, expected: q?.answerKey }
+      }));
+    } catch {}
+
+    // Clear once graded to avoid double grading on echoes
+    window.__currentQ = null;
+  };
+
+  window.addEventListener('sr:user-final', handleUserForGrader, { passive:true });
+  // If you also use legacy speech:final, you can enable the following:
+  // window.addEventListener('speech:final',  handleUserForGrader, { passive:true });
+})();
+
 function ensureBoardRootVisible() {
   let el = g.document?.querySelector('#board-root, [data-board-root]');
   if (!el && g.document?.body) {
@@ -148,15 +226,23 @@ function ensureDrawRootVisible() {
 function fallbackRenderBoard(board) {
   ensureBoardRootVisible();
   ensureDrawRootVisible();
-
+  try { console.debug('[board][render] invoked with keys:', board ? Object.keys(board) : 'null'); } catch {}
   const Board = g.Board;
   if (Board && typeof Board.render === 'function') {
-    try { Board.render(board); } catch (e) { warn('Board.render failed', e); }
+    try {
+      console.debug('[board][render] using global Board.render');
+      Board.render(board);
+      console.debug('[board][render] Board.render finished');
+    } catch (e) { warn('Board.render failed', e); }
     return;
   }
   const UI = g.UI;
   if (UI && UI.Board && typeof UI.Board.render === 'function') {
-    try { UI.Board.render(board); } catch (e) { warn('UI.Board.render failed', e); }
+    try {
+      console.debug('[board][render] using UI.Board.render');
+      UI.Board.render(board);
+      console.debug('[board][render] UI.Board.render finished');
+    } catch (e) { warn('UI.Board.render failed', e); }
     // one-time drawing layer init if available
     if (UI.Draw && typeof UI.Draw.init === 'function' && !UI.Draw._mounted) {
       try { UI.Draw.init(g.document?.querySelector('#draw-root, [data-draw-root]') || null); UI.Draw._mounted = true; } catch (e) { warn('UI.Draw.init failed', e); }
@@ -165,6 +251,10 @@ function fallbackRenderBoard(board) {
   }
 
   // --- Last-resort Study Board visualization ---
+  // Expose renderer for sr.js board bridge (older bundles expect this global)
+  try { g.fallbackRenderBoard = fallbackRenderBoard; } catch {}
+
+  console.debug('[board][render] using DEBUG fallback card');
   const root = g.document?.querySelector('#board-root, [data-board-root]');
   if (root) {
     const safe = (s) => String(s).replace(/[&<>]/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[m]));
@@ -190,17 +280,27 @@ function fallbackRenderBoard(board) {
 
       const ctx = c.getContext('2d');
       let drawing = false, lastX = 0, lastY = 0;
+const sizeCanvas = () => {
+  const rect = c.getBoundingClientRect();
+  const ratio = g.devicePixelRatio || 1;
 
-      const sizeCanvas = () => {
-        const rect = c.getBoundingClientRect();
-        const ratio = g.devicePixelRatio || 1;
-        c.width = Math.max(1, Math.floor(rect.width * ratio));
-        c.height = Math.max(1, Math.floor(parseFloat(c.style.height) * ratio));
-        ctx.scale(ratio, ratio);
-        ctx.lineJoin = ctx.lineCap = 'round';
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = '#111';
-      };
+  // Reset any previous transform before resizing
+  const m = ctx.getTransform();
+  if (m.a !== 1 || m.d !== 1 || m.b || m.c || m.e || m.f) ctx.setTransform(1,0,0,1,0,0);
+
+  c.width  = Math.max(1, Math.floor(rect.width * ratio));
+  // respect declared CSS height (e.g., "260px")
+  const cssH = parseFloat(c.style.height) || rect.height || 260;
+  c.height = Math.max(1, Math.floor(cssH * ratio));
+
+  ctx.scale(ratio, ratio);
+  ctx.lineJoin = ctx.lineCap = 'round';
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = '#111';
+};
+// NEW: prevent page scroll from stealing touches
+c.style.touchAction = 'none';
+
       sizeCanvas();
       g.addEventListener('resize', () => { sizeCanvas(); });
 
@@ -228,19 +328,50 @@ function fallbackRenderBoard(board) {
   }
 }
 
-
+// --- Board bridge: always render a board if someone dispatches 'board:set' ---
+// Safe, passive fallback that won't throw if UI.Board is missing.
+g.addEventListener('board:set', (ev) => {
+  try {
+    const board = ev?.detail;
+    if (!board) return;
+    // Prefer your local fallback renderer which itself tries UI.Board first.
+    if (typeof fallbackRenderBoard === 'function') {
+      fallbackRenderBoard(board);
+    }
+  } catch (err) {
+    try { console.warn('[controller][board-bridge] render failed', err); } catch {}
+  }
+}, { passive: true });
 
 function emitAssistantLine(text) {
   const id = 'resp_' + Math.random().toString(36).slice(2);
   const message = String(text || '');
+
+  // Render once
   try {
     const UI = g.UI;
     if (UI && typeof UI.appendBubble === 'function') {
       UI.appendBubble('coach', message);
     }
   } catch {}
-  g.dispatchEvent(new CustomEvent('assistant-final', { detail: { id, text: message } }));
-  pushHistory('assistant', message);
+
+  // Speak (if enabled)
+  try {
+    const st = (typeof getState === 'function') ? getState() : null;
+    const voiceEnabled = !!(st ? st.voiceEnabled : true);
+    const tts = g.tts || window.tts || g.TTS;
+    if (voiceEnabled && tts && typeof tts.speak === 'function') {
+      tts.speak(message);
+    }
+  } catch {}
+
+  // History
+  try { pushHistory('assistant', message); } catch {}
+
+  // Re-dispatch for any listeners that depend on it
+  try {
+    g.dispatchEvent(new CustomEvent('assistant-final', { detail: { id, text: message } }));
+  } catch {}
 }
 
 async function fetchJSON(url, body) {
@@ -277,15 +408,74 @@ async function deriveBoardFromAssistant(text) {
 
     const API = getAPI();
     const out = API?.chat ? await API.chat(payload) : await fetchJSON('/chat', payload);
+    // --- probes: tell us exactly what came back
+    try {
+      const hasBoard = !!(out && out.board);
+      const boardType = out && typeof out.board;
+      const preview = out && out.board ? JSON.stringify(out.board).slice(0, 120) : String(out && out.board);
+      console.debug('[board][derive] out keys:', out ? Object.keys(out) : 'null',
+                    'hasBoard:', hasBoard, 'boardType:', boardType, 'preview:', preview);
+    } catch {}
 
-    if (out?.board) {
-      g.dispatchEvent(new CustomEvent('board:set', { detail: out.board }));
-      fallbackRenderBoard(out.board);
+    // Accept multiple shapes the server might send
+    const pickBoard = (o) => {
+      if (!o || typeof o !== 'object') return null;
+      // 1) preferred top-level
+      if (o.board && typeof o.board === 'object') return o.board;
+      // 2) nested under reply.board
+      if (o.reply && o.reply.board && typeof o.reply.board === 'object') return o.reply.board;
+      // 3) reply has raw blocks (normalize to v2)
+      if (o.reply && Array.isArray(o.reply.blocks)) {
+        return { version: '2', title: o.reply.title || 'Study Board', blocks: o.reply.blocks };
+      }
+      return null;
+    };
+
+    const board = pickBoard(out);
+    const hasBlocks = !!(board && Array.isArray(board.blocks) && board.blocks.length);
+
+    if (hasBlocks) {
+      try { g.dispatchEvent(new CustomEvent('board:set', { detail: board })); } catch {}
+      try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(board); } catch {}
+      console.debug('[board][derive] dispatched board:set; blocks:', board.blocks.length);
     } else {
-      // Optional debug so we know derivation ran but nothing returned
-      // console.debug('[board] derive: no board in response');
-      console.debug('[board] derive result keys:', out ? Object.keys(out) : 'null');
+      const keys = out ? Object.keys(out) : [];
+      console.debug('[board][derive] no usable board; result keys:', keys, 'board?', !!board, 'blocks?', board?.blocks?.length || 0);
+    // --- Heuristic client fallback: generate a tiny board from the assistant text ---
+    function makeHeuristicBoard(t) {
+      if (!t) return null;
+      // Simple math: "What is 7 minus 4?" / "6 plus 2?"
+      const m = t.match(/what\s+is\s+(-?\d+)\s*(plus|\+|minus|-|times|\*|x|÷|\/)\s*(-?\d+)/i);
+      if (m) {
+        const a = Number(m[1]), op = m[2], b = Number(m[3]);
+        let ans = null, sym = op;
+        if (/plus|\+/.test(op))  { ans = a + b; sym = '+'; }
+        else if (/minus|-/.test(op)) { ans = a - b; sym = '−'; }
+        else if (/times|\*|x/i.test(op)) { ans = a * b; sym = '×'; }
+        else if (/÷|\//.test(op)) { ans = b !== 0 ? a / b : null; sym = '÷'; }
+        if (ans !== null) {
+          const opts = [ans, ans + 1, ans - 1].map(String).sort(() => Math.random() - 0.5);
+          const correct_index = opts.indexOf(String(ans));
+          return { title: 'Quick Math', blocks: [
+            { type: 'quiz', id:'h-math', question:`Solve: ${a} ${sym} ${b} = ?`, options: opts, meta:{ expect:'number', correct_index } },
+            { type: 'text', md:'**Say your answer out loud.**' }
+          ]};
+        }
+      }
+      // Generic fallback: short input with spoken hint
+      return { title:'Quick Check', blocks:[
+        { type:'input', id:'h-input', prompt:'Answer briefly.' },
+        { type:'text', md:'**Tip:** Please answer by speaking.' }
+      ]};
     }
+    const h = makeHeuristicBoard(String(text||''));
+    if (h && Array.isArray(h.blocks) && h.blocks.length) {
+      console.debug('[board][fallback] using heuristic board');
+      try { g.dispatchEvent(new CustomEvent('board:set', { detail: h })); } catch {}
+      try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(h); } catch {}
+    }
+    }
+   
   } catch (e) {
     warn('derive failed', e);
   }
@@ -332,6 +522,7 @@ async function waitForSR(ms = 4000) {
   return null;
 }
 
+// DROP-IN: replace your entire wireRealtime() with this version
 async function wireRealtime() {
   if (wireRealtime._wired) return; // avoid duplicate listeners
   let SR = getSR();
@@ -344,7 +535,24 @@ async function wireRealtime() {
     return;
   }
 
-  // Dedupe helpers (avoid double fire when both SR and DOM emit)
+  // --- Guard: while a typed message is being processed, ignore late mic finals
+  (function installTypedPriorityGuard() {
+    if (window.__typedGuardInstalled) return;
+    window.__typedGuardInstalled = true;
+    const active = () => (window.__preferTypedUntil && Date.now() < window.__preferTypedUntil);
+    const maybeStop = (e) => {
+      if (!active()) return false;
+      if (e?.detail?.source === 'typed') return false;
+      try { console.debug('[controller] suppress STT during typed-priority', e?.detail?.text); } catch {}
+      e.stopImmediatePropagation?.(); e.stopPropagation?.(); e.preventDefault?.();
+      return true;
+    };
+    window.addEventListener('sr:user-final', (e)=>{ if (maybeStop(e)) return; }, true);
+    window.addEventListener('speech:final',  (e)=>{ if (maybeStop(e)) return; }, true);
+    window.addEventListener('assistant-final', ()=>{ window.__preferTypedUntil = 0; }, true);
+  })();
+
+  // --- Simple content de-dupers
   const makeDeduper = () => {
     let last = '', at = 0;
     return (text) => {
@@ -357,143 +565,149 @@ async function wireRealtime() {
   const skipUser = makeDeduper();
   const skipAsst = makeDeduper();
 
-  // Assistant → bubble → derive board
+  // --- Assistant → bubble → TTS (via emitAssistantLine) → derive board
   const onAssistant = (payload) => {
     const text = (payload && payload.text) || (payload && payload.detail && payload.detail.text);
     if (!text || skipAsst(text)) return;
-    emitAssistantLine(text);
-    // Once the assistant replies, let mic take over again.
-    window.__preferTypedUntil = 0;
+    emitAssistantLine(text);                 // renders once & speaks once (and re-dispatches)
+    window.__preferTypedUntil = 0;           // let mic resume after assistant speaks
     deriveBoardFromAssistant(text);
   };
 
-  // User final → bubble + history (typed-safe, no duplicates)
-  const onUser = (payload) => {
-    const text = (payload && (payload.text || payload.value)) ||
-                 (payload && payload.detail && (payload.detail.text || payload.detail.value));
-    if (!text || skipUser(text)) return;
+// User final → bubble + history (typed-safe, no duplicates)
+const onUser = (payload) => {
+  const text = (payload && (payload.text || payload.value)) ||
+               (payload && payload.detail && (payload.detail.text || payload.detail.value));
+  if (!text) return;
 
-    const src = (payload && payload.source) ||
-                (payload && payload.detail && payload.detail.source);
-    const isTyped = (src === 'typed');
+  const src = (payload && payload.source) ||
+              (payload && payload.detail && payload.detail.source);
+  const isTyped = (src === 'typed');
 
-    // If we're in the typed-priority window, suppress *only* mic/STT turns.
-    if (!isTyped && window.__preferTypedUntil && Date.now() < window.__preferTypedUntil) {
-      try { console.debug('[controller] suppress STT during typed-priority', text); } catch {}
-      return;
-    }
+  // Suppress only mic/STT while a typed message has priority
+  if (!isTyped && window.__preferTypedUntil && Date.now() < window.__preferTypedUntil) {
+    try { console.debug('[controller] suppress STT during typed-priority', text); } catch {}
+    return;
+  }
 
-    // Append exactly once for both typed and mic turns.
-    pushHistory('user', text);
-    try {
-      const UI = g.UI;
-      if (UI && typeof UI.appendBubble === 'function') {
-        UI.appendBubble('user', text);
-      }
-    } catch {}
-  };
+  // De-dupe user messages (typed or mic) within a short window
+  const now = Date.now();
+  const dedupe = (g.__userSeen = g.__userSeen || new Map());
+  const key = `${src || 'any'}::${String(text)}`;
+  const last = dedupe.get(key);
+  if (last && (now - last < 1500)) {
+    try { console.debug('[controller] skip duplicate user message', key); } catch {}
+    return;
+  }
+  dedupe.set(key, now);
 
-  // SR bus
-  SR.on('assistant-final', onAssistant);
-  SR.on('speech:final', onUser);
-  SR.on('sr:user-final', onUser);
+  // Child mode: block typed from influencing model/history, still show bubble once
+  const typedBlocked = (!window.__allowTypedAnswers && meta && meta.mode === 'child');
+  if (isTyped && typedBlocked) {
+    try { g.UI?.appendBubble?.('user', text); } catch {}
+    try { console.debug('[controller] skip history for blocked typed'); } catch {}
+    return; // EARLY EXIT: no history push
+  }
 
-// --- Typed priority guard: suppress mic 'user-final' right after a typed send ---
-(function installTypedPriorityGuard(){
-  if (window.__typedGuardInstalled) return;
-  window.__typedGuardInstalled = true;
-  const active = () => (window.__preferTypedUntil && Date.now() < window.__preferTypedUntil);
-  const maybeStop = (name, e) => {
-    if (!active()) return false;
-    if (e?.detail?.source === 'typed') return false; // let our synthetic typed through
-    try { console.debug('[controller] suppress STT during typed-priority', e?.detail?.text); } catch {}
-    e.stopImmediatePropagation?.(); e.stopPropagation?.(); e.preventDefault?.();
-    return true;
-  };
-  window.addEventListener('sr:user-final', (e)=>{ if (maybeStop('sr:user-final', e)) return; }, true);
-  window.addEventListener('speech:final',  (e)=>{ if (maybeStop('speech:final',  e)) return; }, true);
-  window.addEventListener('assistant-final', ()=>{ window.__preferTypedUntil = 0; }, true);
-})();
+  // Normal path: show once + push once
+  try { g.UI?.appendBubble?.('user', text); } catch {}
+  pushHistory('user', text);
+};
 
-  // DOM fallbacks (sr.js now dispatches these too)
-g.addEventListener('sr:user-final',      onUser,      { passive: true });
-// OPTIONAL: if you must keep speech:final (older builds), gate it via the de-duper
-// g.addEventListener('speech:final',    onUser,      { passive: true });
+  // ---- Typed answers: send into RT (stay in-session), plus local bubble/grader
+  (function installTypedHandler() {
+    if (SR.__typedHandlerInstalled) return;
+    SR.__typedHandlerInstalled = true;
 
-g.addEventListener('assistant-final',    onAssistant, { passive: true });
-// If your stack sometimes emits rtc:assistant-final as well, leave this; onAssistant dedupes by id:
-g.addEventListener('rtc:assistant-final', onAssistant, { passive: true });
+    const origSendText = (typeof SR.sendText === 'function') ? SR.sendText.bind(SR) : null;
+
+    SR.sendText = (txt) => {
+      const t = String(txt || '').trim();
+      if (!t) return false;
+
+      // Prefer typed over any late mic finals for a short window
+      window.__preferTypedUntil = Date.now() + 1500;
+
+      // 1) Emit synthetic sr:user-final so UI/grader run immediately (no duplicate send to RT yet)
+      try {
+        const detail = { route: 'typed', source: 'typed', type: 'stt', text: t, value: t, conf: 1 };
+        window.dispatchEvent(new CustomEvent('sr:user-final', { detail }));
+      } catch {}
+
+      // 2) Send the typed text into the Realtime session so the *same* session replies
+      //    (this keeps assistant + board in sync). Do NOT post a board_event here.
+      if (origSendText && origSendText(t) === true) return true;
+
+      // If RT channel isn’t open, report failure so handleUserTurn can choose a fallback
+      return false;
+    };
+  })();
+
+  // --- Listener wiring (single source of truth)
+  g.addEventListener('sr:user-final', onUser, { passive: true });
+  // Intentionally not wiring 'speech:final' → onUser to avoid double-appending
+
+  g.addEventListener('assistant-final',     onAssistant, { passive: true });
+  g.addEventListener('rtc:assistant-final', onAssistant, { passive: true });
+
   SR.on('error', (e) => {
     warn('SR error', e);
-    g.dispatchEvent(new CustomEvent('toast', { detail: { kind: 'warn', text: 'Voice connection issue. You can still chat.' }}));
+    g.dispatchEvent(new CustomEvent('toast', {
+      detail: { kind: 'warn', text: 'Voice connection issue. You can still chat.' }
+    }));
   });
 
   wireRealtime._wired = true;
 }
 
-// ----------------- NAMED EXPORTS (what app.js calls) -----------------
-// retry Realtime send a few times to ride out brief DC timing hiccups
-async function sendRTWithRetry(SR, msg, tries = 3) {
-  for (let i = 0; i < tries; i++) {
-    try {
-      const r = SR.sendText(msg);
-      if (r && typeof r.then === 'function') {
-        const v = await r.catch(() => false);
-        if (v !== false) return true;
-      } else if (r !== false) {
-        return true; // treat undefined as success
-      }
-    } catch {}
-    await new Promise(res => setTimeout(res, 80 * (i + 1)));
-  }
-  return false;
-}
-
+// ---- EXPORTS ----
 export async function handleUserTurn(input) {
   const msg = String(input || '').trim();
   if (!msg) return;
 
-  let _typedBubbleShown = false;
-
-  // ---- Prefer Realtime only if it's truly open ----
+  // Try realtime first (no bubbles here — onUser will render via sr:user-final)
   try {
     const SR = (typeof getSR === 'function') ? getSR() : (window.SR || globalThis.SR);
-
-    // Inline, defensive “is realtime open?” check (no external helper needed)
-    const dcOpen =
-      !!SR && (
-        (typeof SR.isOpen === 'function' && SR.isOpen()) ||
-        SR.state === 'open' ||
-        SR.readyState === 'open' ||
-        (SR.dc && SR.dc.readyState === 'open') ||
-        (SR.rtc && SR.rtc.dc && SR.rtc.dc.readyState === 'open')
-      );
-
     const canRT = !window.__rtDisabled && SR && (typeof SR.sendText === 'function');
-
-if (canRT) {
+    if (canRT) {
   // Prefer typed over any late mic finals.
   window.__preferTypedUntil = Date.now() + 2000;
 
+  // Ask SR to send the typed text into the realtime conversation
   let sent = false;
   try { sent = (SR.sendText(msg) === true); } catch {}
 
   if (sent) {
-    const detail = { route: 'typed', type: 'stt', text: msg, value: msg, conf: 1, source: 'typed' };
-    try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {}
-    return; // reply + board will flow via RT events
+    // Wait briefly for sr.js to echo a typed final; synthesize only if it never arrives.
+    const gotEcho = await new Promise((resolve) => {
+      let done = false;
+      const cleanup = () => {
+        if (done) return; done = true;
+        window.removeEventListener('sr:user-final', onOnce, true);
+        clearTimeout(tid);
+      };
+      const onOnce = (e) => {
+        const src = e?.detail?.source || e?.detail?.route;
+        if (src === 'typed' || src === 'typed') { cleanup(); resolve(true); }
+      };
+      const tid = setTimeout(() => { cleanup(); resolve(false); }, 700);
+      window.addEventListener('sr:user-final', onOnce, true);
+    });
+
+    if (!gotEcho) {
+      // Fallback: synthesize a typed final once so onUser renders/pushes
+      const detail = { route: 'typed', source: 'typed', type: 'stt', text: msg, value: msg, conf: 1 };
+      try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {}
+    }
+    return; // reply + board will flow from realtime events
   }
 
-  // Not sent yet (likely DC not open). Retry once when DC opens; avoid REST to prevent restart.
+  // If SR has events, try a one-time retry when DC opens; otherwise drop to REST
   if (typeof SR.on === 'function') {
     const onOpenOnce = () => {
       try { SR.off?.('open', onOpenOnce); SR.off?.('dc:open', onOpenOnce); } catch {}
       try {
-        if (SR.sendText(msg) === true) {
-          const detail = { route: 'typed', type: 'stt', text: msg, value: msg, conf: 1, source: 'typed' };
-          try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {}
-        } else {
-          // Still not sent—inform the user instead of REST fallback (prevents context restart).
+        if (SR.sendText(msg) !== true) {
           g.dispatchEvent(new CustomEvent('toast', {
             detail: { kind: 'warn', text: 'Voice not ready yet—please try sending again.' }
           }));
@@ -504,19 +718,12 @@ if (canRT) {
     try { SR.on?.('dc:open', onOpenOnce); } catch {}
     return;
   }
-
-  // If SR has no event API, fall through to REST (last resort).
 }
+
   } catch {}
 
-  // ---- REST fallback (shows the bubble immediately) ----
-  try {
-    const UI = g.UI;
-    if (UI && typeof UI.appendBubble === 'function') {
-      UI.appendBubble('user', msg);
-      _typedBubbleShown = true;
-    }
-  } catch {}
+  // ---- REST fallback: render bubble now, push history, call /chat, render reply/board ----
+  try { g.UI?.appendBubble?.('user', msg); } catch {}
   pushHistory('user', msg);
 
   let out = null;
@@ -528,29 +735,26 @@ if (canRT) {
     warn('handleUserTurn chat failed', e);
   }
 
-  if (out && out.reply) {
+  if (out?.reply) {
     const replyText = String(out.reply || '');
+    try { g.UI?.appendBubble?.('coach', replyText); } catch {}
+    pushHistory('assistant', replyText);
+    window.__lastCoachText = replyText;
+    try { markCoach(replyText); } catch {}
+
+    // Speak only in REST path; RT already plays audio
     try {
-      const UI = g.UI;
-      if (UI && typeof UI.appendBubble === 'function') {
-        UI.appendBubble('coach', replyText);
+      const st = getState?.();
+      if (st && st.voiceEnabled) {
+        const voice = st.ttsVoice || 'alloy';
+        // lazy import if your bundler supports it; otherwise call your global tts
+        import('tts').then(({ speak }) => speak(replyText, voice)).catch(() => {});
       }
     } catch {}
-    pushHistory('assistant', replyText);
-
-    window.__lastCoachText = replyText;
-    markCoach(replyText);
-
-    // Speak only in REST fallback; RT path already speaks.
-    const st = getState();
-    if (st && st.voiceEnabled) {
-      const voice = st.ttsVoice || 'alloy';
-      import('tts').then(({ speak }) => speak(replyText, voice)).catch(() => {});
-    }
   }
 
-  if (out && out.board) {
-    g.dispatchEvent(new CustomEvent('board:set', { detail: out.board }));
+  if (out?.board) {
+    try { g.dispatchEvent(new CustomEvent('board:set', { detail: out.board })); } catch {}
     try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(out.board); } catch {}
   }
 }

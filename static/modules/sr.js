@@ -135,14 +135,26 @@ OUTPUT STYLE
       }
       el.srcObject = evt.streams[0];
     };
-
     return { pc: _pc, dc: _dc };
   }
-
+/*
   async function getMicStream() {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     return stream;
   }
+*/
+async function getMicStream() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: false,  // AGC can “pump” and fight the remote voice
+      channelCount: 1
+    },
+    video: false
+  });
+  return stream;
+}
 
   function send(evt) {
     if (dc && dc.readyState === 'open') {
@@ -293,36 +305,59 @@ function wireInboundEvents() {
       return;
     }
 
-    // ---------------- ASSISTANT: audio-first variants (your logs) ----------------
-    if (msg.type === 'response.created' || msg.type === 'response.output_item.added') {
-      assistantTranscriptBuf = '';
-      return;
-    }
-    if (msg.type === 'response.audio_transcript.delta') {
-      const piece = pickText(msg) || pickText(msg.delta);
-      if (piece) assistantTranscriptBuf += piece;
-      return;
-    }
-    if (msg.type === 'response.audio_transcript.done') {
-      const t = (msg.transcript && String(msg.transcript).trim()) ||
-                (msg.text && String(msg.text).trim()) ||
-                assistantTranscriptBuf.trim();
-      emitAssistantFinal(t, msg.response_id);
-      assistantTranscriptBuf = '';
-      return;
-    }
-    if (msg.type === 'response.output_item.done' && assistantTranscriptBuf.trim()) {
-      emitAssistantFinal(assistantTranscriptBuf.trim(), msg.response_id);
-      assistantTranscriptBuf = '';
-      return;
-    }
-    // Some builds send assistant text as a conversation item
-    if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 'assistant') {
-      const content = Array.isArray(msg.item.content) ? msg.item.content : [];
-      const node = content.find(c => c && ((c.type === 'output_text') || (c.type === 'text')));
-      emitAssistantFinal(node?.text, msg.item?.id);
-      return;
-    }
+// ---------------- ASSISTANT: audio-first variants ----------------
+if (msg.type === 'response.created' || msg.type === 'response.output_item.added') {
+  // new assistant turn (audio path likely starting) → reset buffer
+  assistantTranscriptBuf = '';
+  return;
+}
+
+if (msg.type === 'response.audio_transcript.delta') {
+  // incremental transcript chunks while audio is being generated/played
+  const piece = pickText(msg) || pickText(msg.delta);
+  if (piece) assistantTranscriptBuf += piece;
+  return;
+}
+
+if (msg.type === 'response.audio_transcript.done') {
+  // server provided a full transcript explicitly
+  const t = (msg.transcript && String(msg.transcript).trim())
+         || (msg.text && String(msg.text).trim())
+         || assistantTranscriptBuf.trim();
+  if (t) emitAssistantFinal(t, msg.response_id || msg.response?.id);
+  assistantTranscriptBuf = '';
+  return;
+}
+
+if (msg.type === 'response.audio.done') {
+  // audio chunk finished; flush whatever has been buffered
+  const t = assistantTranscriptBuf.trim();
+  if (t) emitAssistantFinal(t, msg.response_id || msg.response?.id);
+  assistantTranscriptBuf = '';
+  return;
+}
+
+// Safety nets: if the item or entire response ends without an explicit audio.done,
+// emit any remaining buffered transcript once.
+if (
+  (msg.type === 'response.output_item.done' ||
+   msg.type === 'response.content_part.done' ||
+   msg.type === 'response.done') &&
+  assistantTranscriptBuf && assistantTranscriptBuf.trim()
+) {
+  const t = assistantTranscriptBuf.trim();
+  if (t) emitAssistantFinal(t, msg.response_id || msg.response?.id);
+  assistantTranscriptBuf = '';
+  return;
+}
+
+// Some builds send assistant text as a conversation item
+if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 'assistant') {
+  const content = Array.isArray(msg.item.content) ? msg.item.content : [];
+  const node = content.find(c => c && ((c.type === 'output_text') || (c.type === 'text')));
+  if (node?.text) emitAssistantFinal(node.text, msg.item?.id);
+  return;
+}
 
     // ---------------- USER: input_audio_buffer.* (NEW family) ----------------
     // Start of a new user input buffer
@@ -417,7 +452,7 @@ if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 
     }
 
     // Optional: uncomment to log first unknown input/response shapes
-     if (/^(response|input_audio_buffer)\./.test(msg.type)) console.debug('[sr][DC] unknown:', msg.type, msg);
+    if (g.__RT_DEBUG) console.debug('[sr][DC] unknown:', msg.type); // no payload spam by default
   };
 }
 
@@ -472,9 +507,9 @@ async function ensureSession(_dc) {
       instructions: instr,
       turn_detection: {
         type: 'server_vad',
-        threshold: 0.5,
+        threshold: 0.75,
         prefix_padding_ms: 250,
-        silence_duration_ms: 600
+        silence_duration_ms: 1100
       },
       input_audio_transcription: {
         model: 'gpt-4o-transcribe'
@@ -638,23 +673,10 @@ SR.sendText = function sendTextToRT(text) {
 };
 
 
+
 // Export to global
   g.SR = SR;
 
   log('loaded');
 })();
 
-// ---- Board Render Bridge (install once) ----
-(function installBoardBridge(){
-  const g = (typeof window !== 'undefined') ? window : self;
-  if (g.__boardBridgeInstalled) return;
-  g.addEventListener('board:set', (ev) => {
-    try {
-      const board = ev && ev.detail;
-      if (board) fallbackRenderBoard(board);
-    } catch (e) {
-      try { console.warn('[sr][board-bridge] failed', e); } catch {}
-    }
-  }, { passive: true });
-  g.__boardBridgeInstalled = true;
-})();
