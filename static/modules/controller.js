@@ -41,7 +41,6 @@ let meta = {
 };
 
 // Realtime helper (add THIS here)
-
 function pushHistory(role, content) {
   history.push({ role, content: String(content || ''), t: Date.now() });
   while (history.length > HISTORY_MAX) history.shift();
@@ -59,139 +58,81 @@ function normalizeProfile(p = {}) {
   };
 }
 
-// UI helpers
-// --- Simple prompt state + grader (drop-in) ---
-(function installLocalGrader(){
-  // current question: { mode, answerKey, options[], id }
-  window.__currentQ = null;
-
-  // Heuristic: extract the first graded block from a board
-  function pickQuestionFromBoard(board){
-    if (!board || !Array.isArray(board.blocks)) return null;
-    const b = board.blocks.find(x => x && (x.type === 'quiz' || x.type === 'input'));
-    if (!b) return null;
-
-    // flexible answer fields supported: answer_key | answer | answers | correct | correct_index
-    const ak = (b.answer_key ?? b.answer ?? b.correct ?? null);
-    const aks = Array.isArray(b.answers) ? b.answers : null;
-    const mode = (b.type === 'quiz') ? 'choice' : 'word';
-    const options = Array.isArray(b.options) ? b.options.map(String) : null;
-
-    // Normalize answerKey:
-    let answerKey = null;
-    if (typeof ak === 'number' && options && options[ak] != null) answerKey = String(options[ak]);
-    else if (typeof ak === 'string') answerKey = ak;
-    else if (aks && aks.length) answerKey = aks.map(String);
-
-    // Also support {meta:{answer_key}}, {correct_index}
-    if (!answerKey && b.meta && (b.meta.answer_key || Number.isInteger(b.meta.correct_index))) {
-      const m = b.meta;
-      if (typeof m.answer_key === 'string') answerKey = m.answer_key;
-      if (Number.isInteger(m.correct_index) && options && options[m.correct_index] != null) {
-        answerKey = String(options[m.correct_index]);
-      }
-    }
-
-    if (!answerKey && mode === 'choice' && options) {
-      // last resort: look for option flagged with {correct:true}
-      const found = options.find((opt, i) => (b.options[i] && b.options[i].correct === true));
-      if (found) answerKey = String(found);
-    }
-
-    if (!answerKey) return null;
-    return {
-      id: b.id || ('q_'+Math.random().toString(36).slice(2)),
-      mode, answerKey, options
-    };
-  }
-
-  function norm(s){ return String(s || '').trim().toLowerCase(); }
-  function asNumber(s){ const n = Number(String(s).trim()); return Number.isFinite(n) ? n : null; }
-
-  function gradeAnswer(user, q){
-    if (!q) return { graded:false };
-    const mode = q.mode || 'word';
-    const key  = q.answerKey;
-    const u = (typeof user === 'string') ? user : String(user ?? '');
-    if (!u) return { graded:true, correct:false, feedback:'Try something.' };
-
-    if (mode === 'choice' && q.options) {
-      const pick = norm(u);
-      const correct = Array.isArray(key) ? key.map(norm).includes(pick) : (norm(key) === pick);
-      return { graded:true, correct, feedback: correct ? 'Great job!' : 'Not quite—pick again.' };
-    }
-    if (mode === 'number') {
-      const a = asNumber(u), b = asNumber(key);
-      const correct = (a !== null && b !== null && Math.abs(a - b) < 1e-9);
-      return { graded:true, correct, feedback: correct ? 'Correct!' : `Expected ${key}.` };
-    }
-    if (mode === 'letter') {
-      const correct = norm(u).replace(/[^a-z]/g,'') === norm(key).replace(/[^a-z]/g,'');
-      return { graded:true, correct, feedback: correct ? 'Yes!' : `Listen for the sound.` };
-    }
-    // default word/text
-    const correct = Array.isArray(key) ? key.map(norm).includes(norm(u)) : (norm(u) === norm(key));
-    return { graded:true, correct, feedback: correct ? 'Nice!' : 'Close—try again.' };
-  }
-
-  // When a board is set, cache the active question (if any)
-  window.addEventListener('board:set', (e) => {
-    try {
-      const board = e?.detail?.board ?? e?.detail;
-      window.__currentQ = pickQuestionFromBoard(board);
-      // ensure visible render still happens via existing path
-    } catch {}
-  }, { passive:true });
-
+/* ================================
+ * Local Grader (passive helper)
+ * ================================ */
   // Intercept user finals (typed & STT) to grade before server
-  const handleUserForGrader = (payload) => {
-    // Extract first, then branch
-    const text = (payload && (payload.text || payload.value)) ||
-                 (payload && payload.detail && (payload.detail.text || payload.detail.value)) || '';
-    const src  = (payload && payload.source) ||
-                 (payload && payload.detail && payload.detail.source);
-    // Only grade AUDIO (STT). Skip typed answers.
-    if (String(src || '').toLowerCase() === 'typed') return;
+  // Show micro-feedback only if no assistant reply arrives within a short window.
+  // This prevents “double coach” (grader + assistant) bubbles.
+  (function installGraderBridge(){
+    // one shared timer + remember the origin of the pending grade
+    let pendingTimer = null;
+    let pendingOrigin = null;   // 'typed' | 'rtc' | undefined
 
-    // Do NOT grade typed chat — only grade audio/STT finals
-    if ((payload?.source === 'typed') || (payload?.detail?.source === 'typed') || (payload?.route === 'typed')) return;
-    if (!text) return;
-
-    const q = window.__currentQ;
-    const r = gradeAnswer(text, q);
-    if (!r.graded) return; // no answer key, let normal flow proceed
-
-    try {
-      // instant micro-feedback
-      const UI = window.UI;
-      if (UI && typeof UI.appendBubble === 'function') {
-        UI.appendBubble('coach', r.correct ? '✅ ' + r.feedback : '✳️ ' + r.feedback);
+    // Cancel any pending grader bubble when an assistant reply lands
+    const cancelPendingFeedback = () => {
+      // Do NOT cancel if it was a typed answer — we want immediate visible feedback
+      if (pendingTimer && pendingOrigin !== 'typed') {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+      pendingOrigin = null;
       }
-    } catch {}
+    };
+    window.addEventListener('assistant-final', cancelPendingFeedback, { passive:true });
+    window.addEventListener('rtc:assistant-final', cancelPendingFeedback, { passive:true });
 
-    // Notify backend (non-blocking); model can advance the lesson
-    try {
-      window.dispatchEvent(new CustomEvent('board:event', {
-        detail: { type:'answer.submit', id: q?.id, text, correct: r.correct, expected: q?.answerKey }
-      }));
-    } catch {}
+    const handleUserForGrader = (payload) => {
+      // Extract first, then branch
+      const text = (payload && (payload.text || payload.value)) ||
+                   (payload && payload.detail && (payload.detail.text || payload.detail.value)) || '';
+      const src  = (payload && payload.source) ||
+                   (payload && payload.detail && payload.detail.source);
 
-    // Clear once graded to avoid double grading on echoes
-    window.__currentQ = null;
-  };
+      if (!text) return;
 
-  window.addEventListener('sr:user-final', handleUserForGrader, { passive:true });
-  // If you also use legacy speech:final, you can enable the following:
-  // window.addEventListener('speech:final',  handleUserForGrader, { passive:true });
-})();
+      const q = window.__currentQ;
+      const r = gradeAnswer(text, q);
+      if (!r.graded) return; // no answer key, let normal flow proceed
 
+      // Always notify backend (non-blocking) so the lesson can advance/branch.
+      try {
+        window.dispatchEvent(new CustomEvent('board:event', {
+          detail: { type:'answer.submit', id: q?.id, text, correct: r.correct, expected: q?.answerKey }
+        }));
+      } catch {}
+
+        // Voice: defer a bit (polite). Typed: show immediately and do not cancel.
+        if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
+        pendingOrigin = (String(src || '').toLowerCase() === 'typed') ? 'typed' : 'rtc';
+        const delay = (pendingOrigin === 'typed') ? 0 : 450; // immediate for typed
+        pendingTimer = setTimeout(() => {
+        pendingTimer = null;
+        pendingOrigin = null;
+        try {
+          const UI = window.UI;
+          if (UI && typeof UI.appendBubble === 'function') {
+            UI.appendBubble('coach', (r.correct ? '✅ ' : '✳️ ') + r.feedback);
+          }
+        } catch {}
+      }, delay); // tweak 300–700ms to taste
+
+      // Clear the cached question so we don’t re-grade echoes
+      window.__currentQ = null;
+    };
+
+    // keep THIS one — single source of truth for user finals
+    window.addEventListener('sr:user-final', handleUserForGrader, { passive:true });
+    // Do NOT wire 'speech:final' here.
+  })();
+/* ================================
+ * Board rendering fallbacks
+ * ================================ */
 function ensureBoardRootVisible() {
   let el = g.document?.querySelector('#board-root, [data-board-root]');
   if (!el && g.document?.body) {
     el = g.document.createElement('div');
     el.id = 'board-root';
     el.setAttribute('data-board-root', '');
-    // keep it in normal flow so layouts can place it; adjust if you want overlay
     el.style.position = 'relative';
     el.style.minHeight = '160px';
     g.document.body.appendChild(el);
@@ -229,21 +170,12 @@ function fallbackRenderBoard(board) {
   try { console.debug('[board][render] invoked with keys:', board ? Object.keys(board) : 'null'); } catch {}
   const Board = g.Board;
   if (Board && typeof Board.render === 'function') {
-    try {
-      console.debug('[board][render] using global Board.render');
-      Board.render(board);
-      console.debug('[board][render] Board.render finished');
-    } catch (e) { warn('Board.render failed', e); }
+    try { console.debug('[board][render] using global Board.render'); Board.render(board); console.debug('[board][render] Board.render finished'); } catch (e) { warn('Board.render failed', e); }
     return;
   }
   const UI = g.UI;
   if (UI && UI.Board && typeof UI.Board.render === 'function') {
-    try {
-      console.debug('[board][render] using UI.Board.render');
-      UI.Board.render(board);
-      console.debug('[board][render] UI.Board.render finished');
-    } catch (e) { warn('UI.Board.render failed', e); }
-    // one-time drawing layer init if available
+    try { console.debug('[board][render] using UI.Board.render'); UI.Board.render(board); console.debug('[board][render] UI.Board.render finished'); } catch (e) { warn('UI.Board.render failed', e); }
     if (UI.Draw && typeof UI.Draw.init === 'function' && !UI.Draw._mounted) {
       try { UI.Draw.init(g.document?.querySelector('#draw-root, [data-draw-root]') || null); UI.Draw._mounted = true; } catch (e) { warn('UI.Draw.init failed', e); }
     }
@@ -251,9 +183,7 @@ function fallbackRenderBoard(board) {
   }
 
   // --- Last-resort Study Board visualization ---
-  // Expose renderer for sr.js board bridge (older bundles expect this global)
   try { g.fallbackRenderBoard = fallbackRenderBoard; } catch {}
-
   console.debug('[board][render] using DEBUG fallback card');
   const root = g.document?.querySelector('#board-root, [data-board-root]');
   if (root) {
@@ -280,26 +210,25 @@ function fallbackRenderBoard(board) {
 
       const ctx = c.getContext('2d');
       let drawing = false, lastX = 0, lastY = 0;
-const sizeCanvas = () => {
-  const rect = c.getBoundingClientRect();
-  const ratio = g.devicePixelRatio || 1;
 
-  // Reset any previous transform before resizing
-  const m = ctx.getTransform();
-  if (m.a !== 1 || m.d !== 1 || m.b || m.c || m.e || m.f) ctx.setTransform(1,0,0,1,0,0);
+      const sizeCanvas = () => {
+        const rect = c.getBoundingClientRect();
+        const ratio = g.devicePixelRatio || 1;
 
-  c.width  = Math.max(1, Math.floor(rect.width * ratio));
-  // respect declared CSS height (e.g., "260px")
-  const cssH = parseFloat(c.style.height) || rect.height || 260;
-  c.height = Math.max(1, Math.floor(cssH * ratio));
+        // Reset any previous transform before resizing
+        const m = ctx.getTransform();
+        if (m.a !== 1 || m.d !== 1 || m.b || m.c || m.e || m.f) ctx.setTransform(1,0,0,1,0,0);
 
-  ctx.scale(ratio, ratio);
-  ctx.lineJoin = ctx.lineCap = 'round';
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = '#111';
-};
-// NEW: prevent page scroll from stealing touches
-c.style.touchAction = 'none';
+        c.width  = Math.max(1, Math.floor(rect.width * ratio));
+        const cssH = parseFloat(c.style.height) || rect.height || 260;
+        c.height = Math.max(1, Math.floor(cssH * ratio));
+
+        ctx.scale(ratio, ratio);
+        ctx.lineJoin = ctx.lineCap = 'round';
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = '#111';
+      };
+      c.style.touchAction = 'none';
 
       sizeCanvas();
       g.addEventListener('resize', () => { sizeCanvas(); });
@@ -329,12 +258,10 @@ c.style.touchAction = 'none';
 }
 
 // --- Board bridge: always render a board if someone dispatches 'board:set' ---
-// Safe, passive fallback that won't throw if UI.Board is missing.
 g.addEventListener('board:set', (ev) => {
   try {
     const board = ev?.detail;
     if (!board) return;
-    // Prefer your local fallback renderer which itself tries UI.Board first.
     if (typeof fallbackRenderBoard === 'function') {
       fallbackRenderBoard(board);
     }
@@ -343,11 +270,13 @@ g.addEventListener('board:set', (ev) => {
   }
 }, { passive: true });
 
+/* ================================
+ * Assistant line helper (de-duped)
+ * ================================ */
 function emitAssistantLine(text) {
   const id = 'resp_' + Math.random().toString(36).slice(2);
   const message = String(text || '');
 
-  // Render once
   try {
     const UI = g.UI;
     if (UI && typeof UI.appendBubble === 'function') {
@@ -355,7 +284,6 @@ function emitAssistantLine(text) {
     }
   } catch {}
 
-  // Speak (if enabled)
   try {
     const st = (typeof getState === 'function') ? getState() : null;
     const voiceEnabled = !!(st ? st.voiceEnabled : true);
@@ -365,15 +293,17 @@ function emitAssistantLine(text) {
     }
   } catch {}
 
-  // History
   try { pushHistory('assistant', message); } catch {}
 
-  // Re-dispatch for any listeners that depend on it
+  // NEW: remember the last assistant id and mark the DOM event as coming from UI
   try {
-    g.dispatchEvent(new CustomEvent('assistant-final', { detail: { id, text: message } }));
+    g.__lastAssistantId = id;
+    g.dispatchEvent(new CustomEvent('assistant-final', { detail: { id, text: message, via: 'ui' } }));
   } catch {}
 }
-
+/* ================================
+ * Server helpers
+ * ================================ */
 async function fetchJSON(url, body) {
   const res = await fetch(url, {
     method: 'POST',
@@ -387,7 +317,6 @@ async function fetchJSON(url, body) {
 
 async function deriveBoardFromAssistant(text) {
   try {
-    // Send full context like submitBoardEvent so server can derive a board
     const payload = {
       uid: meta.uid,
       name: meta.name,
@@ -408,7 +337,7 @@ async function deriveBoardFromAssistant(text) {
 
     const API = getAPI();
     const out = API?.chat ? await API.chat(payload) : await fetchJSON('/chat', payload);
-    // --- probes: tell us exactly what came back
+
     try {
       const hasBoard = !!(out && out.board);
       const boardType = out && typeof out.board;
@@ -417,14 +346,10 @@ async function deriveBoardFromAssistant(text) {
                     'hasBoard:', hasBoard, 'boardType:', boardType, 'preview:', preview);
     } catch {}
 
-    // Accept multiple shapes the server might send
     const pickBoard = (o) => {
       if (!o || typeof o !== 'object') return null;
-      // 1) preferred top-level
       if (o.board && typeof o.board === 'object') return o.board;
-      // 2) nested under reply.board
       if (o.reply && o.reply.board && typeof o.reply.board === 'object') return o.reply.board;
-      // 3) reply has raw blocks (normalize to v2)
       if (o.reply && Array.isArray(o.reply.blocks)) {
         return { version: '2', title: o.reply.title || 'Study Board', blocks: o.reply.blocks };
       }
@@ -441,41 +366,40 @@ async function deriveBoardFromAssistant(text) {
     } else {
       const keys = out ? Object.keys(out) : [];
       console.debug('[board][derive] no usable board; result keys:', keys, 'board?', !!board, 'blocks?', board?.blocks?.length || 0);
-    // --- Heuristic client fallback: generate a tiny board from the assistant text ---
-    function makeHeuristicBoard(t) {
-      if (!t) return null;
-      // Simple math: "What is 7 minus 4?" / "6 plus 2?"
-      const m = t.match(/what\s+is\s+(-?\d+)\s*(plus|\+|minus|-|times|\*|x|÷|\/)\s*(-?\d+)/i);
-      if (m) {
-        const a = Number(m[1]), op = m[2], b = Number(m[3]);
-        let ans = null, sym = op;
-        if (/plus|\+/.test(op))  { ans = a + b; sym = '+'; }
-        else if (/minus|-/.test(op)) { ans = a - b; sym = '−'; }
-        else if (/times|\*|x/i.test(op)) { ans = a * b; sym = '×'; }
-        else if (/÷|\//.test(op)) { ans = b !== 0 ? a / b : null; sym = '÷'; }
-        if (ans !== null) {
-          const opts = [ans, ans + 1, ans - 1].map(String).sort(() => Math.random() - 0.5);
-          const correct_index = opts.indexOf(String(ans));
-          return { title: 'Quick Math', blocks: [
-            { type: 'quiz', id:'h-math', question:`Solve: ${a} ${sym} ${b} = ?`, options: opts, meta:{ expect:'number', correct_index } },
-            { type: 'text', md:'**Say your answer out loud.**' }
-          ]};
+
+      // Heuristic client fallback
+      function makeHeuristicBoard(t) {
+        if (!t) return null;
+        const m = t.match(/what\s+is\s+(-?\d+)\s*(plus|\+|minus|-|times|\*|x|÷|\/)\s*(-?\d+)/i);
+        if (m) {
+          const a = Number(m[1]), op = m[2], b = Number(m[3]);
+          let ans = null, sym = op;
+          if (/plus|\+/.test(op))  { ans = a + b; sym = '+'; }
+          else if (/minus|-/.test(op)) { ans = a - b; sym = '−'; }
+          else if (/times|\*|x/i.test(op)) { ans = a * b; sym = '×'; }
+          else if (/÷|\//.test(op)) { ans = b !== 0 ? a / b : null; sym = '÷'; }
+          if (ans !== null) {
+            const opts = [ans, ans + 1, ans - 1].map(String).sort(() => Math.random() - 0.5);
+            const correct_index = opts.indexOf(String(ans));
+            return { title: 'Quick Math', blocks: [
+              { type: 'quiz', id:'h-math', question:`Solve: ${a} ${sym} ${b} = ?`, options: opts, meta:{ expect:'number', correct_index } },
+              { type: 'text', md:'**Say your answer out loud.**' }
+            ]};
+          }
         }
+        return { title:'Quick Check', blocks:[
+          { type:'input', id:'h-input', prompt:'Answer briefly.' },
+          { type:'text', md:'**Tip:** Please answer by speaking.' }
+        ]};
       }
-      // Generic fallback: short input with spoken hint
-      return { title:'Quick Check', blocks:[
-        { type:'input', id:'h-input', prompt:'Answer briefly.' },
-        { type:'text', md:'**Tip:** Please answer by speaking.' }
-      ]};
+
+      const h = makeHeuristicBoard(String(text||''));
+      if (h && Array.isArray(h.blocks) && h.blocks.length) {
+        console.debug('[board][fallback] using heuristic board');
+        try { g.dispatchEvent(new CustomEvent('board:set', { detail: h })); } catch {}
+        try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(h); } catch {}
+      }
     }
-    const h = makeHeuristicBoard(String(text||''));
-    if (h && Array.isArray(h.blocks) && h.blocks.length) {
-      console.debug('[board][fallback] using heuristic board');
-      try { g.dispatchEvent(new CustomEvent('board:set', { detail: h })); } catch {}
-      try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(h); } catch {}
-    }
-    }
-   
   } catch (e) {
     warn('derive failed', e);
   }
@@ -501,17 +425,25 @@ async function submitBoardEvent(evDetail) {
   try {
     const API = getAPI();
     const out = API?.chat ? await API.chat(payload) : await fetchJSON('/chat', payload);
-    if (out?.reply) emitAssistantLine(out.reply);
+    // Board-event replies should not hijack the realtime turn:
+    // show in UI (coach style) but DO NOT dispatch assistant-final or TTS.
+    if (out?.reply) {
+      try { g.UI?.appendBubble?.('coach', String(out.reply)); } catch {}
+      try { markCoach(String(out.reply)); } catch {}
+      // intentionally NOT: emitAssistantLine / pushHistory / speech
+    }
     if (out?.board) {
       g.dispatchEvent(new CustomEvent('board:set', { detail: out.board }));
-      fallbackRenderBoard(out.board); // ← ensure visible + render even if no listener
+      fallbackRenderBoard(out.board);
     }
   } catch (e) {
     warn('submitBoardEvent failed', e);
   }
 }
 
-// Wait up to ms (default 4s) for SR to appear with the methods we need
+/* ================================
+ * SR helpers
+ * ================================ */
 async function waitForSR(ms = 4000) {
   const deadline = Date.now() + ms;
   while (Date.now() < deadline) {
@@ -522,7 +454,9 @@ async function waitForSR(ms = 4000) {
   return null;
 }
 
-// DROP-IN: replace your entire wireRealtime() with this version
+/* ================================
+ * wireRealtime (single source of truth)
+ * ================================ */
 async function wireRealtime() {
   if (wireRealtime._wired) return; // avoid duplicate listeners
   let SR = getSR();
@@ -535,7 +469,7 @@ async function wireRealtime() {
     return;
   }
 
-  // --- Guard: while a typed message is being processed, ignore late mic finals
+  // Guard: while a typed message is being processed, ignore late mic finals
   (function installTypedPriorityGuard() {
     if (window.__typedGuardInstalled) return;
     window.__typedGuardInstalled = true;
@@ -552,69 +486,74 @@ async function wireRealtime() {
     window.addEventListener('assistant-final', ()=>{ window.__preferTypedUntil = 0; }, true);
   })();
 
-  // --- Simple content de-dupers
+  // Simple content de-dupers
   const makeDeduper = () => {
     let last = '', at = 0;
     return (text) => {
       if (!text) return false;
       const now = Date.now();
-      if (text === last && (now - at) < 250) return true;
+      if (text === last && (now - at) < 1200) return true;
       last = text; at = now; return false;
     };
   };
   const skipUser = makeDeduper();
   const skipAsst = makeDeduper();
 
-  // --- Assistant → bubble → TTS (via emitAssistantLine) → derive board
-  const onAssistant = (payload) => {
-    const text = (payload && payload.text) || (payload && payload.detail && payload.detail.text);
-    if (!text || skipAsst(text)) return;
-    emitAssistantLine(text);                 // renders once & speaks once (and re-dispatches)
-    window.__preferTypedUntil = 0;           // let mic resume after assistant speaks
-    deriveBoardFromAssistant(text);
-  };
+  // Assistant → bubble → TTS → derive board
+const onAssistant = (payload) => {
+  const detail = (payload && payload.detail) || payload || {};
+  const text = detail.text;
+  if (!text || skipAsst(text)) return;
 
-// User final → bubble + history (typed-safe, no duplicates)
-const onUser = (payload) => {
-  const text = (payload && (payload.text || payload.value)) ||
-               (payload && payload.detail && (payload.detail.text || payload.detail.value));
-  if (!text) return;
+  // NEW: if this event is the UI echo, ignore it — we already rendered & derived.
+  if (detail.via === 'ui') return;
 
-  const src = (payload && payload.source) ||
-              (payload && payload.detail && payload.detail.source);
-  const isTyped = (src === 'typed');
-
-  // Suppress only mic/STT while a typed message has priority
-  if (!isTyped && window.__preferTypedUntil && Date.now() < window.__preferTypedUntil) {
-    try { console.debug('[controller] suppress STT during typed-priority', text); } catch {}
-    return;
-  }
-
-  // De-dupe user messages (typed or mic) within a short window
-  const now = Date.now();
-  const dedupe = (g.__userSeen = g.__userSeen || new Map());
-  const key = `${src || 'any'}::${String(text)}`;
-  const last = dedupe.get(key);
-  if (last && (now - last < 1500)) {
-    try { console.debug('[controller] skip duplicate user message', key); } catch {}
-    return;
-  }
-  dedupe.set(key, now);
-
-  // Child mode: block typed from influencing model/history, still show bubble once
-  const typedBlocked = (!window.__allowTypedAnswers && meta && meta.mode === 'child');
-  if (isTyped && typedBlocked) {
-    try { g.UI?.appendBubble?.('user', text); } catch {}
-    try { console.debug('[controller] skip history for blocked typed'); } catch {}
-    return; // EARLY EXIT: no history push
-  }
-
-  // Normal path: show once + push once
-  try { g.UI?.appendBubble?.('user', text); } catch {}
-  pushHistory('user', text);
+  emitAssistantLine(text);       // renders once, speaks once, and re-dispatches (ignored by check above)
+  window.__preferTypedUntil = 0; // let mic resume after assistant speaks
+  deriveBoardFromAssistant(text);
 };
 
-  // ---- Typed answers: send into RT (stay in-session), plus local bubble/grader
+  // User final → bubble + history (typed-safe, no duplicates)
+  const onUser = (payload) => {
+    const text = (payload && (payload.text || payload.value)) ||
+                 (payload && payload.detail && (payload.detail.text || payload.detail.value));
+    if (!text) return;
+
+    const src = (payload && payload.source) ||
+                (payload && payload.detail && payload.detail.source);
+    const isTyped = (src === 'typed');
+
+    // Suppress only mic/STT while a typed message has priority
+    if (!isTyped && window.__preferTypedUntil && Date.now() < window.__preferTypedUntil) {
+      try { console.debug('[controller] suppress STT during typed-priority', text); } catch {}
+      return;
+    }
+
+    // De-dupe user messages (typed or mic) within a short window
+    const now = Date.now();
+    const dedupe = (g.__userSeen = g.__userSeen || new Map());
+    const key = `any::${String(text)}`; // ignore source so typed & rtc dedupe together
+    const last = dedupe.get(key);
+    if (last && (now - last < 2000)) {
+      try { console.debug('[controller] skip duplicate user message', key); } catch {}
+      return;
+    }
+    dedupe.set(key, now);
+
+    // Child mode: block typed from influencing model/history, still show bubble once
+    const typedBlocked = (!window.__allowTypedAnswers && meta && meta.mode === 'child');
+    if (isTyped && typedBlocked) {
+      try { g.UI?.appendBubble?.('user', text); } catch {}
+      try { console.debug('[controller] skip history for blocked typed'); } catch {}
+      return;
+    }
+
+    // Normal path: show once + push once
+    try { g.UI?.appendBubble?.('user', text); } catch {}
+    pushHistory('user', text);
+  };
+
+  // Typed answers: keep everything in the SAME realtime session
   (function installTypedHandler() {
     if (SR.__typedHandlerInstalled) return;
     SR.__typedHandlerInstalled = true;
@@ -628,14 +567,13 @@ const onUser = (payload) => {
       // Prefer typed over any late mic finals for a short window
       window.__preferTypedUntil = Date.now() + 1500;
 
-      // 1) Emit synthetic sr:user-final so UI/grader run immediately (no duplicate send to RT yet)
+      // 1) Emit a synthetic sr:user-final so UI/grader run immediately
       try {
         const detail = { route: 'typed', source: 'typed', type: 'stt', text: t, value: t, conf: 1 };
         window.dispatchEvent(new CustomEvent('sr:user-final', { detail }));
       } catch {}
 
-      // 2) Send the typed text into the Realtime session so the *same* session replies
-      //    (this keeps assistant + board in sync). Do NOT post a board_event here.
+      // 2) Send into the realtime session so the same session replies
       if (origSendText && origSendText(t) === true) return true;
 
       // If RT channel isn’t open, report failure so handleUserTurn can choose a fallback
@@ -643,9 +581,9 @@ const onUser = (payload) => {
     };
   })();
 
-  // --- Listener wiring (single source of truth)
+  // Listener wiring (single source of truth)
   g.addEventListener('sr:user-final', onUser, { passive: true });
-  // Intentionally not wiring 'speech:final' → onUser to avoid double-appending
+  // Do NOT wire 'speech:final' → onUser (sr.js already mirrors to sr:user-final)
 
   g.addEventListener('assistant-final',     onAssistant, { passive: true });
   g.addEventListener('rtc:assistant-final', onAssistant, { passive: true });
@@ -660,7 +598,9 @@ const onUser = (payload) => {
   wireRealtime._wired = true;
 }
 
-// ---- EXPORTS ----
+/* ================================
+ * Exports
+ * ================================ */
 export async function handleUserTurn(input) {
   const msg = String(input || '').trim();
   if (!msg) return;
@@ -670,56 +610,55 @@ export async function handleUserTurn(input) {
     const SR = (typeof getSR === 'function') ? getSR() : (window.SR || globalThis.SR);
     const canRT = !window.__rtDisabled && SR && (typeof SR.sendText === 'function');
     if (canRT) {
-  // Prefer typed over any late mic finals.
-  window.__preferTypedUntil = Date.now() + 2000;
+      // Prefer typed over any late mic finals.
+      window.__preferTypedUntil = Date.now() + 2000;
 
-  // Ask SR to send the typed text into the realtime conversation
-  let sent = false;
-  try { sent = (SR.sendText(msg) === true); } catch {}
+      // Ask SR to send the typed text into the realtime conversation
+      let sent = false;
+      try { sent = (SR.sendText(msg) === true); } catch {}
 
-  if (sent) {
-    // Wait briefly for sr.js to echo a typed final; synthesize only if it never arrives.
-    const gotEcho = await new Promise((resolve) => {
-      let done = false;
-      const cleanup = () => {
-        if (done) return; done = true;
-        window.removeEventListener('sr:user-final', onOnce, true);
-        clearTimeout(tid);
-      };
-      const onOnce = (e) => {
-        const src = e?.detail?.source || e?.detail?.route;
-        if (src === 'typed' || src === 'typed') { cleanup(); resolve(true); }
-      };
-      const tid = setTimeout(() => { cleanup(); resolve(false); }, 700);
-      window.addEventListener('sr:user-final', onOnce, true);
-    });
+      if (sent) {
+        // Wait briefly for sr.js to echo a typed final; synthesize only if it never arrives.
+        const gotEcho = await new Promise((resolve) => {
+          let done = false;
+          const cleanup = () => {
+            if (done) return; done = true;
+            window.removeEventListener('sr:user-final', onOnce, true);
+            clearTimeout(tid);
+          };
+          const onOnce = (e) => {
+            const src = e?.detail?.source || e?.detail?.route;
+            if (src === 'typed') { cleanup(); resolve(true); }
+          };
+          const tid = setTimeout(() => { cleanup(); resolve(false); }, 700);
+          window.addEventListener('sr:user-final', onOnce, true);
+        });
 
-    if (!gotEcho) {
-      // Fallback: synthesize a typed final once so onUser renders/pushes
-      const detail = { route: 'typed', source: 'typed', type: 'stt', text: msg, value: msg, conf: 1 };
-      try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {}
-    }
-    return; // reply + board will flow from realtime events
-  }
-
-  // If SR has events, try a one-time retry when DC opens; otherwise drop to REST
-  if (typeof SR.on === 'function') {
-    const onOpenOnce = () => {
-      try { SR.off?.('open', onOpenOnce); SR.off?.('dc:open', onOpenOnce); } catch {}
-      try {
-        if (SR.sendText(msg) !== true) {
-          g.dispatchEvent(new CustomEvent('toast', {
-            detail: { kind: 'warn', text: 'Voice not ready yet—please try sending again.' }
-          }));
+        if (!gotEcho) {
+          // Fallback: synthesize a typed final once so onUser renders/pushes
+          const detail = { route: 'typed', source: 'typed', type: 'stt', text: msg, value: msg, conf: 1 };
+          try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {}
         }
-      } catch {}
-    };
-    try { SR.on('open', onOpenOnce); } catch {}
-    try { SR.on?.('dc:open', onOpenOnce); } catch {}
-    return;
-  }
-}
+        return; // reply + board will flow from realtime events
+      }
 
+      // If SR has events, try a one-time retry when DC opens; otherwise drop to REST
+      if (typeof SR.on === 'function') {
+        const onOpenOnce = () => {
+          try { SR.off?.('open', onOpenOnce); SR.off?.('dc:open', onOpenOnce); } catch {}
+          try {
+            if (SR.sendText(msg) !== true) {
+              g.dispatchEvent(new CustomEvent('toast', {
+                detail: { kind: 'warn', text: 'Voice not ready yet—please try sending again.' }
+              }));
+            }
+          } catch {}
+        };
+        try { SR.on('open', onOpenOnce); } catch {}
+        try { SR.on?.('dc:open', onOpenOnce); } catch {}
+        return;
+      }
+    }
   } catch {}
 
   // ---- REST fallback: render bubble now, push history, call /chat, render reply/board ----
@@ -747,7 +686,6 @@ export async function handleUserTurn(input) {
       const st = getState?.();
       if (st && st.voiceEnabled) {
         const voice = st.ttsVoice || 'alloy';
-        // lazy import if your bundler supports it; otherwise call your global tts
         import('tts').then(({ speak }) => speak(replyText, voice)).catch(() => {});
       }
     } catch {}
@@ -758,6 +696,7 @@ export async function handleUserTurn(input) {
     try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(out.board); } catch {}
   }
 }
+
 export async function initController() {
   try {
     await wireRealtime();
@@ -787,7 +726,7 @@ export async function afterLoginBootstrap(profile) {
       lang: st.profileLang || st.currentLang || 'en-US',
       profile_lang: st.profileLang || st.currentLang || 'en-US',
       learningLang: st.learningLang || (st.profile?.learningLang ?? ''),
-      secondLang:   st.secondLang   || (st.profile?.secondLang ?? ''),
+      secondLang:   st.secondLang   || (st.profile?.secondLang   ?? ''),
       mode: st.mode || (st.age < 13 ? 'child' : st.age < 18 ? 'teen' : 'adult'),
       prefs: st.prefs || {},
       memory: { plan_json: st.plan_json, last_assessed_at: st.last_assessed_at }
@@ -816,11 +755,9 @@ export async function afterLoginBootstrap(profile) {
         lang: meta.lang,
         model: 'gpt-4o-realtime-preview-2024-12-17'
       });
-      // This ensures 'assistant-final' and 'speech:final' events continue to flow.
-      await wireRealtime();
+      await wireRealtime(); // ensure listeners are attached after SR.init
     } catch (e) {
       warn('SR.init failed', e);
-      // Force text-only path until next reload/login so handleUserTurn falls back to REST.
       window.__rtDisabled = true;
       g.dispatchEvent(new CustomEvent('toast', {
         detail: { kind: 'warn', text: 'Voice unavailable. Falling back to chat.' }
@@ -841,8 +778,6 @@ g.Ctrl.version = '1.3-dynSR';
 
 log('loaded and global.Ctrl ready');
 
-// For debugging only (remove if you prefer quiet logs)
-
 // ===== Sunny DeepTrace v2 (embed-safe) =====
 (() => {
   const W = window;
@@ -850,7 +785,6 @@ log('loaded and global.Ctrl ready');
   const log = (tag, data) => {
     const t = { ts: Date.now(), tag, data };
     W.__deepTrace.logs.push(t);
-    // eslint-disable-next-line no-console
     console.debug(`[TRACE:${(++W.__deepTrace.cnt)}] ${tag}`, data);
   };
 
@@ -921,4 +855,3 @@ log('loaded and global.Ctrl ready');
     chat_append_wrapped: !!(W.UI && W.UI.__appendBubbleWrapped),
   });
 })();
-

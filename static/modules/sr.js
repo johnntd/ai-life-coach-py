@@ -166,7 +166,7 @@ function emitUserFinal(t) {
   const detail = { route: 'rtc', type: 'stt', text: t, value: t, conf: 0.95 };
   emit('speech:final', detail);
   emit('sr:user-final', detail);
-  try { window.dispatchEvent(new CustomEvent('speech:final',  { detail })); } catch {}
+  // We only need the DOM 'sr:user-final' for controller.js. Drop 'speech:final' to avoid double DOM logs.
   try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {}
   console.debug('[sr] user-final:', t);
 }
