@@ -1,15 +1,22 @@
-// /static/app.js  (v36) — boot after DOMContentLoaded to ensure elements exist
+// /static/app.js  (v51) — boot after DOMContentLoaded to ensure elements exist
 import { getState, set } from 'state';
 import * as UI from 'ui';
 import * as Auth from 'auth';
 import * as SR from 'sr';
 import * as TTS from 'tts';
 import * as Board from 'board';
-
-
-
 import * as Ctrl from 'controller';
 
+function metaFromState() {
+  const st = getState();
+  return {
+    name: (st.profile?.name || st.user?.displayName || st.user?.email || '').trim(),
+    age:  st.age ?? 18,
+    lang: st.profileLang || st.currentLang || 'en-US',
+    model: 'gpt-4o-realtime-preview-2024-12-17',
+  };
+}
+window.metaFromState = metaFromState;
 function boot() {
   // Core init
   Auth.init();
@@ -33,6 +40,8 @@ function boot() {
     if (_didUnlock) return;
     _didUnlock = true;
     import('tts').then(m => m.unlock?.()).catch(()=>{});
+     // also poke the realtime audio element if it exists
+    try { document.getElementById('realtimeAudio')?.play?.(); } catch {}
   };
   ['pointerdown','touchstart','keydown','click'].forEach(evt =>
     window.addEventListener(evt, _unlockOnce, { once:true, capture:true })
@@ -56,7 +65,12 @@ function boot() {
     });
 
     syncPillsFromState();
-    if (getState().voiceEnabled) { try { SR.start(); } catch {} }
+    window.__rtDisabled = !getState().voiceEnabled;
+    if (getState().voiceEnabled) {
+     try { SR.init(metaFromState()); } catch {}
+   } else {
+     try { Ctrl.installQuietStudyChatOnce?.(); } catch {}
+   }
   })();
 
   // When auth hydrates profile, finish language + defaults
@@ -66,21 +80,40 @@ function boot() {
     const tutorDefault = (age < 18);
     const voiceDefault = (age < 13) || (age >= 18);
 
+    // Preserve user's explicit voice toggle if already chosen.
+    // Only apply default when voiceEnabled is not yet a boolean.
+    const resolvedVoice = (typeof st.voiceEnabled === 'boolean') ? st.voiceEnabled : voiceDefault;
     set({
       // lock current language to profile language once we have it
       currentLang: st.profileLang || st.currentLang || 'en-US',
       tutorActive: tutorDefault,
-      voiceEnabled: voiceDefault
+      voiceEnabled: resolvedVoice
     });
 
     syncPillsFromState();
-    try { if (getState().voiceEnabled) SR.start(); else SR.stop(); } catch {}
+    window.__rtDisabled = !getState().voiceEnabled;
+    try {
+    if (getState().voiceEnabled) {
+      SR.init(metaFromState());
+    } else {
+      SR.close();
+      Ctrl.installQuietStudyChatOnce?.();
+    }
+    } catch {}
   });
 
   // After auth/session ready, re-sync pills + SR
   window.addEventListener('login:ready', () => {
     syncPillsFromState();
-    try { if (getState().voiceEnabled) SR.start(); else SR.stop(); } catch {}
+    window.__rtDisabled = !getState().voiceEnabled;
+    try {
+      if (getState().voiceEnabled) {
+        SR.init(metaFromState());
+      } else {
+        SR.close();
+        Ctrl.installQuietStudyChatOnce?.();
+      }
+    } catch {}
   });
 
   // Send text
@@ -121,6 +154,11 @@ const _getSendEls = () => ({
 })();
 
   // Pills
+  function syncBodyVoice() {
+    try {
+      document.body.dataset.voice = getState().voiceEnabled ? 'on' : 'off';
+    } catch {}
+  }
   function syncPillsFromState() {
     const st = getState();
     UI.setActionActive(UI.els.studyBtn, !!st.studyEnabled);
@@ -136,6 +174,7 @@ const _getSendEls = () => ({
     const tutorOn = !!st.tutorActive;
     UI.setActionActive(UI.els.tutorBtn, tutorOn);
     if (UI.els.tutorBtn) UI.els.tutorBtn.innerHTML = `🧭 Tutor: <b>${tutorOn ? 'ON' : 'OFF'}</b>`;
+    syncBodyVoice();
   }
 
   // Study toggle
@@ -146,13 +185,36 @@ const _getSendEls = () => ({
     syncPillsFromState();
   });
 
-  // Voice toggle
-  UI.els.voiceBtn?.addEventListener('click', () => {
-    const on = !getState().voiceEnabled;
-    set({ voiceEnabled: on });
-    syncPillsFromState();
-    try { if (on) SR.start(); else SR.stop(); } catch {}
-  });
+
+// Voice toggle
+UI.els.voiceBtn?.addEventListener('click', async () => {
+  const on = !getState().voiceEnabled;
+  set({ voiceEnabled: on });
+  syncPillsFromState();
+
+  // keep this order: set state -> flip gate -> then SR
+  window.__rtDisabled = !on;
+
+  try {
+    if (on) {
+      const st = getState();
+      console.debug('[voice-toggle] turning ON: closing any stale session…');
+      await Promise.resolve();          // yield a microtask
+      console.debug('[voice-toggle] starting window.SR.init()');
+      await window.SR.init(metaFromState());
+    } else {
+      console.debug('[voice-toggle] turning OFF: window.SR.close()');
+      await window.SR.close();
+      // Ensure chat-mode pipeline is active so assistant responses render
+      try {
+        await (window.Ctrl?.installQuietStudyChatOnce?.() ??
+               import('controller').then(m => m.installQuietStudyChatOnce?.()));
+      } catch {}
+    }
+  } catch (e) {
+    console.warn('[voice-toggle] error:', e);
+  }
+});
 
   // Interpreter toggle (true mode)
   UI.els.interpreterBtn?.addEventListener('click', () => {
@@ -197,8 +259,11 @@ const _getSendEls = () => ({
           ae.getAttribute?.('contenteditable') === 'true'
         );
       if (typing) return;
+      // Respect Voice OFF: do not start RT if user disabled voice
+      const st = getState();
+      if (!st?.voiceEnabled) return;
       TTS.cancel();
-      SR.start();
+      SR.init(metaFromState());
       UI.appendBubble('coach', '(dev) (Okay, your turn!)'); // mark as dev so it can be filtered
     }
   });
@@ -222,3 +287,4 @@ if (document.readyState === 'loading') {
 } else {
   boot();
 }
+

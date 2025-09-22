@@ -720,7 +720,7 @@ async def decode(
             "flags": {"veryShort": True, "nonSpeechy": True, "silence": True, "serverError": True}
         }
 
-# ---------- /chat ----------
+# ---------- /chat helpers (overrides / additions) ----------
 def _board_from_event(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
     Recognize drawing submissions and synthesize a minimal board response.
@@ -774,6 +774,167 @@ def _board_from_event(ev: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "model_used": "board:event"
     }
 
+# Minimal board builders we use in core extraction
+def _input_board(title: str, qid: str, prompt: str, md_tip: Optional[str] = None) -> Dict[str, Any]:
+    blocks: List[Dict[str, Any]] = [{"type": "input", "id": qid, "prompt": prompt}]
+    if md_tip:
+        blocks.append({"type": "text", "md": md_tip})
+    return {"version": "2", "title": title, "blocks": blocks}
+
+
+def _quiz(title: str, qid: str, question: str, options: List[str]) -> Dict[str, Any]:
+    return {
+        "version": "2",
+        "title": title,
+        "blocks": [
+            {"type": "quiz", "id": qid, "question": question, "options": options},
+            {"type": "text", "md": "**Pick one, then Submit.**"},
+        ],
+    }
+
+
+def _spelling_board(word: str) -> Dict[str, Any]:
+    """
+    Show only the word (no trailing punctuation) on the Study Board.
+    Keep original casing for display; use UPPERCASE in ids to be robust.
+    """
+    # keep letters only, preserve case
+    letters = re.findall(r"[A-Za-z]", word or "")
+    disp = "".join(letters) or "WORD"
+    ident = disp.upper()
+    return {
+        "version": "2",
+        "title": f"Spelling — {disp}",
+        "blocks": [
+            {"type": "text", "md": f"**Write this on the pad:**\n# {disp}"},
+            {"type": "drawpad", "id": f"spell:{ident}"},
+            {"type": "input", "id": f"spell:typed:{ident}", "prompt": "Type what you wrote (optional)"},
+        ],
+    }
+
+
+def extract_core_and_board(assistant_text: str, learner_first_name: str = "") -> Optional[Dict[str, Any]]:
+    """
+    Turn a verbose assistant line into:
+      { "cue": <short chat cue>, "board": <minimal study board> }
+    so only the core task shows on the board, while chat stays short and direct.
+    """
+    s = (assistant_text or "").strip()
+    if not s:
+        return None
+
+    first = (learner_first_name or "").strip().split(" ")[0]
+
+    def cue(txt: str) -> str:
+        base = txt.strip()
+        if not base:
+            return f"Hi {first}." if first else "Okay."
+        # Make a short, direct cue; prepend first name if we have it.
+        if first:
+            # Lowercase initial of base sentence for a friendly tone.
+            return f"Hi {first}, {base[0].lower() + base[1:]}" if len(base) > 1 else f"Hi {first}, {base}"
+        return base
+
+    # 1) Reading with quoted sentence: Read "The cat sat on the mat."
+    m = re.search(r'\bread\b[^"“]*["“]([^"”]+)["”]', s, flags=re.I)
+    if m:
+        sentence = m.group(1).strip()
+        return {
+            "cue": cue("can you read this sentence?"),
+            "board": _input_board("Read This", "q-read", sentence)
+        }
+
+    # 2) Spelling — explicit "spell ..." (with or without quotes)
+    m = re.search(r'\bspell(?:\s+the\s+word)?\s*[\"“\'`]([A-Za-z]{2,})[\"”\'`]', s, flags=re.I)
+    if not m:
+        m = re.search(r'\bspell\b[^A-Za-z]*([A-Za-z]{2,})', s, flags=re.I)
+    if m:
+        w = m.group(1)
+        return {"cue": cue("spell this word on the board."), "board": _spelling_board(w)}
+
+    # 2b) “the word: "Sunshine"” (no 'spell' verb)
+    m = re.search(r'\bthe\s+word\b[^"“\'`]*[\"“\'`]([A-Za-z]{2,})[\"”\'`]', s, flags=re.I)
+    if m:
+        w = m.group(1)
+        return {"cue": cue("spell this word on the board."), "board": _spelling_board(w)}
+
+    # 2c) Any quoted single token → treat as a WORD task (default spelling; 'read' flips to reading)
+    m = re.search(r'[\"“\'`]([A-Za-z]{2,})[\"”\'`]', s, flags=re.I)
+    if m and not re.search(r'\s', m.group(1)):
+        w = m.group(1)
+        if re.search(r'\bread\b', s, flags=re.I):
+            return {
+                "cue": cue("read this word on the board."),
+                "board": _input_board("Read This Word", "q-read-word", w)
+            }
+        return {"cue": cue("spell this word on the board."), "board": _spelling_board(w)}
+
+    # 3) Fill-in-the-blank with explicit options
+    m = re.search(r'(.*?_{2,}.*?)[\s.?!]*\s*(?:here are your options|options?|choices?)[:：]\s*(.+)$', s, flags=re.I)
+    if m:
+        stem = re.sub(r'\s*_{2,}\s*', ' ___ ', m.group(1)).strip()
+        opts = [o.strip() for o in re.split(r'(?:,|\bor\b|/|\|)', m.group(2), flags=re.I) if o.strip()]
+        if len(opts) >= 2:
+            return {
+                "cue": cue("pick the best answer on the board."),
+                "board": _quiz("Fill in the Blank", "q-blank", stem, opts)
+            }
+
+    # 3b) Inline options (…? (run / sit / jump) or A) run  B) sit  C) jump)
+    m = re.search(r'^(.*?\?)\s*(?:$begin:math:text$([^)]+)$end:math:text$|([A-Z]\)\s*[^A-Z]+(?:\s+[A-Z]\)\s*[^A-Z]+)+))$', s, flags=re.I)
+    if m:
+        q = m.group(1).strip()
+        opts: List[str] = []
+        if m.group(2):
+            opts = [o.strip() for o in re.split(r'[/|,]|\bor\b', m.group(2), flags=re.I) if o.strip()]
+        elif m.group(3):
+            opts = [t.strip() for t in re.split(r'\s+[A-Z]\)\s*', m.group(3)) if t.strip()]
+        if len(opts) >= 2:
+            return {
+                "cue": cue("pick the best answer on the board."),
+                "board": _quiz("Choose the Best Answer", "q-inline", q, opts)
+            }
+
+    # 4) Phonics: “What sound does the letter "M" make?”
+    m = re.search(r'what\s+sound\s+does\s+the\s+letter\s+["“]?([A-Za-z])["”]?\s+make\??', s, flags=re.I)
+    if m:
+        L = m.group(1).upper()
+        return {
+            "cue": cue("say the letter sound on the board."),
+            "board": _input_board(f"Phonics — {L}", f"phonics:{L}", f'What sound does “{L}” make?', md_tip="**Say it or type it.**")
+        }
+
+    # 5) Simple math (what is A op B)
+    m = re.search(r'(?:what\s+is\s+)?(-?\d+)\s*(plus|\+|minus|-|times|\*|x|×|÷|/)\s*(-?\d+)', s, flags=re.I)
+    if m:
+        a, op, b = int(m.group(1)), m.group(2), int(m.group(3))
+        sym = '+' if re.search(r'\+|plus', op, re.I) else \
+              '−' if re.search(r'-|minus', op, re.I) else \
+              '×' if re.search(r'times|\*|x|×', op, re.I) else '÷'
+        stem = f"Solve: {a} {sym} {b} = ?"
+        # Offer simple MCQ by default
+        ans = None
+        if   sym == '+': ans = a + b
+        elif sym == '−': ans = a - b
+        elif sym == '×': ans = a * b
+        elif sym == '÷': ans = (a / b) if b != 0 else None
+        if ans is not None:
+            opts = [str(ans), str(ans + 1), str(ans - 1)]
+            return {
+                "cue": cue("solve this on the board."),
+                "board": _quiz("Quick Math", "q-math", stem, sorted(opts))
+            }
+        return {"cue": cue("solve this on the board."), "board": _input_board("Quick Math", "q-math", stem)}
+
+    # 6) Generic direct question (first '?')
+    m = re.search(r'([^.?]+?\?)', s)
+    if m:
+        stem = m.group(1).strip()
+        return {"cue": cue("try this on the board."), "board": _input_board("Try This", "q-generic", stem)}
+
+    # 7) Last resort — mirror trimmed text
+    return {"cue": cue("try this on the board."), "board": _input_board("Try This", "q-generic", s)}
+
 # --- REPLACE YOUR /chat() WITH THIS VERSION ----------------------------------
 @app.post("/chat")
 async def chat(body: ChatIn):
@@ -793,18 +954,14 @@ async def chat(body: ChatIn):
         )
     )
 
-    study_guard = (
-        "STUDY_MODE=ON. Keep one step at a time; prefer visuals on the board."
-        if body.study else
-        "STUDY_MODE=OFF."
-    )
+    study_guard = "STUDY_MODE=ON. Keep one step at a time; prefer visuals on the board." if body.study else "STUDY_MODE=OFF."
 
     # -------- Logging / history --------
     hlen = len(body.history or [])
     log.info(
-        "/chat request: uid=%s mode=%s age=%s lang=%s interp=%s study=%s history=%d board_event=%s",
+        "/chat v=derive-guard uid=%s mode=%s age=%s lang=%s interp=%s study=%s history=%d board_event=%s derive=%s actor=%s",
         body.uid, body.mode, body.age, body.lang, interpreter_on, body.study, hlen,
-        (body.board_event or {}).get("id")
+        (body.board_event or {}).get("id"), bool(getattr(body, "derive_board", False)), getattr(body, "actor", None)
     )
 
     history_msgs = [
@@ -812,80 +969,141 @@ async def chat(body: ChatIn):
         for h in (body.history or [])[-12:]
     ]
 
-    # -------- Local helpers (scoped to this endpoint) --------
-    def _recent_question_stems(history: List[Dict[str, Any]], limit: int = 8) -> List[str]:
-        stems: List[str] = []
-        for h in (history or [])[-20:]:
-            if (h.get("role") == "assistant") and ("?" in (h.get("content") or "")):
-                q = (h["content"].split("?")[0]).strip().lower()
-                q = re.sub(r"[^0-9a-zà-öø-ÿ\s]", "", q)[:120]
-                if q and q not in stems:
-                    stems.append(q)
-        return stems[-limit:]
+    # ---------- Inline conservative extractor (ordered) ----------
+    READY_RE = re.compile(r"\b(are you )?ready\??\b", re.I)
 
-    def _spelling_board(word: str) -> Dict[str, Any]:
-        w = re.sub(r"[^A-Za-z]", "", word or "").upper()
-        return {
-            "version": "2",
-            "title": f"Spelling — {w}",
-            "blocks": [
-                {"type": "text", "md": f"**Write this on the pad:**  \n# {w}"},
-                {"type": "drawpad", "id": f"spell:{w}"},
-                {"type": "input", "id": f"spell:typed:{w}", "prompt": "Type what you wrote (optional)"},
-            ],
-        }
+    def _strip_preamble(s: str) -> str:
+        s = re.sub(r"\b(hi|hello|hey|great|awesome|okay|ok|let'?s|we'?ll|first(?:\s+question)?)\b[ ,!.…-]*", " ", s, flags=re.I)
+        return re.sub(r"\s+", " ", s).strip()
 
-    def _board_from_reply(reply: str) -> Optional[Dict[str, Any]]:
-        """
-        Create board content ONLY when the assistant's reply clearly calls for board use.
-        Extended patterns so 'show you on the study board' works even without quoted text.
-        """
-        s = (reply or "").strip()
+    def _extract_core_and_board(raw: str, learner_first_name: str = "") -> Optional[Dict[str, Any]]:
+        if not raw:
+            return None
+        s = _strip_preamble(raw)
 
-        # 1) Spelling pattern: “spell 'cat'” OR “write/trace the word cat”
-        m = re.search(r"\bspell(?: the word)? [\"“']?([A-Za-z]{2,})[\"”']?", s, flags=re.I)
-        if not m:
-            m = re.search(r"\b(?:write|trace)\s+(?:the\s+word\s+)?[\"“']?([A-Za-z]{2,})[\"”']?", s, flags=re.I)
+        # 0) readiness small-talk
+        if READY_RE.search(s):
+            cue = f"Ready to start?" if not learner_first_name else f"Ready to start, {learner_first_name}?"
+            return {"cue": cue, "board": None, "branch": "ready"}
+
+        # 1) READING (HARD PRIORITY): quoted sentence wins
+        m = re.search(r"[“\"]\s*([^\"”]{2,240}?)\s*[”\"]", s)
         if m:
-            return _spelling_board(m.group(1))
-
-        # 2) Simple math pattern anywhere in the sentence
-        m2 = re.search(r"\b(?:what\s+is\s+)?(\d+)\s*([+\-])\s*(\d+)\b", s, flags=re.I)
-        if m2:
-            a, op, b = int(m2.group(1)), m2.group(2), int(m2.group(3))
-            return math_number_line_board(a, b, op)
-
-        # 3) “on the study board” (no quotes needed); prefer math if present, else a blank practice pad
-        if re.search(r"\bstudy\s+board\b", s, flags=re.I):
-            m3 = re.search(r"(\d+)\s*([+\-])\s*(\d+)", s, flags=re.I)
-            if m3:
-                a, op, b = int(m3.group(1)), m3.group(2), int(m3.group(3))
-                return math_number_line_board(a, b, op)
-            # Generic board if no specific content detected
-            return {
+            sentence = m.group(1).strip().rstrip(".!?")
+            cue = (f"Hi {learner_first_name}, " if learner_first_name else "") + "Can you read this sentence?"
+            board = {
                 "version": "2",
-                "title": "Study Board",
+                "title": "Read This",
                 "blocks": [
-                    {"type": "text", "md": "Let's work here together."},
-                    {"type": "drawpad", "id": "write:practice"}
+                    {"type": "text", "md": f"### {sentence}"},
+                    {"type": "input", "id": "q-read", "prompt": "Say it out loud, then Submit:"}
                 ],
             }
+            return {"cue": cue, "board": board, "branch": "reading"}
 
-        return None
+        # 2) PHONICS (explicit only)
+        m = re.search(r"what\s+sound\s+does\s+the\s+letter\s+[“\"]?([A-Za-z])[”\"]?\s+make\??", s, flags=re.I)
+        if m:
+            L = m.group(1).upper()
+            cue = f"What sound does “{L}” make?"
+            board = {"version": "2", "title": f"Phonics — {L}", "blocks": [{"type": "input", "id": f"phonics:{L}", "prompt": cue}]}
+            return {"cue": cue, "board": board, "branch": "phonics:letter-sound"}
 
-    # -------- Study-mode routing (board-first) --------
+        # 3) STARTS-WITH (explicit only)
+        m = re.search(r'what\s+letter\s+does\s+[“\"]([^\"”]{1,40})[”\"]\s+start\s+with\??', s, flags=re.I)
+        if m:
+            word = re.sub(r"[^A-Za-z]", "", m.group(1)).capitalize()
+            cue = f"What letter does “{word}” start with?"
+            board = {"version": "2", "title": f"Starts With — {word}", "blocks": [{"type": "input", "id": f"starts:{word}", "prompt": cue}]}
+            return {"cue": cue, "board": board, "branch": "phonics:starts-with"}
+
+        # 4) SPELLING (explicit only)
+        m = re.search(r"\bspell(?:\s+the\s+word)?\s+[“\"]?([A-Za-z]{2,})[”\"]?", s, flags=re.I)
+        if m:
+            w = m.group(1)
+            cue = "Spell this word."
+            return {"cue": cue, "board": _spelling_board(w), "branch": "spelling"}
+
+        # 5) FILL-IN-BLANK
+        if re.search(r"_{2,}|___", s):
+            opts = []
+            m1 = re.search(r"\boptions?\s*:\s*([A-Za-z][^.?!)]+)$", s, flags=re.I)
+            if m1:
+                opts = [t.strip() for t in re.split(r",|\bor\b|/|\|", m1.group(1)) if t.strip()]
+            else:
+                after = s.split("___", 1)[-1]
+                m2 = re.search(r"\b([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*,\s*([A-Za-z]+(?:\s+[A-Za-z]+)?)\s*,?\s*(?:or|/)\s*([A-Za-z]+(?:\s+[A-Za-z]+)?)", after, flags=re.I)
+                if m2: opts = [m2.group(1), m2.group(2), m2.group(3)]
+            stem = re.sub(r"\s*[\.\?\!]+$", "", s)
+            cue = "Fill in the blank."
+            if opts:
+                board = {"version":"2","title":"Fill in the Blank","blocks":[
+                    {"type":"quiz","id":"q-fill","question": stem.replace("___"," ___ "), "options": opts},
+                    {"type":"text","md":"**Pick one, then Submit.**"}
+                ]}
+            else:
+                board = {"version":"2","title":"Fill in the Blank","blocks":[
+                    {"type":"input","id":"q-fill","prompt": stem.replace("___"," ___ ")}
+                ]}
+            return {"cue": cue, "board": board, "branch": "fill-blank"}
+
+        # 6) SIMPLE MATH (explicit only)
+        m = re.search(r"(?:what\s+is\s+)?(-?\d+)\s*(\+|plus|-|minus|\*|x|×|times|/|÷)\s*(-?\d+)", s, flags=re.I)
+        if m:
+            a, op_raw, b = int(m.group(1)), m.group(2), int(m.group(3))
+            sym = '+' if op_raw in ['+','plus'] or re.match(r'plus', op_raw, re.I) else \
+                  '−' if op_raw in ['-','minus'] or re.match(r'minus', op_raw, re.I) else \
+                  '×' if re.match(r'(times|\*|x|×)', op_raw, re.I) else '÷'
+            stem = f"What is {a} {sym} {b}?"
+            ans = None
+            if sym == '+': ans = a + b
+            elif sym == '−': ans = a - b
+            elif sym == '×': ans = a * b
+            elif sym == '÷': ans = a / b if b != 0 else None
+            if ans is not None:
+                options = [str(ans), str(ans+1), str(ans-1)]
+                random.shuffle(options)
+                board = {"version":"2","title":"Quick Math","blocks":[{"type":"quiz","id":"q-math","question": stem,"options": options}]}
+            else:
+                board = {"version":"2","title":"Quick Math","blocks":[{"type":"input","id":"q-math","prompt": stem}]}
+            return {"cue": stem, "board": board, "branch": "math"}
+
+        # 7) Generic question
+        m = re.search(r"([^.?]+?\?)(?:\s|$)", s)
+        if m:
+            stem = m.group(1).strip()
+            return {"cue": stem, "board": {"version":"2","title":"Try This","blocks":[{"type":"input","id":"q-generic","prompt": stem}]}, "branch": "generic-q"}
+
+        # 8) Fallback: show trimmed text
+        stem = s.strip()
+        return {"cue": stem, "board": {"version":"2","title":"Try This","blocks":[{"type":"input","id":"q-generic","prompt": stem}]}, "branch": "fallback"}
+
+    # -------- EARLY RETURN: derive_board path (NO MODEL CALL) --------
+    if getattr(body, "derive_board", False):
+        src_text = (body.text or "").strip()
+        who = (body.actor or "").lower()
+        if src_text and who == "assistant":
+            core = _extract_core_and_board(src_text, body.name or "")
+            if core:
+                log.info("/chat derive_board branch=%s cue=%r", core["branch"], core.get("cue"))
+                return {"reply": "", "board": core["board"], "model_used": f"derive:{core['branch']}"}
+        # Nothing matched → no board
+        log.info("/chat derive_board: no-match")
+        return {"reply": "", "board": None, "model_used": "derive:none"}
+
+    # -------- Study-mode event handling (unchanged parts) --------
+    ev = body.board_event or {}
+    ev_id = str(ev.get("id") or "")
+
     if body.study:
-        ev = body.board_event or {}
-        ev_id = str(ev.get("id") or "")
-
-        # If this is an image submission (e.g., scratch:png / write:*:png), echo it on the board
+        # Image submissions → echo on board
         if ev and (ev.get("dataURL") or ev.get("data_url") or ev.get("url")):
             handled = _board_from_event(ev)
             if handled:
                 log.info("/chat board(event) id=%s image=true", ev_id)
                 return handled
 
-        # Built-in drawing-lesson navigator (kept intact)
+        # Built-in drawing flow (unchanged)
         if ev_id.startswith("draw:"):
             parts = ev_id.split(":")
             if len(parts) >= 4:
@@ -914,7 +1132,7 @@ async def chat(body: ChatIn):
             log.info("/chat board(drawing) topic=%s step=%d/%d", topic, cur + 1, total)
             return {"reply": coach, "board": board, "model_used": "lesson:drawing"}
 
-        # Fresh user request → detect quick intents (kept intact)
+        # Quick intent path (unchanged)
         intent, args = detect_intent(body.user_text or "")
         log.info("/chat intent=%s", intent)
         if intent == "drawing":
@@ -940,25 +1158,19 @@ async def chat(body: ChatIn):
                 "title": "Python — print()",
                 "blocks": [
                     {"type": "code", "lang": "python", "text": "for i in range(1,4):\n    print('Meow', i)"},
-                    {
-                        "type": "quiz",
-                        "id": "code:print",
-                        "kind": "choice",
-                        "question": "What will it print?",
-                        "options": ["Meow 1\\nMeow 2\\nMeow 3", "Meow 0\\nMeow 1\\nMeow 2", "Error"],
-                        "answer": 0,
-                    },
+                    {"type": "quiz", "id": "code:print", "kind": "choice", "question": "What will it print?",
+                     "options": ["Meow 1\\nMeow 2\\nMeow 3", "Meow 0\\nMeow 1\\nMeow 2", "Error"], "answer": 0},
                 ],
             }
             return {"reply": "Try to predict the output.", "board": board, "model_used": "lesson:code"}
 
-    # -------- Normal model path --------
+    # -------- Normal model path (unchanged) --------
     user_payload = body.user_text or ""
     if body.board_event:
         ev = dict(body.board_event)
         user_payload += f"\n[board_event id={ev.get('id')} kind={ev.get('kind')} payload={ev}]"
 
-    # Decide if a kid baseline assessment is due (kept intact)
+    # Baseline / assessment helpers (unchanged) ...
     def _iso_to_dt(s: Optional[Any]) -> Optional[datetime]:
         if s is None:
             return None
@@ -1006,40 +1218,37 @@ async def chat(body: ChatIn):
         )
         log.info("/chat baseline: injecting kid assessment system prompt (lang=%s)", lang_name)
 
-    # -------- Compose templated system message --------
+    # Compose system + messages (unchanged)
     now_iso = datetime.now(timezone.utc).isoformat()
     sys_vars = {
-        "APP_NAME": "Sunny",
-        "NOW_ISO": now_iso,
-        "AGE": str(body.age or 18),
-        "MODE": body.mode or "adult",
-        "TUTOR_ON": "ON" if body.tutor else "OFF",
-        "LANG_CODE": body.lang or "en-US",
-        "LANG_NAME": lang_name,
-        "LANG_POLICY": lang_policy,
-        "STUDY_GUARD": study_guard,
-        "USER_NAME": body.name or "",
-        "UID": body.uid or "",
+        "APP_NAME": "Sunny", "NOW_ISO": now_iso, "AGE": str(body.age or 18), "MODE": body.mode or "adult",
+        "TUTOR_ON": "ON" if body.tutor else "OFF", "LANG_CODE": body.lang or "en-US",
+        "LANG_NAME": lang_name, "LANG_POLICY": lang_policy, "STUDY_GUARD": study_guard,
+        "USER_NAME": body.name or "", "UID": body.uid or "",
     }
     system_text = render_coach_prompt(sys_vars)
 
     messages = [{"role": "system", "content": system_text}]
+    # No-repeat guard stays
+    def _recent_question_stems(history: List[Dict[str, Any]], limit: int = 8) -> List[str]:
+        stems: List[str] = []
+        for h in (history or [])[-20:]:
+            if (h.get("role") == "assistant") and ("?" in (h.get("content") or "")):
+                q = (h["content"].split("?")[0]).strip().lower()
+                q = re.sub(r"[^0-9a-zà-öø-ÿ\s]", "", q)[:120]
+                if q and q not in stems:
+                    stems.append(q)
+        return stems[-limit:]
 
-    # Add "no repeats" guard if we see recent stems
     recent_stems = _recent_question_stems(body.history or [])
     if recent_stems:
-        messages.append({
-            "role": "system",
-            "content": "DO NOT repeat questions similar to any of these stems: " + "; ".join(recent_stems)
-        })
-
+        messages.append({"role": "system", "content": "DO NOT repeat questions similar to any of these stems: " + "; ".join(recent_stems)})
     if assessment_system:
         messages.append({"role": "system", "content": assessment_system})
 
     messages.extend(history_msgs)
-    messages.append({"role": "user", "content": (user_payload or "").strip()})
+    messages.append({"role": "user", "content": (body.user_text or "").strip()})
 
-    # -------- Model call (with your existing client + fallback policy) --------
     out = await call_openai_chat(messages, PRIMARY_MODEL)
     if not isinstance(out, dict):
         log.error("/chat: model returned non-dict: %r", out)
@@ -1049,11 +1258,16 @@ async def chat(body: ChatIn):
     reply = clamp_non_interpreter(reply_text, body.mode)
     used = out.get("model") or "unknown"
 
-    # Only produce a board when the reply calls for it (no duplication of sentences)
     board = None
     if body.study:
         try:
-            board = _board_from_reply(reply_text)
+            # build board only when normal reply clearly calls for it
+            derived = _extract_core_and_board(reply_text, body.name or "")
+            if derived and derived.get("board"):
+                board = derived["board"]
+                used = f"{used}+derive:{derived['branch']}"
+                # Replace chat cue with something short/direct
+                reply = derived["cue"]
         except Exception as e:
             log.warning("board_from_reply failed: %s", e)
 

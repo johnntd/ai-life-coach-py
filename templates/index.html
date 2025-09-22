@@ -7,70 +7,66 @@
 
   <link rel="icon" href="/static/favicon.ico" />
   <link rel="manifest" href="/static/manifest.webmanifest" />
-  <link rel="stylesheet" href="/static/style.css?v=415" />
+  <!-- bump the version to bust cache after you replace style.css -->
+  <link rel="stylesheet" href="/static/style.css?v=5555" />
 
   <!-- Firebase v8 SDK (global `window.firebase`) -->
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-app.js"></script>
   <script src="https://www.gstatic.com/firebasejs/8.10.1/firebase-auth.js"></script>
 
-<!-- Enable debug flags BEFORE app/controller/sr modules load -->
-<script>
-  window.DEBUG_CTRL = true;  // controller debug logs
-  window.DEBUG_SR   = true;  // speech/VAD debug logs
-</script>
+  <!-- Enable debug flags BEFORE app/controller/sr modules load -->
+  <script>
+    window.DEBUG_CTRL = true;  // controller debug logs
+    window.DEBUG_SR   = true;  // speech/VAD debug logs
+  </script>
 
-<!-- Import map FIRST -->
-<script type="importmap">
-{
-  "imports": {
-    "api": "/static/modules/api.js?v=150",
-    "state": "/static/modules/state.js?v=151",
-    "ui": "/static/modules/ui.js?v=3.92",
-    "auth": "/static/modules/auth.js?v=151",
-    "controller": "/static/modules/controller.js?v=4.18",
-    "sr": "/static/modules/sr.js?v=3.42",
-    "tts": "/static/modules/tts.js?v=2.6",
-    "board": "/static/modules/board.js?v=151",
-    "media": "/static/modules/media.js?v=150",
-    "/static/firebase-init.js": "/static/firebase-init.js?v=150",
-    "/static/app.js": "/static/app.js?v=151"
-  }
-}
-</script>
-
-<!-- ONE robust loader (keep this one) -->
-<script type="module">
-  const statusEl = document.getElementById('authStatus');
-  async function start(version){
-    await import(`/static/firebase-init.js?v=${version}`);
-    await import(`/static/app.js?v=${version}`);
-    console.log('[Sunny] App started OK');
-  }
-  (async () => {
-    const v = (new URL(location.href)).searchParams.get('v') || 'boot';
-    try { await start(v); if (statusEl) statusEl.textContent = 'Ready'; }
-    catch (e) {
-      console.error('[Sunny] Startup failed (first try)', e);
-      if (statusEl) statusEl.textContent = 'Startup error — open Console';
-      try { const bust = Date.now().toString(); await start(bust); if (statusEl) statusEl.textContent = 'Ready'; }
-      catch (e2) { console.error('[Sunny] Startup failed (retry)', e2); if (statusEl) statusEl.textContent = 'Startup failed — see Console'; }
+  <!-- Import map FIRST -->
+  <script type="importmap">
+  {
+    "imports": {
+      "api": "/static/modules/api.js?v=10",
+      "state": "/static/modules/state.js?v=10",
+      "ui": "/static/modules/ui.js?v=50",
+      "auth": "/static/modules/auth.js?v=10",
+      "controller": "/static/modules/controller.js?v=53",
+      "sr": "/static/modules/sr.js?v=56",
+      "tts": "/static/modules/tts.js?v=50",
+      "board": "/static/modules/board.js?v=10",
+      "media": "/static/modules/media.js?v=10",
+      "/static/firebase-init.js": "/static/firebase-init.js?v=10",
+      "/static/app.js": "/static/app.js?v=54"
     }
-  })();
-</script>
+  }
+  </script>
 
-<!-- Optional self-check AFTER import map -->
-<script type="module">
-  const mods = ['api','state','ui','auth','sr','tts','board','controller','media'];
-  for (const m of mods) { try { await import(m); console.log('[Sunny][check] ok:', m); } catch(e){ console.error('[Sunny][check] FAIL:', m, e); } }
-</script>
+  <!-- ONE robust loader (keep this one) -->
+  <script type="module">
+    const statusEl = document.getElementById('authStatus');
+    async function start(version){
+      await import(`/static/firebase-init.js?v=${version}`);
+      await import(`/static/app.js?v=${version}`);
+      console.log('[Sunny] App started OK');
+    }
+    (async () => {
+      const v = (new URL(location.href)).searchParams.get('v') || 'boot';
+      try { await start(v); if (statusEl) statusEl.textContent = 'Ready'; }
+      catch (e) {
+        console.error('[Sunny] Startup failed (first try)', e);
+        if (statusEl) statusEl.textContent = 'Startup error — open Console';
+        try { const bust = Date.now().toString(); await start(bust); if (statusEl) statusEl.textContent = 'Ready'; }
+        catch (e2) { console.error('[Sunny] Startup failed (retry)', e2); if (statusEl) statusEl.textContent = 'Startup failed — see Console'; }
+      }
+    })();
+  </script>
 
+  <!-- Optional self-check AFTER import map -->
+  <script type="module">
+    const mods = ['api','state','ui','auth','sr','tts','board','controller','media'];
+    for (const m of mods) { try { await import(m); console.log('[Sunny][check] ok:', m); } catch(e){ console.error('[Sunny][check] FAIL:', m, e); } }
+  </script>
 </head>
-<body id="app">
 
-    <!-- Row 0: Hero (background image row) -->
-  <header id="hero">
-    <div class="hero-inner"></div>
-  </header>
+<body id="app">
 
   <!-- Row 1: Status Bar -->
   <div id="statusBar">
@@ -78,15 +74,15 @@
     <span id="model" data-model-tag>Model: —</span>
   </div>
 
-  <!-- Row 2: Study Board -->
-  <aside id="studyBoard" class="pane board-pane open">
+  <!-- Row 2: Study Board (no legacy pane classes) -->
+  <aside id="studyBoard" aria-label="Study board">
     <div class="board-title">Study Board</div>
     <div id="boardPreviewWrap" class="hidden"><div id="boardPreview"></div></div>
     <div id="boardContent"></div>
   </aside>
 
-  <!-- Row 3: Option Buttons -->
-  <details id="moreMenu" class="options" open>
+  <!-- Row 3: Option Buttons (fixed-height via CSS var --opt-h) -->
+  <details id="optionsRow" class="options" open>
     <summary class="sr-only">Options</summary>
     <div class="action-row">
       <button id="cameraBtn" class="action-pill">📷 Camera</button>
@@ -105,7 +101,7 @@
 
   <!-- Row 5: Type message + Send -->
   <div id="inputBar" class="input-row">
-    <input id="text" type="text" placeholder="Type a message…" autocomplete="off" />
+    <input id="text" type="text" placeholder="Type a message…" autocomplete="on" />
     <button id="send" class="btn primary">Send</button>
   </div>
 
@@ -182,77 +178,7 @@
       </form>
     </div>
   </dialog>
-  <script>
-    (function hardenAuthFooter(){
-      const bar = document.getElementById('authBar');
-      if (bar) bar.style.pointerEvents = 'auto';
-    })();
-  </script>
 
-<!-- DEBUG: Study Board trigger. Remove or leave; it's dormant unless the flag is set. -->
-<script>
-(function(){
-  const hasAttr = document.documentElement.hasAttribute('data-debug-board') || document.body.hasAttribute('data-debug-board');
-  const urlFlag = new URLSearchParams(location.search).has('debugBoard');
-  const hashFlag= /(?:^|[#&])debug-board(?:=1)?\b/.test(location.hash);
-  const lsFlag  = (localStorage.getItem('DEBUG_BOARD') === '1');
-  if (!(hasAttr || urlFlag || hashFlag || lsFlag)) return;
-
-  console.debug('[board:dbg] flag active (index.html)');
-
-  // Known-good demo board
-  const board = {
-    title: 'Study Board',
-    blocks: [
-      { type:'text', md:'### Debug Board', force:true },
-      { type:'quiz', question:'2 + 2 = ?', options:[3,4,5], tip:'Pick one' },
-      { type:'input', prompt:'Type here (optional)' },
-      { type:'drawpad', id:'sketch', label:'Draw here' }
-    ]
-  };
-
-  function ensureVisible(){
-    try {
-      const cont = document.querySelector('#studyBoard');
-      if (cont) {
-        cont.style.display = '';
-        cont.style.visibility = 'visible';
-        cont.style.pointerEvents = 'auto';
-        cont.style.opacity = '1';
-        cont.style.zIndex = cont.style.zIndex || '2';
-      }
-    } catch {}
-  }
-
-  function pumpRender(){
-    ensureVisible();
-    const f =
-      (window.safeRenderBoard) ||
-      (window.UI && UI.Board && UI.Board.render) ||
-      (window.__renderBoard);
-
-    if (typeof f === 'function') {
-      try { f(board); console.debug('[board:dbg] render fired'); } catch(e){ console.warn('[board:dbg] render error', e); }
-      return;
-    }
-    // Last resort: event bus – ui.js may be listening to board:set
-    try {
-      window.dispatchEvent(new CustomEvent('board:set', { detail: { board } }));
-      console.debug('[board:dbg] dispatched board:set (waiting for listeners)');
-    } catch(e){}
-
-    // Try again next frame until modules are ready
-    requestAnimationFrame(pumpRender);
-  }
-
-  // Kick once DOM is ready; pump handles module readiness
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', pumpRender, { once:true });
-  } else {
-    pumpRender();
-  }
-})();
-</script>
-
+ 
 </body>
 </html>

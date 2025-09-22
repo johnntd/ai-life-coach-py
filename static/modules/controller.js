@@ -1,4 +1,4 @@
-/* static/modules/controller.js
+/* static/modules/controller.js (v52)
  *
  * Sunny Controller — orchestrates a turn:
  * 1) Realtime (SR) speaks first and emits 'assistant-final' (text line)
@@ -20,7 +20,7 @@
  * This file intentionally avoids duplicating logic in other modules.
  * It wires SR ↔ UI ↔ /chat and forwards board events back to /chat.
  */
-
+window.__alwaysShowChatBubbles = true;    // make absolutely sure bubbles render
 const g = (typeof window !== 'undefined') ? window : self;
 const LOG = '[controller]';
 const log  = (...a) => console.log(LOG, ...a);
@@ -30,7 +30,16 @@ import { getState, markCoach } from 'state';
 // IMPORTANT: Read SR/API dynamically (sr.js may load after this file)
 const getSR  = () => g.SR || null;
 const getAPI = () => g.API || null;
-
+// near the top of controller.js
+const isVoiceOn = () => {
+  try {
+    const st = getState?.();
+    if (typeof st?.voiceEnabled === 'boolean') return st.voiceEnabled;   // runtime truth
+    if (typeof st?.prefs?.voiceEnabled === 'boolean') return st.prefs.voiceEnabled; // profile fallback
+    if (typeof meta?.prefs?.voiceEnabled === 'boolean') return meta.prefs.voiceEnabled; // merged profile
+  } catch {}
+  return true; // default: ON (match your current behavior)
+};
 // Session meta + short rolling history for /chat board_event routing
 const HISTORY_MAX = 12;
 const history = []; // {role, content, t}
@@ -61,6 +70,23 @@ function normalizeProfile(p = {}) {
 /* ================================
  * Local Grader (passive helper)
  * ================================ */
+// Safe stub so the Local Grader doesn't crash if not loaded yet
+// Normalize gradeAnswer to always return a safe object
+const __rawGradeAnswer =
+  (g.gradeAnswer && typeof g.gradeAnswer === 'function') ? g.gradeAnswer : null;
+const gradeAnswer = (text, q) => {
+  try {
+    const r = __rawGradeAnswer ? __rawGradeAnswer(text, q) : null;
+    if (!r || typeof r !== 'object') return { graded: false };
+    return {
+      graded: !!r.graded,
+      correct: !!r.correct,
+      feedback: (typeof r.feedback === 'string') ? r.feedback : ''
+    };
+  } catch {
+    return { graded: false };
+  }
+};
   // Intercept user finals (typed & STT) to grade before server
   // Show micro-feedback only if no assistant reply arrives within a short window.
   // This prevents “double coach” (grader + assistant) bubbles.
@@ -71,8 +97,8 @@ function normalizeProfile(p = {}) {
 
     // Cancel any pending grader bubble when an assistant reply lands
     const cancelPendingFeedback = () => {
-      // Do NOT cancel if it was a typed answer — we want immediate visible feedback
-      if (pendingTimer && pendingOrigin !== 'typed') {
+    // Do NOT cancel if it was a typed or board answer — keep immediate feedback
+    if (pendingTimer && !(pendingOrigin === 'typed' || pendingOrigin === 'board')) {
       clearTimeout(pendingTimer);
       pendingTimer = null;
       pendingOrigin = null;
@@ -92,8 +118,7 @@ function normalizeProfile(p = {}) {
 
       const q = window.__currentQ;
       const r = gradeAnswer(text, q);
-      if (!r.graded) return; // no answer key, let normal flow proceed
-
+      if (!r?.graded) return; // no answer key, let normal flow proceed
       // Always notify backend (non-blocking) so the lesson can advance/branch.
       try {
         window.dispatchEvent(new CustomEvent('board:event', {
@@ -103,15 +128,16 @@ function normalizeProfile(p = {}) {
 
         // Voice: defer a bit (polite). Typed: show immediately and do not cancel.
         if (pendingTimer) { clearTimeout(pendingTimer); pendingTimer = null; }
-        pendingOrigin = (String(src || '').toLowerCase() === 'typed') ? 'typed' : 'rtc';
-        const delay = (pendingOrigin === 'typed') ? 0 : 450; // immediate for typed
+        const s = String(src || '').toLowerCase();
+        pendingOrigin = (s === 'typed' || s === 'board') ? s : 'rtc';
+        const delay = (pendingOrigin === 'typed' || pendingOrigin === 'board') ? 0 : 450; // immediate for typed/board
         pendingTimer = setTimeout(() => {
         pendingTimer = null;
         pendingOrigin = null;
         try {
           const UI = window.UI;
           if (UI && typeof UI.appendBubble === 'function') {
-            UI.appendBubble('coach', (r.correct ? '✅ ' : '✳️ ') + r.feedback);
+            UI.appendBubble('coach', (r.correct ? '✅ ' : '✳️ ') + (r.feedback || ''));
           }
         } catch {}
       }, delay); // tweak 300–700ms to taste
@@ -127,6 +153,27 @@ function normalizeProfile(p = {}) {
 /* ================================
  * Board rendering fallbacks
  * ================================ */
+function clearBoardUI() {
+  try { window.__currentQ = null; } catch {}
+  try { window.__lastBoardForSubmit = null; } catch {}
+  try { window.__boardForAssistantId = null; } catch {}
+
+  // If your UI module supports explicit reset/clear, call it:
+  try { g.UI?.Board?.reset?.(); } catch {}
+  try { g.UI?.Draw && (g.UI.Draw._mounted = false); } catch {}
+
+  // Also clear the fallback host so nothing remains visible
+  const root = g.document?.querySelector('#board-root, [data-board-root]');
+  if (root) root.innerHTML = '';
+  const draw = g.document?.querySelector('#draw-root, [data-draw-root]');
+  if (draw) draw.innerHTML = '';
+}
+
+// Optional: a DOM event others can listen for (e.g., custom UI)
+function resetStudyBoard() {
+  clearBoardUI();
+  try { g.dispatchEvent(new CustomEvent('board:reset')); } catch {}
+}
 // --- Study Board submit bar (idempotent, UI-agnostic)
 (function installBoardSubmitter(){
   if (window.__boardSubmitInstalled) return;
@@ -204,7 +251,7 @@ function normalizeProfile(p = {}) {
 
     // Tell the local grader + controller (typed-equivalent turn)
     try {
-      const detail = { route:'typed', source:'typed', type:'stt', text, value:text, conf:1 };
+      const detail = { route:'board', source:'board', type:'stt', text, value:text, conf:1 };
       window.dispatchEvent(new CustomEvent('sr:user-final', { detail }));
     } catch {}
 
@@ -545,7 +592,7 @@ function emitAssistantLine(text) {
 
   try {
     const st = (typeof getState === 'function') ? getState() : null;
-    const voiceEnabled = !!(st ? st.voiceEnabled : true);
+    const voiceEnabled = !!(st && st.voiceEnabled);
     const tts = g.tts || window.tts || g.TTS;
     if (voiceEnabled && tts && typeof tts.speak === 'function') {
       tts.speak(message);
@@ -574,8 +621,161 @@ async function fetchJSON(url, body) {
   return json;
 }
 
+// If nothing confident is extracted, show the whole prompt big & centered
+const SHOW_FULL_PROMPT_ON_FALLBACK = true;
+
+// ---------- helpers (top-level) ----------
+const STOP_WORDS = new Set(['a','an','the']);
+const upper = (x) => String(x || '').toUpperCase();
+
+// Split into rough sentences and return the last question (or last sentence)
+function lastQuestionOrSentence(s) {
+  const text = String(s || '').trim();
+  if (!text) return '';
+  const parts = text
+    .replace(/\s+/g, ' ')
+    .match(/[^.!?]+[.!?]?/g) || [text];
+
+  // prefer the last sentence that ends with '?'
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i].trim();
+    if (p.endsWith('?')) return p.replace(/[.!?]+$/,'');
+  }
+  // otherwise use the last sentence (strip trailing punctuation)
+  return (parts[parts.length - 1] || '').trim().replace(/[.!?]+$/,'');
+}
+
+function lastQuotedChunk(s) {
+  const m = String(s || '').match(/["“]([^"”]+)["”]/g);
+  if (!m || !m.length) return '';
+  const last = m[m.length - 1];
+  const inner = /["“]([^"”]+)["”]/.exec(last);
+  return inner ? inner[1].trim() : '';
+}
+
+// ---------- Heuristic board builder (RT-only path calls this) ----------
+function makeHeuristicBoard(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return null;
+
+  // ignore pure filler like "Ready?"
+  if (/^\s*(ready|are you ready)\??\s*$/i.test(s)) return null;
+
+  const quoted = lastQuotedChunk(s);
+
+  // 1) FIRST-LETTER tasks
+  {
+    let m =
+      s.match(/\bwhat\s+letter\s+does\s+["“']?([A-Za-z]{2,})["”']?\s+start\s+with\??/i) ||
+      s.match(/\bfirst\s+letter\s+(?:of|for)\s+["“']?([A-Za-z]{2,})["”']?\b/i) ||
+      s.match(/\bword\s+(?:is|was|will\s+be)\s+["“']?([A-Za-z]{2,})["”']?\b/i);
+
+    let target = m?.[1];
+    if (!target && quoted) {
+      const tokens = quoted.split(/\s+/).filter(w => /^[A-Za-z]{2,}$/.test(w));
+      target = tokens[0] || tokens[tokens.length - 1] || '';
+    }
+    if (target && !STOP_WORDS.has(target.toLowerCase())) {
+      return {
+        version: '2',
+        title: 'First Letter',
+        blocks: [{ type: 'text', md: `# ${upper(target)}`, meta: { center: true, size: 'xl' } }],
+        meta: { nonce: Date.now() }
+      };
+    }
+  }
+
+  // 2) Reading (quoted sentence)
+  {
+    const m = s.match(/\bread\b(?:[^"“]+)?["“]([^"”]+)["”]/i);
+    const sentence = m?.[1] || quoted;
+    if (sentence) {
+      return {
+        version: '2',
+        title: 'Read This',
+        blocks: [{ type: 'text', md: `# ${sentence}`, meta: { center: true, size: 'xl' } }],
+        meta: { nonce: Date.now() }
+      };
+    }
+  }
+
+  // 3) Phonics
+  {
+    const m = s.match(/\bwhat\s+sound\s+does\s+the\s+letter\s+["“']?([A-Za-z])["”']?\s+make\??/i);
+    if (m) {
+      const L = upper(m[1]);
+      return {
+        version: '2',
+        title: `Phonics — ${L}`,
+        blocks: [{ type: 'text', md: `# What sound does “${L}” make?`, meta: { center: true, size: 'xl' } }],
+        meta: { nonce: Date.now() }
+      };
+    }
+  }
+
+  // 4) Simple math
+  {
+    const m = s.match(/(?:what\s+is\s+)?(-?\d+)\s*(plus|\+|minus|-|times|\*|x|×|÷|\/)\s*(-?\d+)/i);
+    if (m) {
+      const a = Number(m[1]), op = m[2], b = Number(m[3]);
+      const sym = /\+|plus/i.test(op) ? '+' :
+                  /-|minus/i.test(op) ? '−' :
+                  /times|\*|x|×/i.test(op) ? '×' :
+                  /÷|\//.test(op) ? '÷' : op;
+      return {
+        version: '2',
+        title: 'Quick Math',
+        blocks: [{ type: 'text', md: `# ${a} ${sym} ${b} = ?`, meta: { center: true, size: 'xl' } }],
+        meta: { nonce: Date.now() }
+      };
+    }
+  }
+
+  // 5) Spelling
+  {
+    const m = s.match(/\bspell(?:\s+the\s+word)?\s+["“']?([A-Za-z]{2,})["”']?/i) ||
+              s.match(/\b(?:write|trace)\s+(?:the\s+word\s+)?["“']?([A-Za-z]{2,})["”']?/i);
+    if (m && m[1]) {
+      const w = upper(m[1]);
+      return {
+        version: '2',
+        title: 'Spelling',
+        blocks: [{ type: 'text', md: `# ${w}`, meta: { center: true, size: 'xl' } }],
+        meta: { nonce: Date.now() }
+      };
+    }
+  }
+
+  // 6) Default: ALWAYS advance — show last question or quoted chunk
+  const core = quoted || lastQuestionOrSentence(s);
+  if (core) {
+    return {
+      version: '2',
+      title: 'Try This',
+      blocks: [{ type: 'text', md: `# ${core}`, meta: { center: true, size: 'xl' } }],
+      meta: { nonce: Date.now() }
+    };
+  }
+
+  return null;
+}
+
 async function deriveBoardFromAssistant(text) {
   try {
+    // -------- RT-only path: avoid REST races while voice is ON --------
+    if (typeof isVoiceOn === 'function' && isVoiceOn()) {
+      const h = makeHeuristicBoard(String(text || ''));
+      if (h && Array.isArray(h.blocks) && h.blocks.length) {
+        try { g.dispatchEvent(new CustomEvent('board:set', { detail: h })); } catch {}
+        try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(h); } catch {}
+        console.debug('[board][derive][RT] heuristic board rendered');
+        return true;
+      }
+      console.debug('[board][derive][RT] no heuristic board');
+      return false;
+    }
+
+    // -------- Chat-only path (voice OFF): ask backend to build a board --------
     const payload = {
       uid: meta.uid,
       name: meta.name,
@@ -601,7 +801,7 @@ async function deriveBoardFromAssistant(text) {
       const hasBoard = !!(out && out.board);
       const boardType = out && typeof out.board;
       const preview = out && out.board ? JSON.stringify(out.board).slice(0, 120) : String(out && out.board);
-      console.debug('[board][derive] out keys:', out ? Object.keys(out) : 'null',
+      console.debug('[board][derive][REST] keys:', out ? Object.keys(out) : 'null',
                     'hasBoard:', hasBoard, 'boardType:', boardType, 'preview:', preview);
     } catch {}
 
@@ -621,47 +821,22 @@ async function deriveBoardFromAssistant(text) {
     if (hasBlocks) {
       try { g.dispatchEvent(new CustomEvent('board:set', { detail: board })); } catch {}
       try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(board); } catch {}
-      console.debug('[board][derive] dispatched board:set; blocks:', board.blocks.length);
-    } else {
-      const keys = out ? Object.keys(out) : [];
-      console.debug('[board][derive] no usable board; result keys:', keys, 'board?', !!board, 'blocks?', board?.blocks?.length || 0);
+      console.debug('[board][derive][REST] dispatched board:set; blocks:', board.blocks.length);
+      return true;
+    }
 
-      // Heuristic client fallback
-      function makeHeuristicBoard(t) {
-        if (!t) return null;
-        const m = t.match(/what\s+is\s+(-?\d+)\s*(plus|\+|minus|-|times|\*|x|÷|\/)\s*(-?\d+)/i);
-        if (m) {
-          const a = Number(m[1]), op = m[2], b = Number(m[3]);
-          let ans = null, sym = op;
-          if (/plus|\+/.test(op))  { ans = a + b; sym = '+'; }
-          else if (/minus|-/.test(op)) { ans = a - b; sym = '−'; }
-          else if (/times|\*|x/i.test(op)) { ans = a * b; sym = '×'; }
-          else if (/÷|\//.test(op)) { ans = b !== 0 ? a / b : null; sym = '÷'; }
-          if (ans !== null) {
-            const opts = [ans, ans + 1, ans - 1].map(String).sort(() => Math.random() - 0.5);
-            const correct_index = opts.indexOf(String(ans));
-            return { title: 'Quick Math', blocks: [
-              { type: 'quiz', id:'h-math', question:`Solve: ${a} ${sym} ${b} = ?`, options: opts, meta:{ expect:'number', correct_index } },
-              { type: 'text', md:'**Say your answer out loud.**' }
-            ]};
-          }
-        }
-        return { title:'Quick Check', blocks:[
-          { type:'input', id:'h-input', prompt:'Answer briefly.' },
-          { type:'text', md:'**Tip:** Please answer by speaking.' }
-        ]};
-      }
-
-      const h = makeHeuristicBoard(String(text||''));
-      if (h && Array.isArray(h.blocks) && h.blocks.length) {
-        console.debug('[board][fallback] using heuristic board');
-        try { g.dispatchEvent(new CustomEvent('board:set', { detail: h })); } catch {}
-        try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(h); } catch {}
-      }
+    // REST returned no board → heuristic fallback (still in chat mode)
+    const h = makeHeuristicBoard(String(text || ''));
+    if (h && Array.isArray(h.blocks) && h.blocks.length) {
+      try { g.dispatchEvent(new CustomEvent('board:set', { detail: h })); } catch {}
+      try { typeof fallbackRenderBoard === 'function' && fallbackRenderBoard(h); } catch {}
+      console.debug('[board][derive][REST→fallback] heuristic board rendered');
+      return true;
     }
   } catch (e) {
     warn('derive failed', e);
   }
+  return false;
 }
 
 async function submitBoardEvent(evDetail) {
@@ -735,7 +910,8 @@ async function wireRealtime() {
     const active = () => (window.__preferTypedUntil && Date.now() < window.__preferTypedUntil);
     const maybeStop = (e) => {
       if (!active()) return false;
-      if (e?.detail?.source === 'typed') return false;
+      const src = e?.detail?.source;
+      if (src === 'typed' || src === 'board') return false;
       try { console.debug('[controller] suppress STT during typed-priority', e?.detail?.text); } catch {}
       e.stopImmediatePropagation?.(); e.stopPropagation?.(); e.preventDefault?.();
       return true;
@@ -758,18 +934,22 @@ async function wireRealtime() {
   const skipUser = makeDeduper();
   const skipAsst = makeDeduper();
 
-  // Assistant → bubble → TTS → derive board
-const onAssistant = (payload) => {
+const onAssistant = async (payload) => {
   const detail = (payload && payload.detail) || payload || {};
   const text = detail.text;
   if (!text || skipAsst(text)) return;
-
-  // NEW: if this event is the UI echo, ignore it — we already rendered & derived.
   if (detail.via === 'ui') return;
 
-  emitAssistantLine(text);       // renders once, speaks once, and re-dispatches (ignored by check above)
-  window.__preferTypedUntil = 0; // let mic resume after assistant speaks
-  deriveBoardFromAssistant(text);
+  const showedBoard = await deriveBoardFromAssistant(text);
+
+  if (showedBoard) {
+    try { g.UI?.appendBubble?.('coach', 'Try this on the board 👇'); autoScrollChat(); } catch {}
+  } else {
+    // In RT mode the audio already played; emit bubble for visibility only
+    emitAssistantLine(text);
+  }
+
+  window.__preferTypedUntil = 0;
 };
 
   // User final → bubble + history (typed-safe, no duplicates)
@@ -781,7 +961,7 @@ const onAssistant = (payload) => {
     const src = (payload && payload.source) ||
                 (payload && payload.detail && payload.detail.source);
     const isTyped = (src === 'typed');
-
+    const isBoard = (src === 'board');
     // Suppress only mic/STT while a typed message has priority
     if (!isTyped && window.__preferTypedUntil && Date.now() < window.__preferTypedUntil) {
       try { console.debug('[controller] suppress STT during typed-priority', text); } catch {}
@@ -864,7 +1044,8 @@ export async function handleUserTurn(input) {
   const msg = String(input || '').trim();
   if (!msg) return;
 
-  // Try realtime first (no bubbles here — onUser will render via sr:user-final)
+// Try realtime first (no bubbles here — onUser will render via sr:user-final)
+  if (typeof getState === 'function' && getState()?.voiceEnabled) {
   try {
     const SR = (typeof getSR === 'function') ? getSR() : (window.SR || globalThis.SR);
     const canRT = !window.__rtDisabled && SR && (typeof SR.sendText === 'function');
@@ -919,15 +1100,23 @@ export async function handleUserTurn(input) {
       }
     }
   } catch {}
-
+  }
   // ---- REST fallback: render bubble now, push history, call /chat, render reply/board ----
-  try { g.UI?.appendBubble?.('user', msg); } catch {}
+ try { g.UI?.appendBubble?.('user', msg); } catch {}
   pushHistory('user', msg);
 
   let out = null;
   try {
     const API = getAPI();
-    const body = { user_text: msg, text: msg };
+    const st = getState?.() || {};
+    const meta = {
+      name: (st.profile?.name || st.user?.displayName || st.user?.email || '').trim(),
+      age:  st.age ?? 18,
+      lang: st.profileLang || st.currentLang || 'en-US',
+      study: !!st.studyEnabled,        // helpful if your server varies prompts by study
+      mode:  st.mode || (st.age < 13 ? 'child' : st.age < 18 ? 'teen' : 'adult'),
+    };
+    const body = { user_text: msg, text: msg, meta };   // <— pass meta to /chat
     out = API?.chat ? await API.chat(body) : await fetchJSON('/chat', body);
   } catch (e) {
     warn('handleUserTurn chat failed', e);
@@ -972,6 +1161,48 @@ export async function initController() {
   }
 }
 
+async function installQuietStudyChatOnce(timeoutMs = 4000) {
+  const start = Date.now();
+  while (!(window.UI && typeof UI.appendBubble === 'function')) {
+    if (Date.now() - start > timeoutMs) return; // give up quietly
+    await new Promise(r => setTimeout(r, 50));
+  }
+  if (UI.__quietWrapped) return;
+
+  const orig = UI.appendBubble.bind(UI);
+
+  UI.appendBubble = function(...args) {
+    // NEW: master override — if true, never suppress anything
+    if (window.__alwaysShowChatBubbles === true) {
+      return orig.apply(UI, args);
+    }
+
+    // Normalize args
+    let role, text;
+    if (args.length === 1 && args[0] && typeof args[0] === 'object') {
+      role = args[0].role;
+      text = args[0].text;
+    } else {
+      role = args[0];
+      text = args[1];
+    }
+
+    // Only suppress when voice is actually ON (and study enabled)
+    const inStudyVoice =
+      !!(window.meta?.study ?? true) &&
+      !!(window.getState?.().voiceEnabled && !window.__rtDisabled);
+
+    if (inStudyVoice && (role === 'coach' || role === 'user')) {
+      return; // swallow only during voice+study
+    }
+
+    return orig.apply(UI, args);
+  };
+
+  UI.__quietWrapped = true;
+}
+
+
 export async function afterLoginBootstrap(profile) {
   // merge incoming profile with state
   try {
@@ -1004,25 +1235,18 @@ export async function afterLoginBootstrap(profile) {
     mode: meta.mode
   });
 
-  // Start the realtime session and attach listeners.
+if (isVoiceOn()) {
   const SR = await waitForSR(4000);
   if (SR?.init) {
-    try {
-      await SR.init({
-        name: meta.name,
-        age:  meta.age,
-        lang: meta.lang,
-        model: 'gpt-4o-realtime-preview-2024-12-17'
-      });
-      await wireRealtime(); // ensure listeners are attached after SR.init
-    } catch (e) {
-      warn('SR.init failed', e);
-      window.__rtDisabled = true;
-      g.dispatchEvent(new CustomEvent('toast', {
-        detail: { kind: 'warn', text: 'Voice unavailable. Falling back to chat.' }
-      }));
-    }
+    await SR.init({ name: meta.name, age: meta.age, lang: meta.lang,
+                    model: 'gpt-4o-realtime-preview-2024-12-17' });
+    await wireRealtime();
   }
+} else {
+  await installQuietStudyChatOnce();
+  window.__rtDisabled = true;
+}
+
 }
 
 // ----------------- DEFAULT EXPORT (for default import style) -----------------

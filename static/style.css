@@ -26,12 +26,11 @@ a:hover{text-decoration:underline}
 
 /* ===============================
    App Grid
-   Hero → Status → Board → Options → Chat+Input → Auth
+   Status → Board → Options → Chat+Input → Auth
    =============================== */
 #app{
   display:grid;
   grid-template-rows:
-    auto   /* hero (0 height if #hero absent) */
     auto   /* status */
     auto   /* board */
     auto   /* options */
@@ -41,46 +40,6 @@ a:hover{text-decoration:underline}
   min-height:100svh;
   height:100svh;
   padding:12px;
-}
-
-/* ===============================
-   Row 0 — Hero (compact, image-only)
-   =============================== */
-#hero{
-  position: relative;
-  border-radius: 16px;
-  overflow: hidden;
-
-  /* compact height ~ Study Board */
-  min-height: 240px;
-  height: clamp(220px, 26vh, 280px);
-
-  display: block;         /* no centering grid needed */
-  isolation: isolate;
-
-  /* your header image */
-  background:
-    radial-gradient(900px 400px at 20% -10%, rgba(255,255,255,.40), transparent 60%),
-    radial-gradient(800px 400px at 90% 10%, rgba(205,220,255,.35), transparent 60%),
-    url("/static/01_intro.png") center / cover no-repeat;
-
-  box-shadow: 0 10px 30px rgba(0,0,0,.25);
-}
-
-/* optional soft veil; keep or remove */
-#hero::after{
-  content:"";
-  position:absolute; inset:0;
-  background: linear-gradient(180deg, rgba(255,255,255,.10), rgba(10,20,35,.10) 60%, rgba(10,20,35,.18));
-  backdrop-filter: blur(1.5px);
-  z-index: 0;
-}
-
-/* Hide overlay words completely */
-#hero .hero-inner{ display:none; }
-
-@media (max-width: 640px){
-  #hero{ min-height:220px; height:220px; }
 }
 
 /* ===============================

@@ -1,4 +1,4 @@
-// /static/modules/tts.js  — promise-based speak + watchdog + robust cancel (v34)
+// /static/modules/tts.js  — promise-based speak + watchdog + robust cancel (v50)
 import { els } from 'ui';
 import { getState } from 'state';
 import { markCoach, setTalking, startCooldown } from 'state';
@@ -74,6 +74,12 @@ export function cancel(){
 
 /* Public speak(): resolves when playback ENDS (or errors/cancels) */
 export async function speak(text, voice='alloy'){
+  // Fail-safe: never speak when Voice mode is OFF
+  try {
+    const st = (typeof getState === 'function') ? getState() : null;
+    if (!st || !st.voiceEnabled) { fireEnded?.('voice-off'); return; }
+  } catch {}
+
   // Tell SR what Sunny is about to say (for echo guard)
   try {
     const line = String(text || '');
@@ -104,6 +110,19 @@ async function process(){
   if (playing) return;
   const item = queue.shift();
   if (!item) return;
+  
+  // Voice may have flipped OFF after enqueue — skip safely
+  try {
+    const st = (typeof getState === 'function') ? getState() : null;
+    if (!st || !st.voiceEnabled) {
+      playing = false;
+      fireEnded?.('voice-off');
+      try { item.resolve?.(); } catch {}
+      currentItem = null;
+      return; // do NOT recurse; allow next call to process() when voice becomes ON again
+    }
+  } catch {}
+
   playing = true;
   currentItem = item;
 

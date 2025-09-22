@@ -1,4 +1,4 @@
-/* static/modules/sr.js
+/* static/modules/sr.js (v52)
  *
  * Realtime WebRTC client for Sunny (AI Life Coach).
  * ---------------------------------------------------------------------------
@@ -22,7 +22,11 @@
  *    /rt/ephemeral (minted by your FastAPI backend).
  * ---------------------------------------------------------------------------
  */
-
+const USE_MINI_MODEL = true; // flip to false when ready for full gpt-4o-realtime
+let enabled = false;             // true while voice mode ON
+let reconnectTimer = null;       // any pending re-open timer
+const isDisabled = () => (window.__rtDisabled === true || enabled === false);
+const isGloballyDisabled = () => window.__rtDisabled === true;
 (function () {
   const g = (typeof window !== 'undefined') ? window : self;
   const LOG = '[sr]';
@@ -109,17 +113,56 @@ OUTPUT STYLE
   let dc = null;
   let micStream = null;
   let textBuf = '';
+let __rtUnlockInstalled = false;
+function __installRealtimeAudioUnlock() {
+  if (__rtUnlockInstalled) return;
+  __rtUnlockInstalled = true;
 
+  const tryPlay = () => {
+    const el = document.getElementById('realtimeAudio');
+    if (!el) return;
+    try { el.muted = false; } catch {}
+    try { el.play?.(); } catch {}
+  };
+
+  ['pointerdown','touchstart','keydown','click'].forEach(evt =>
+    window.addEventListener(evt, tryPlay, { once:true, capture:true })
+  );
+}
+  
   function makePeer() {
     const _pc = new RTCPeerConnection({
       iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }]
     });
 
-    const _dc = _pc.createDataChannel('oai-events');
-    _dc.onopen = () => {
-      log('datachannel open');
-      ensureSession(_dc).catch(e => warn('ensureSession failed', e));
-    };
+  const _dc = _pc.createDataChannel('oai-events');
+  /*
+  _dc.onopen = () => {
+    if (isGloballyDisabled()) {
+      try { _dc.close(); } catch {}
+      return;
+    }
+    log('datachannel open');
+    ensureSession(_dc).catch(e => warn('ensureSession failed', e));
+    // Optionally: emit a local bus event if you want controller hooks
+    try { emit('dc:open', {}); } catch {}
+  };
+  */
+
+  _dc.onopen = () => {
+  log('datachannel open');
+  bumpIdleTimer();
+  // If voice is globally disabled right this moment, don't close the DC.
+  // We’ll let the click-to-ON flip __rtDisabled=false and then call SR.init(),
+  // which will safely call ensureSession() on this already-open channel.
+  if (!isGloballyDisabled()) {
+    ensureSession(_dc).catch(e => warn('ensureSession failed', e));
+  } else {
+    console.debug('[sr] dc open while __rtDisabled=true; waiting for re-enable…');
+  }
+  try { emit('dc:open', {}); } catch {}
+  };
+
     _dc.onerror = (e) => emit('error', e);
 
     // Remote audio from the model
@@ -134,15 +177,14 @@ OUTPUT STYLE
         g.document.body.appendChild(el);
       }
       el.srcObject = evt.streams[0];
+      __installRealtimeAudioUnlock();
+      el.muted = false;
+      try { el.play?.(); } catch {}
+      bumpIdleTimer();
     };
     return { pc: _pc, dc: _dc };
   }
-/*
-  async function getMicStream() {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-    return stream;
-  }
-*/
+
 async function getMicStream() {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: {
@@ -156,18 +198,20 @@ async function getMicStream() {
   return stream;
 }
 
-  function send(evt) {
-    if (dc && dc.readyState === 'open') {
-      try { dc.send(JSON.stringify(evt)); } catch (e) { warn('dc send failed', e); }
-    }
+function send(evt) {
+  if (isGloballyDisabled() || !enabled) return;
+  if (dc && dc.readyState === 'open') {
+  try { dc.send(JSON.stringify(evt)); } catch (e) { warn('dc send failed', e); }
   }
+}
 
 function emitUserFinal(t) {
+  bumpIdleTimer();
   const detail = { route: 'rtc', type: 'stt', text: t, value: t, conf: 0.95 };
   emit('speech:final', detail);
   emit('sr:user-final', detail);
   // We only need the DOM 'sr:user-final' for controller.js. Drop 'speech:final' to avoid double DOM logs.
-  try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {}
+  if (!isDisabled()) { try { window.dispatchEvent(new CustomEvent('sr:user-final', { detail })); } catch {} }
   console.debug('[sr] user-final:', t);
 }
 
@@ -284,7 +328,7 @@ function wireInboundEvents() {
     const detail = { id: id || ('resp_' + Date.now()), text: txt };
     console.debug('[sr] assistant-final:', txt);
     emit('assistant-final', detail);
-    try { window.dispatchEvent(new CustomEvent('assistant-final', { detail })); } catch {}
+    if (!isDisabled()) { try { window.dispatchEvent(new CustomEvent('assistant-final', { detail })); } catch {} }
   };
 
   dc.onmessage = (m) => {
@@ -450,7 +494,7 @@ if (msg.type === 'conversation.item.completed' && msg.item && msg.item.role === 
       if (t) emitUserFinal(t);
       return;
     }
-
+    bumpIdleTimer();
     // Optional: uncomment to log first unknown input/response shapes
     if (g.__RT_DEBUG) console.debug('[sr][DC] unknown:', msg.type); // no payload spam by default
   };
@@ -540,7 +584,10 @@ async function ensureSession(_dc) {
   // -------------------------------------------------------------------------
   // Public API
   // -------------------------------------------------------------------------
+
 async function init(meta = {}) {
+    // Hard gate: respect Voice OFF
+    if (isGloballyDisabled()) { log('init: blocked (voice OFF)'); return; }
   // ---- Idempotency + in-flight guard ----
   if (SR._initPromise) return SR._initPromise;
   if (SR._active && dc && (dc.readyState === 'open' || dc.readyState === 'connecting')) {
@@ -548,14 +595,15 @@ async function init(meta = {}) {
     return;
   }
 
-
+  enabled = true;
+  const defaultModel = USE_MINI_MODEL ? 'gpt-4o-mini-realtime-preview-2024-12-17' : 'gpt-4o-realtime-preview-2024-12-17';
 
   SR._initPromise = (async () => {
     SR._opts = {
       name : (meta.name || '').trim(),
       age  : Number.isFinite(+meta.age) ? +meta.age : 18,
       lang : (meta.lang || 'en-US').trim(),
-      model: meta.model || 'gpt-4o-realtime-preview-2024-12-17',
+      model: meta.model ||defaultModel ,
       voice: meta.voice || 'alloy'
     };
 
@@ -618,8 +666,16 @@ async function init(meta = {}) {
 
     // Mark active only after signaling is complete
     SR._active = true;
+    enabled = true;
+    // ---- idle auto-close guard ----
+    if (SR._idleTimer) clearTimeout(SR._idleTimer);
+    SR._idleTimer = setTimeout(() => {
+      console.debug('[sr] idle timeout → auto-closing RT session');
+      try { SR.close(); } catch (e) { console.warn('[sr] auto-close failed', e); }
+    }, 5 * 60 * 1000); // 5 min idle
 
     log('loaded');
+    bumpIdleTimer();
   })();
 
   try {
@@ -628,28 +684,56 @@ async function init(meta = {}) {
     SR._initPromise = null;
   }
 }
+
   async function close() {
     try {
+      if (SR._idleTimer) { clearTimeout(SR._idleTimer); SR._idleTimer = null; }
+      SR._active = false;                    // <— ensure future init() doesn’t think we’re still active
+      enabled = false;
+      try { if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; } } catch {}
       if (dc) { try { dc.close(); } catch {} dc = null; }
       if (pc) { try { pc.close(); } catch {} pc = null; }
       if (micStream) {
         micStream.getTracks()?.forEach(t => { try { t.stop(); } catch {} });
         micStream = null;
       }
+      try { wireInboundEvents._wiredDC = null; } catch {}  // <— allow a brand-new DataChannel to be wired next time
+    // Ensure remote audio stops immediately and cannot “leak”
+      try {
+        const el = document.getElementById('realtimeAudio');
+        if (el) {
+          try { el.pause?.(); } catch {}
+          try { el.srcObject = null; } catch {}
+          // do NOT remove the element; controller/layout may rely on it existing
+        }
+      } catch {}
     } catch (e) {
       warn('close failed', e);
     }
   }
 
+  function bumpIdleTimer() {
+  if (SR._idleTimer) clearTimeout(SR._idleTimer);
+  SR._idleTimer = setTimeout(() => {
+    console.debug('[sr] idle timeout → auto-closing RT session');
+    try { SR.close(); } catch (e) { console.warn('[sr] auto-close failed', e); }
+  }, 5 * 60 * 1000);
+  }
+  
   const SR = g.SR || {};
   SR.init = init;
   SR.close = close;
   SR.on = on;
   SR.off = off;
   SR._opts = SR._opts || {};
+  // Legacy aliases (safe, additive)
+  SR.start = init;
+  SR.stop  = close;
 
 SR.sendText = function sendTextToRT(text) {
   try {
+    // Respect Voice OFF / disabled state
+    if (isGloballyDisabled() || !enabled) return false;
     // Resolve the *actual* open DataChannel
     const chan = (typeof dc !== 'undefined' && dc) || (window && window.__rtcDC);
     if (!chan || chan.readyState !== 'open') return false;
@@ -664,15 +748,13 @@ SR.sendText = function sendTextToRT(text) {
       type: 'response.create',
       response: { modalities: ['audio', 'text'] }
     }));
-
+    bumpIdleTimer();
     return true;
   } catch (e) {
     try { console.warn('[sr] sendText failed', e); } catch {}
     return false;
   }
 };
-
-
 
 // Export to global
   g.SR = SR;
